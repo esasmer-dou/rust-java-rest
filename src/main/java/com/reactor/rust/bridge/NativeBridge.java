@@ -7,6 +7,7 @@ import com.reactor.rust.logging.FrameworkLogger;
 import com.reactor.rust.websocket.WebSocketRegistry;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
@@ -354,12 +355,27 @@ public class NativeBridge {
         return HandlerRegistry.getInstance().enableBufferedResultRetry(protocol);
     }
 
+    /** Optional ABI-29 capability: signals that NativeBridge resets reused worker output buffers before each dispatch. */
+    public static boolean enableRustReusableOutputBuffer(int protocol) {
+        return protocol == 1;
+    }
+
     /** Reserializes a pending result without repeating business logic or request guards. */
     public static int retryRustResponseIntoBuffer(int handlerId, ByteBuffer out, int offset, int capacity) {
         if (out != null && (offset < 0 || capacity != out.capacity() || offset > capacity)) {
             throw new IllegalArgumentException("Invalid retry buffer bounds");
         }
+        prepareOutputBuffer(out);
         return HandlerRegistry.getInstance().retryBufferedResult(handlerId, out, offset);
+    }
+
+    private static void prepareOutputBuffer(ByteBuffer outBuffer) {
+        if (outBuffer != null) {
+            outBuffer.clear();
+            if (outBuffer.order() != ByteOrder.BIG_ENDIAN) {
+                outBuffer.order(ByteOrder.BIG_ENDIAN);
+            }
+        }
     }
 
     // ======================
@@ -1153,6 +1169,7 @@ public class NativeBridge {
             String queryString,
             String headers
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1190,6 +1207,7 @@ public class NativeBridge {
             String queryString,
             String headers
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1223,6 +1241,7 @@ public class NativeBridge {
             int offset,
             int capacity
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1248,6 +1267,7 @@ public class NativeBridge {
             int capacity,
             int queryInt
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1273,6 +1293,7 @@ public class NativeBridge {
             int capacity,
             long queryLong
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1298,6 +1319,7 @@ public class NativeBridge {
             int capacity,
             boolean queryBoolean
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1323,6 +1345,7 @@ public class NativeBridge {
             int capacity,
             double queryDouble
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
@@ -1348,6 +1371,7 @@ public class NativeBridge {
             int capacity,
             short queryShort
     ) {
+        prepareOutputBuffer(outBuffer);
         HandlerRegistry registry = HandlerRegistry.getInstance();
 
         try {
