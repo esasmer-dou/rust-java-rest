@@ -34,6 +34,7 @@ import com.reactor.rust.util.UrlCodec;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.nio.ByteBuffer;
@@ -46,7 +47,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Optimized handler registry with:
@@ -261,6 +262,21 @@ public class HandlerRegistry {
     private final AsyncFrameBufferPool asyncFramePool;
     private volatile AsyncHandlerExecutor asyncExecutor;
 
+    enum ResponseKind {
+        RAW,
+        RESPONSE_ENTITY,
+        DIRECT_JSON,
+        JSON_PRODUCER_RESPONSE,
+        JSON_BODY_PRODUCER,
+        FILE,
+        OPTIONAL,
+        INTEGER,
+        VOID,
+        OBJECT,
+        OBJECT_OR_PRODUCER,
+        DYNAMIC
+    }
+
     public static class HandlerDescriptor {
         public final Object bean;
         public final Method method;
@@ -282,9 +298,10 @@ public class HandlerRegistry {
         public final int customResponseStatus;
         public final byte[] defaultContentTypeHeader;
         public final DirectJsonWriter<Object> directResponseWriter;
+        final ResponseKind responseKind;
         private final boolean directResponseWriterApplicable;
         private RequestGuard guard;
-        private final LongAdder invocationCount = new LongAdder();
+        private final AtomicLong invocationCount = new AtomicLong();
 
         // Cached metadata for fast parameter resolution
         public final MethodMetadata metadata;
@@ -357,6 +374,7 @@ public class HandlerRegistry {
                     defaultContentTypeHeader != null ? defaultContentTypeHeader : DEFAULT_JSON_CONTENT_TYPE_HEADER;
             this.directResponseWriterApplicable = isDirectResponseWriterApplicable(method, responseType);
             this.directResponseWriter = newDirectResponseWriter(responseType, directResponseWriterApplicable);
+            this.responseKind = resolveResponseKind(method, isAsync);
             this.metadata = metadata;
             this.compiledInvoker = CompiledRouteInvoker.compile(
                     handle,
@@ -367,12 +385,82 @@ public class HandlerRegistry {
 
         void recordInvocation() {
             if (RoutePlanRegistry.getInstance().runtimeMetricsEnabled()) {
-                invocationCount.increment();
+                invocationCount.incrementAndGet();
             }
         }
 
         long invocationCount() {
-            return invocationCount.sum();
+            return invocationCount.get();
+        }
+
+        private static ResponseKind resolveResponseKind(Method method, boolean isAsync) {
+            if (method == null) {
+                return ResponseKind.DYNAMIC;
+            }
+            if (!isAsync) {
+                return classifyDeclaredType(method.getReturnType());
+            }
+            Type genericReturn = method.getGenericReturnType();
+            if (genericReturn instanceof ParameterizedType pt) {
+                Type[] args = pt.getActualTypeArguments();
+                if (args.length == 1) {
+                    Type inner = args[0];
+                    if (inner instanceof Class<?> raw) {
+                        return classifyDeclaredType(raw);
+                    }
+                    if (inner instanceof ParameterizedType innerPt && innerPt.getRawType() instanceof Class<?> raw) {
+                        return classifyDeclaredType(raw);
+                    }
+                }
+            }
+            return ResponseKind.DYNAMIC;
+        }
+
+        private static ResponseKind classifyDeclaredType(Class<?> declared) {
+            if (declared == null || declared == Object.class || declared == Number.class || declared.isInterface()) {
+                if (declared != null && JsonBodyProducer.class.isAssignableFrom(declared)) {
+                    return ResponseKind.JSON_BODY_PRODUCER;
+                }
+                return ResponseKind.DYNAMIC;
+            }
+            if (declared == void.class || declared == Void.class) {
+                return ResponseKind.VOID;
+            }
+            if (declared == RawResponse.class) {
+                return ResponseKind.RAW;
+            }
+            if (declared == ResponseEntity.class) {
+                return ResponseKind.RESPONSE_ENTITY;
+            }
+            if (declared == DirectJsonResponse.class) {
+                return ResponseKind.DIRECT_JSON;
+            }
+            if (declared == JsonProducerResponse.class) {
+                return ResponseKind.JSON_PRODUCER_RESPONSE;
+            }
+            if (declared == FileResponse.class) {
+                return ResponseKind.FILE;
+            }
+            if (declared == Optional.class) {
+                return ResponseKind.OPTIONAL;
+            }
+            if (declared == int.class || declared == Integer.class) {
+                return ResponseKind.INTEGER;
+            }
+            if (FileResponse.class.isAssignableFrom(declared)
+                    || RawResponse.class.isAssignableFrom(declared)
+                    || DirectJsonResponse.class.isAssignableFrom(declared)
+                    || JsonProducerResponse.class.isAssignableFrom(declared)
+                    || ResponseEntity.class.isAssignableFrom(declared)) {
+                return ResponseKind.DYNAMIC;
+            }
+            if (JsonBodyProducer.class.isAssignableFrom(declared)) {
+                return ResponseKind.JSON_BODY_PRODUCER;
+            }
+            if (declared.isPrimitive() || Modifier.isFinal(declared.getModifiers())) {
+                return ResponseKind.OBJECT;
+            }
+            return ResponseKind.OBJECT_OR_PRODUCER;
         }
 
         private static boolean isDirectResponseWriterApplicable(Method method, Class<?> responseType) {
@@ -1492,17 +1580,21 @@ public class HandlerRegistry {
     ) {
         try {
             int written;
-            // Raw bodies already contain encoded bytes. Keep both Java and native
-            // bodies independent of the generic DTO/producer serializer graph.
-            if (result instanceof RawResponse raw) {
-                written = writeRawResponse(raw, defaultRawResponseStatus(raw), EMPTY_BYTES, out, offset);
-            } else if (result instanceof ResponseEntity<?> entity
-                    && entity.getBody() instanceof RawResponse raw && raw.getNativeId() > 0) {
-                int status = entity.getStatus() != null ? entity.getStatus().getCode() : 200;
-                written = writeStaticResponseFrame(raw.getNativeId(), raw.nativeStatus(status),
-                        encodeHeaders(entity.readOnlyHeaders()), raw, out, offset);
+            if (result == null) {
+                written = writeEmptyResult(desc, out, offset);
             } else {
-                written = writeAnnotatedResultOnce(desc, result, out, offset);
+                // Keep the hot wrapper compact for OpenJ9 inlining; secondary response kinds stay out-of-line.
+                ResponseKind kind = desc.responseKind;
+                if (kind == ResponseKind.OBJECT) {
+                    written = writeKnownObjectResult(desc, result, out, offset);
+                } else if (kind == ResponseKind.RAW) {
+                    RawResponse raw = (RawResponse) result;
+                    written = writeRawResponse(raw, defaultRawResponseStatus(raw), EMPTY_BYTES, out, offset);
+                } else if (kind == ResponseKind.RESPONSE_ENTITY) {
+                    written = writeResponseEntityOrStatic(desc, (ResponseEntity<?>) result, out, offset);
+                } else {
+                    written = writeSecondaryResponseKind(desc, kind, result, out, offset);
+                }
             }
             if (written >= 0) return written;
             return retainBufferedResult(written, desc, result, 1);
@@ -1512,8 +1604,93 @@ public class HandlerRegistry {
         }
     }
 
+    private int writeSecondaryResponseKind(
+            HandlerDescriptor desc,
+            ResponseKind kind,
+            Object result,
+            ByteBuffer out,
+            int offset
+    ) {
+        return switch (kind) {
+            case OBJECT_OR_PRODUCER -> result instanceof JsonBodyProducer producer
+                    ? writeJsonBodyProducer(producer, 200, EMPTY_BYTES, desc.defaultContentTypeHeader, out, offset)
+                    : writeKnownObjectResult(desc, result, out, offset);
+            case DIRECT_JSON -> {
+                DirectJsonResponse<?> direct = (DirectJsonResponse<?>) result;
+                yield writeDirectJsonResponse(direct, direct.getStatusCode(), EMPTY_BYTES, out, offset);
+            }
+            case JSON_PRODUCER_RESPONSE -> {
+                JsonProducerResponse producerResponse = (JsonProducerResponse) result;
+                yield writeJsonProducerResponse(
+                        producerResponse, producerResponse.getStatusCode(), EMPTY_BYTES, out, offset);
+            }
+            case JSON_BODY_PRODUCER -> writeJsonBodyProducer(
+                    (JsonBodyProducer) result, 200, EMPTY_BYTES, desc.defaultContentTypeHeader, out, offset);
+            case FILE -> writeFileResponse((FileResponse) result, 200, EMPTY_BYTES, out, offset);
+            case INTEGER -> (Integer) result;
+            case VOID -> writeEmptyResult(desc, out, offset);
+            case OPTIONAL -> {
+                Optional<?> optional = (Optional<?>) result;
+                yield optional.isEmpty()
+                        ? writeOptionalNotFound(out, offset)
+                        : writeAnnotatedResultOnce(desc, optional.get(), out, offset);
+            }
+            case DYNAMIC -> writeDynamicTopLevelResult(desc, result, out, offset);
+            case OBJECT -> writeKnownObjectResult(desc, result, out, offset);
+            case RAW -> {
+                RawResponse raw = (RawResponse) result;
+                yield writeRawResponse(raw, defaultRawResponseStatus(raw), EMPTY_BYTES, out, offset);
+            }
+            case RESPONSE_ENTITY -> writeResponseEntityOrStatic(desc, (ResponseEntity<?>) result, out, offset);
+        };
+    }
+
+    private int writeResponseEntityOrStatic(
+            HandlerDescriptor desc, ResponseEntity<?> entity, ByteBuffer out, int offset) {
+        if (entity.getBody() instanceof RawResponse raw && raw.getNativeId() > 0) {
+            int status = entity.getStatus() != null ? entity.getStatus().getCode() : 200;
+            return writeStaticResponseFrame(
+                    raw.getNativeId(), raw.nativeStatus(status), encodeHeaders(entity.readOnlyHeaders()), raw, out, offset);
+        }
+        return writeResponseEntity(
+                entity, desc.defaultContentTypeHeader, desc.directResponseWriter, desc.responseType, out, offset);
+    }
+
+    private int writeDynamicTopLevelResult(
+            HandlerDescriptor desc, Object result, ByteBuffer out, int offset) {
+        // Raw bodies already contain encoded bytes. Keep both Java and native
+        // bodies independent of the generic DTO/producer serializer graph.
+        if (result instanceof RawResponse raw) {
+            return writeRawResponse(raw, defaultRawResponseStatus(raw), EMPTY_BYTES, out, offset);
+        }
+        if (result instanceof ResponseEntity<?> entity) {
+            return writeResponseEntityOrStatic(desc, entity, out, offset);
+        }
+        return writeAnnotatedResultOnce(desc, result, out, offset);
+    }
+
+    private int writeKnownObjectResult(
+            HandlerDescriptor desc, Object result, ByteBuffer out, int offset) {
+        if (desc.responseType != Void.class) {
+            return writeObjectFrame(
+                    desc.customResponseStatus, result, desc.defaultContentTypeHeader,
+                    desc.directResponseWriter, desc.responseType, out, offset);
+        }
+        return writeEmptyResult(desc, out, offset);
+    }
+
+    private int writeEmptyResult(HandlerDescriptor desc, ByteBuffer out, int offset) {
+        if (desc.customResponseStatus != 200) {
+            return writeFrameWithBytes(desc.customResponseStatus, desc.defaultContentTypeHeader, EMPTY_BYTES, out, offset);
+        }
+        return 0;
+    }
+
     private int writeAnnotatedResultOnce(
             HandlerDescriptor desc, Object result, ByteBuffer out, int offset) {
+        if (result == null) {
+            return writeEmptyResult(desc, out, offset);
+        }
         if (result instanceof Optional<?> optional) {
             if (optional.isEmpty()) {
                 return writeOptionalNotFound(out, offset);
@@ -1556,21 +1733,12 @@ public class HandlerRegistry {
         }
 
         if (result != null && desc.responseType != Void.class) {
-            if (desc.customResponseStatus != 200) {
-                return writeObjectFrame(
-                        desc.customResponseStatus, result, desc.defaultContentTypeHeader,
-                        desc.directResponseWriter, desc.responseType, out, offset);
-            }
             return writeObjectFrame(
-                    200, result, desc.defaultContentTypeHeader,
+                    desc.customResponseStatus, result, desc.defaultContentTypeHeader,
                     desc.directResponseWriter, desc.responseType, out, offset);
         }
 
-        if (desc.customResponseStatus != 200) {
-            return writeFrameWithBytes(desc.customResponseStatus, desc.defaultContentTypeHeader, EMPTY_BYTES, out, offset);
-        }
-
-        return 0;
+        return writeEmptyResult(desc, out, offset);
     }
 
     /**
@@ -2833,6 +3001,31 @@ public class HandlerRegistry {
      * Process async result - handle different return types.
      */
     private int processAsyncResult(HandlerDescriptor desc, Object result, ByteBuffer out, int offset) {
+        if (result == null) {
+            return 0;
+        }
+        // Fast path guarded against erased-generic CompletableFuture type mismatches.
+        switch (desc.responseKind) {
+            case RAW -> {
+                if (result instanceof RawResponse rawResponse) {
+                    return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
+                }
+            }
+            case RESPONSE_ENTITY -> {
+                if (result instanceof ResponseEntity<?> responseEntity) {
+                    return writeResponseEntity(
+                            responseEntity, desc.defaultContentTypeHeader, desc.directResponseWriter, desc.responseType, out, offset);
+                }
+            }
+            case OBJECT -> {
+                if (result.getClass() == desc.responseType) {
+                    return writeObjectFrame(
+                            200, result, desc.defaultContentTypeHeader,
+                            desc.directResponseWriter, desc.responseType, out, offset);
+                }
+            }
+            default -> {}
+        }
         if (result instanceof Optional<?> optional) {
             if (optional.isEmpty()) {
                 return writeOptionalNotFound(out, offset);
