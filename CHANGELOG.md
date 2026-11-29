@@ -9,8 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [4.10.0] - 2026-11-29
+## [4.10.1] - 2026-11-29
 
+- 4.10.0 was tagged but never published: its release run stopped on an order-dependent test (`GeneratedRouteInvokersTest`), fixed in this version. 4.10.1 contains everything listed for 4.10.0.
 - Flat native JSON plans and batched UTF-16 escaping for selected native JSON
   (~8 KiB JSON at 64 connections: RPS +32% and a further +8.9%).
 - Async ready-frame and inline completion paths; JNI worker warm-up buffer hint;
@@ -20,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Default Cargo features match the published natives; `phase-diagnostics` stays opt-in.
 - Every change passed the concurrent paired gate (RPS >= 0.98x, p99 <= 1.10x,
   memory <= +3 MiB). JNI and ABI contracts are unchanged.
-  [Release notes](docs/release-notes/v4.10.0.md).
+  [Release notes](docs/release-notes/v4.10.1.md).
 
 ## [4.9.0]
 

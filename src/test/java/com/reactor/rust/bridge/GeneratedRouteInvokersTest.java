@@ -1,6 +1,7 @@
 package com.reactor.rust.bridge;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
@@ -16,6 +17,8 @@ class GeneratedRouteInvokersTest {
         }
     }
 
+    // The registry is process-wide; other test classes may leave registrations behind.
+    @BeforeEach
     @AfterEach
     void clear() {
         GeneratedRouteInvokers.releaseStartupMetadata();

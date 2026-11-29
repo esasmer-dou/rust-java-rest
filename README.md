@@ -110,7 +110,7 @@ Optional integration: [Borrowed native views and optional prebaked JSON writes](
 Optional integration: [Generated switch dispatch, compatibility and build-time rollback](docs/generated-dispatch.md).
 Selective request metadata: [transfer only the request fields an annotated handler uses](docs/generated-dispatch.md#selective-request-metadata).
 Guards and raw handlers keep full metadata. The Java API and native ABI are unchanged.
-It is on by default from 4.10.0; set `reactor.rust.request-metadata.selective-enabled=false` to turn it off.
+It is on by default from 4.10.1; set `reactor.rust.request-metadata.selective-enabled=false` to turn it off.
 Native views and SWAR require explicit selection. Generated dispatch defaults to
 build-time `auto`; use `legacy` for the previous generated adapters. HTTP contracts
 and native ABI are unchanged.

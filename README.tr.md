@@ -110,7 +110,7 @@ Bu ayrı yayımlanan isteğe bağlı Java modülü varsayılan JNI okuyucusunu, 
 İsteğe bağlı özellik: [Üretilmiş switch dispatch ve derleme uyumluluğu](docs/generated-dispatch.tr.md).
 Seçici istek alanı aktarımı: [Yalnız metodun kullandığı istek alanlarını aktarma](docs/generated-dispatch.tr.md#yalnız-gereken-istek-alanlarını-aktarma).
 Guard ve ham handler için tam aktarım korunur. Java API'si ve native ABI değişmez.
-4.10.0 ile varsayılan olarak açıktır; kapatmak için `reactor.rust.request-metadata.selective-enabled=false` kullanın.
+4.10.1 ile varsayılan olarak açıktır; kapatmak için `reactor.rust.request-metadata.selective-enabled=false` kullanın.
 Native view, SWAR ve üretilmiş dispatch 4.8.0 ile yayımlanmıştır.
 Native view ve SWAR açıkça seçilir.
 Üretilmiş dispatch derlemede varsayılan olarak `auto` kullanır; önceki adapter'lar
