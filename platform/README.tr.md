@@ -2,40 +2,19 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-4.8.0 ile yayımlanan isteğe bağlı özellikler: [JWT algoritmaları ve sınırlı token önbelleği](starter-security/README.tr.md),
-[HTTP devre kesici ve trace aktarımı](starter-http-client/README.tr.md),
-[isteğe bağlı HotSpot AppCDS](maven-plugin/README-appcds.tr.md).
-Mevcut varsayılanlar değişmez.
-[Özellik seçimi ve gerçek sample tüketicileri](../docs/feature-examples.tr.md).
-Yayım, hedef iş yükünün performans ve kullanıcı kabulünden ayrıdır.
+Platform modülleri tüm Rust-Java servisleri için tek ve hizalı bir Maven kurulumu sunar (`4.10.1`, `java-rust-cache:0.10.0` ve `java-rust-dubbo:0.10.0` ile uyumlu).
 
-Platform modülleri Rust-Java uygulamalarına tek bir Maven kullanım biçimi sağlar. Yeni projede
-platform parent kullanın. Ardından yalnız process'in gerçekten ihtiyaç duyduğu starter'ları ekleyin.
+---
 
-Yeni servis için parent kullanın. Şirket parent POM'u değiştirilemiyorsa BOM kullanın. Doğrudan
-dependency yolunu yalnız embedding veya framework geliştirme için seçin.
+## Hızlı Kurulum
 
-Koordineli `4.8.2` yayımında cache ve Dubbo `0.9.2` sürümlerini birlikte kullanın.
-Yayım tamamlandıktan sonra `platform-v4.8.2` değil, `v4.8.2` kaynak tag'ini kullanın.
-Platform paketi kaynak commit bilgisini de içerir. Maven bağımlılık tanımı değişmez.
-
-## İçindekiler
-
-- [Kopyala-çalıştır parent kurulumu](#buradan-başlayın)
-- [Process tipini seçin](#process-tipini-seçin)
-- [Parent, BOM veya doğrudan dependency](#parent-bom-veya-doğrudan-dependency)
-- [Build sırasında üretilen yüzey](#build-neleri-ekler)
-- [Sık kullanılan starter birleşimleri](#sık-kullanılan-kombinasyonlar)
-- [Production kuralları](#production-kuralları)
-- [Modül haritası](#modül-haritası)
-
-## Buradan Başlayın
+Yeni servisler için `rust-java-platform-parent` kullanın ve yalnızca o sürecin ihtiyaç duyduğu starter'ları ekleyin:
 
 ```xml
 <parent>
   <groupId>com.reactor</groupId>
   <artifactId>rust-java-platform-parent</artifactId>
-  <version>4.8.2</version>
+  <version>4.10.1</version>
 </parent>
 
 <artifactId>customer-api</artifactId>
@@ -48,112 +27,47 @@ Platform paketi kaynak commit bilgisini de içerir. Maven bağımlılık tanım�
 </dependencies>
 ```
 
-Parent; Java 21 ayarını, dependency sürümlerini, build-only annotation processor'ları ve framework
-Maven gate'lerini hazırlar. Paketlemeden önce şu komutu çalıştırın:
+Paketleme öncesi üretilen metadata ve native ABI uyumunu doğrulayın:
 
-```powershell
+```bash
 mvn clean verify
 ```
 
-Beklenen sonuç: generated component/route metadata oluşur, dependency sınırları geçer ve processor
-artifact'i runtime dependency olarak paketlenmez.
+---
 
-## Process Tipini Seçin
+## Starter Seçimi
 
-| Process | Gerekli starter | Runtime'a eklenen yüzey |
-| --- | --- | --- |
-| REST API | `rust-java-starter-rest` | Rust HTTP runtime ve Java REST API |
-| WebSocket API | `rust-java-starter-websocket` | REST ve bounded WebSocket transport |
-| REST contract | `rust-java-starter-openapi` | REST ve build-time OpenAPI çıktısı |
-| Güvenli REST API | `rust-java-starter-security` | REST ve startup'ta hazırlanan request guard |
-| Trace üreten REST API | `rust-java-starter-tracing` | REST ve sampled tracing guard |
-| Dış HTTP çağrısı yapan REST API | `rust-java-starter-http-client` | REST ve generated HTTP client |
-| Scheduler kullanan REST API | `rust-java-starter-scheduler` | REST ve tek bounded scheduler lifecycle |
-| Native Dubbo consumer | `rust-java-starter-dubbo` | REST ve native-static Dubbo client |
-| Redis'ten okuyan REST API | `rust-java-starter-cache-reader` | REST ve native Redis read plane |
-| Redis'e yazan scheduler | `rust-java-starter-cache-writer` | Native Redis write plane; REST runtime yok |
-| Framework testi | Test scope ile `rust-java-starter-test` | Yalnız test yardımcıları |
+Classpath ve RSS boyutunu küçük tutmak için yalnızca kullandığınız starter'ları ekleyin:
 
-Her starter'ı eklemeyin. Özellik kapalı olsa bile gereksiz starter classpath'i büyütebilir.
-
-## Parent, BOM veya Doğrudan Dependency
-
-| Seçim | Ne zaman kullanılır? | Sizin yöneteceğiniz alan |
-| --- | --- | --- |
-| `rust-java-platform-parent` | Yeni uygulama | Çok az; önerilen yol budur |
-| `rust-java-platform-bom` | Şirket parent POM'u değiştirilemiyorsa | Compiler plugin, processor ve gate ayarları |
-| Doğrudan `rust-java-rest` | Framework geliştirme veya özel embedding | Tüm sürüm ve build ayarları |
-
-BOM yalnız dependency sürümlerini hizalar. Annotation processor ve Maven verification gate'lerini
-kurmaz. Normal servislerde parent kullanın.
-
-## Build Neleri Ekler?
-
-Parent, codegen sınıflarını compiler yolunda tutar. Processor sınıfları runtime dependency olmaz.
-
-| Build adımı | Görevi |
+| Starter | Sağladığı Yetenek |
 | --- | --- |
-| `ReactorStartupProcessor` | Component factory, route, condition, config binding, client ve index üretir |
-| `DirectJsonWriterProcessor` | Desteklenen response record'ları için direct writer üretir |
-| `reactor:doctor` | Yaygın dependency ve config hatalarını bulur |
-| `reactor:verify-aot` | Varsayılan REST paketi, `core-runtime` ve `rest-redis` için derlemede üretilen başlangıç dosyalarını kontrol eder. Rota indeksini de zorunlu kılmak için `reactor.aot.requireRoutes=true` ayarlayın. |
-| `reactor:verify-native-abi` | Paketlemeden önce Java/native sözleşmesini doğrular |
+| `rust-java-starter-rest` | Rust HTTP sunucusu + Java REST API |
+| `rust-java-starter-security` | Native HS256 JWT + JCA RS256/ES256/Ed25519 ([rehber](starter-security/README.tr.md)) |
+| `rust-java-starter-http-client` | Sınırlı native HTTP/1.1 istemcisi + circuit breaker ([rehber](starter-http-client/README.tr.md)) |
+| `rust-java-starter-websocket` | Sınırlı WebSocket aktarımı |
+| `rust-java-starter-openapi` | Derleme zamanı OpenAPI üretimi |
+| `rust-java-starter-tracing` | W3C trace yayılımı ([rehber](starter-tracing/README.tr.md)) |
+| `rust-java-starter-scheduler` | Sınırlı zamanlanmış görevler |
+| `rust-java-starter-dubbo` | REST + native Dubbo consumer (`0.10.0`) |
+| `rust-java-starter-cache-reader` | REST + salt-okunur native Redis istemcisi (`0.10.0`) |
+| `rust-java-starter-cache-writer` | Yalnız-yazma native Redis istemcisi (`0.10.0`, REST sunucusu içermez) |
+| `rust-java-starter-test` | Test yardımcıları (`<scope>test</scope>`) |
 
-Generated dosyalar build çıktısıdır. Bu dosyaları commit etmeyin ve elle değiştirmeyin.
+---
 
-## Sık Kullanılan Kombinasyonlar
+## Parent mı, BOM mu?
 
-Küçük REST servisi:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-rest</artifactId>
-</dependency>
-```
-
-OpenAPI ve JWT guard kullanan REST servisi:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-rest</artifactId>
-</dependency>
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-openapi</artifactId>
-</dependency>
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-security</artifactId>
-</dependency>
-```
-
-HTTP server açmadan Redis'e yazan scheduler:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-cache-writer</artifactId>
-</dependency>
-```
-
-## Production Kuralları
-
-- Her artifact tek ve açık bir process sorumluluğu taşımalıdır.
-- Fiziksel olarak farklı uygulama yüzeyleri için runtime branch yerine Maven profile kullanın.
-- Aynı artifact küçük bir startup seçimi sunuyorsa `@RequiresProperty` veya `@Profile` kullanın.
-
-## Modül Haritası
-
-| Modül | Kullanan taraf |
+| Seçenek | Ne Zaman Kullanılır? |
 | --- | --- |
-| `parent` | Uygulama build'leri |
-| `bom` | Başka parent POM kullanmak zorunda olan projeler |
-| `starter-*` | Tek bir özellik seçen uygulamalar |
-| `maven-plugin` | Build doğrulaması |
-| `compat` | Yalnız bilinçli migration çalışması |
-| `integration-smoke` | Platform geliştiricileri |
+| `rust-java-platform-parent` | Yeni servisler için önerilir — Java 21, sürümler, annotation processor'lar ve doğrulama kapılarını otomatik ayarlar. |
+| `rust-java-platform-bom` | Mevcut kurumsal parent POM değiştirilemiyorsa kullanılır — yalnızca bağımlılık sürümlerini hizalar. |
 
-Uygulama kodu ve generated wiring örnekleri için
-[Deklaratif Geliştirme](../docs/declarative-development.tr.md) rehberine geçin.
+## Derleme Zamanı Kapıları
+
+Parent, annotation processor'ları yalnızca derleme yolunda tutar (çalışma zamanına paketlemez) ve `rust-java-maven-plugin` görevlerini bağlar:
+
+- `reactor:doctor` — sık yapılan bağımlılık ve yapılandırma hatalarını yakalar.
+- `reactor:verify-aot` — üretilen başlangıç ve rota indekslerini doğrular.
+- `reactor:verify-native-abi` — paketleme öncesi Java ve native ABI uyumunu kontrol eder.
+
+Ayrıca bkz: [AppCDS rehberi](maven-plugin/README-appcds.tr.md) · [Ana README](../README.tr.md)

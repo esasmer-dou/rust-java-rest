@@ -2,39 +2,19 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-The platform modules provide one consistent Maven experience for Rust-Java applications. Use the
-platform parent to align versions, then add only the starters required by the process.
+The platform modules provide one aligned Maven setup for all Rust-Java services (`4.10.1`, aligned with `java-rust-cache:0.10.0` and `java-rust-dubbo:0.10.0`).
 
-Use the parent for a new service. Use the BOM only when an existing corporate parent cannot be
-replaced. Use direct dependencies only for embedding or framework development.
+---
 
-For the coordinated `4.8.2` release, use cache and Dubbo `0.9.2` together.
-Use its `v4.8.2` source tag after publication, not `platform-v4.8.2`.
-The platform bundle includes the source revision. Maven coordinates do not change.
+## Quick Setup
 
-Published opt-in 4.8.0 features: [JWT algorithms and bounded token caching](starter-security/README.md),
-[HTTP circuit breakers and trace propagation](starter-http-client/README.md), and
-[optional HotSpot AppCDS](maven-plugin/README-appcds.md). Existing defaults remain unchanged.
-See [feature selection and real sample consumers](../docs/feature-examples.md).
-Publication is separate from target-workload performance and user acceptance.
-
-## Contents
-
-- [Copy-paste parent setup](#start-here)
-- [Choose a process shape](#choose-a-process-shape)
-- [Parent, BOM, or direct dependency](#parent-bom-or-direct-dependency)
-- [Build-time generated surface](#what-the-build-adds)
-- [Common starter combinations](#common-combinations)
-- [Production rules](#production-rules)
-- [Module map](#module-map)
-
-## Start Here
+Use `rust-java-platform-parent` for new services and add only the starters required by the process:
 
 ```xml
 <parent>
   <groupId>com.reactor</groupId>
   <artifactId>rust-java-platform-parent</artifactId>
-  <version>4.8.2</version>
+  <version>4.10.1</version>
 </parent>
 
 <artifactId>customer-api</artifactId>
@@ -47,112 +27,47 @@ Publication is separate from target-workload performance and user acceptance.
 </dependencies>
 ```
 
-The parent configures Java 21, aligned dependency versions, build-only annotation processors, and
-the framework Maven gates. Run this before packaging:
+Verify generated metadata and native ABI alignment before packaging:
 
-```powershell
+```bash
 mvn clean verify
 ```
 
-Expected result: generated component/route metadata is present, dependency boundaries pass, and no
-processor artifact is packaged as a runtime dependency.
+---
 
-## Choose A Process Shape
+## Choose Your Starters
 
-| Process | Required starter | Runtime included |
-| --- | --- | --- |
-| REST API | `rust-java-starter-rest` | Rust HTTP runtime and Java REST API |
-| WebSocket API | `rust-java-starter-websocket` | REST plus bounded WebSocket transport |
-| REST contract | `rust-java-starter-openapi` | REST plus build-time OpenAPI output |
-| Secured REST API | `rust-java-starter-security` | REST plus startup-created request guards |
-| Traced REST API | `rust-java-starter-tracing` | REST plus sampled tracing guards |
-| REST with outbound HTTP | `rust-java-starter-http-client` | REST plus generated HTTP clients |
-| REST with scheduling | `rust-java-starter-scheduler` | REST plus one bounded scheduler lifecycle |
-| Native Dubbo consumer | `rust-java-starter-dubbo` | REST plus native-static Dubbo client |
-| Redis-backed REST reader | `rust-java-starter-cache-reader` | REST plus native Redis read plane |
-| Scheduled Redis writer | `rust-java-starter-cache-writer` | Native Redis write plane; no REST runtime |
-| Framework tests | `rust-java-starter-test` with test scope | Test helpers only |
+Add only what each process actually uses to keep classpath and RSS minimal:
 
-Do not add every starter. An unused starter can enlarge the classpath even if its feature is disabled.
-
-## Parent, BOM, Or Direct Dependency?
-
-| Choice | Use it when | What you manage |
-| --- | --- | --- |
-| `rust-java-platform-parent` | New application | Almost nothing; this is the recommended path |
-| `rust-java-platform-bom` | The company parent POM cannot be replaced | Compiler plugin, processors, and gates |
-| Direct `rust-java-rest` dependency | Embedding or framework development | Every version and build setting |
-
-The BOM aligns dependency versions only. It does not configure annotation processors or Maven
-verification gates. Prefer the parent for normal services.
-
-## What The Build Adds
-
-The parent keeps code generation on the compiler path. It does not package processor classes as
-runtime dependencies.
-
-| Build step | Purpose |
+| Starter | What It Adds |
 | --- | --- |
-| `ReactorStartupProcessor` | Generates component factories, routes, conditions, config binding, clients, and indexes |
-| `DirectJsonWriterProcessor` | Generates direct writers for supported response records |
-| `reactor:doctor` | Detects common dependency and configuration mistakes |
-| `reactor:verify-aot` | Checks generated startup metadata for the default REST runtime, `core-runtime`, and `rest-redis`. Set `reactor.aot.requireRoutes=true` to also require the route index. |
-| `reactor:verify-native-abi` | Verifies the Java/native contract before packaging |
+| `rust-java-starter-rest` | Rust HTTP server + Java REST API |
+| `rust-java-starter-security` | Native HS256 JWT + JCA RS256/ES256/Ed25519 ([guide](starter-security/README.md)) |
+| `rust-java-starter-http-client` | Bounded native HTTP/1.1 client + circuit breakers ([guide](starter-http-client/README.md)) |
+| `rust-java-starter-websocket` | Bounded WebSocket transport |
+| `rust-java-starter-openapi` | Compile-time OpenAPI specification |
+| `rust-java-starter-tracing` | W3C trace propagation ([guide](starter-tracing/README.md)) |
+| `rust-java-starter-scheduler` | Bounded scheduled jobs |
+| `rust-java-starter-dubbo` | REST + native Dubbo consumer (`0.10.0`) |
+| `rust-java-starter-cache-reader` | REST + read-only native Redis client (`0.10.0`) |
+| `rust-java-starter-cache-writer` | Write-only native Redis client (`0.10.0`, no REST server) |
+| `rust-java-starter-test` | Test helpers (`<scope>test</scope>`) |
 
-Generated files are build output. Do not commit or hand-edit them.
+---
 
-## Common Combinations
+## Parent vs. BOM
 
-Small REST service:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-rest</artifactId>
-</dependency>
-```
-
-REST service with OpenAPI and JWT guards:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-rest</artifactId>
-</dependency>
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-openapi</artifactId>
-</dependency>
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-security</artifactId>
-</dependency>
-```
-
-Redis writer without an HTTP server:
-
-```xml
-<dependency>
-  <groupId>com.reactor</groupId>
-  <artifactId>rust-java-starter-cache-writer</artifactId>
-</dependency>
-```
-
-## Production Rules
-
-- Keep one clear process responsibility per artifact.
-- Prefer build-time conditions and Maven profiles over runtime branches for physically different
-
-## Module Map
-
-| Module | Audience |
+| Choice | When to Use |
 | --- | --- |
-| `parent` | Application builds |
-| `bom` | Builds that must retain another parent POM |
-| `starter-*` | Applications selecting one capability |
-| `maven-plugin` | Build verification |
-| `compat` | Explicit migration work only |
-| `integration-smoke` | Platform maintainers |
+| `rust-java-platform-parent` | Recommended for new services — configures Java 21, versions, annotation processors, and verification gates automatically. |
+| `rust-java-platform-bom` | Use when you must keep an existing corporate parent POM — aligns dependency versions only. |
 
-For application code and generated wiring examples, continue with
-[Declarative Development](../docs/declarative-development.md).
+## Build-Time Verification Gates
+
+The parent configures the annotation processors on the compiler path (never packaged at runtime) and binds `rust-java-maven-plugin`:
+
+- `reactor:doctor` — flags common dependency and configuration mistakes.
+- `reactor:verify-aot` — verifies generated startup and route indexes.
+- `reactor:verify-native-abi` — verifies Java and native ABI alignment before packaging.
+
+See also: [AppCDS guide](maven-plugin/README-appcds.md) · [Main README](../README.md)
