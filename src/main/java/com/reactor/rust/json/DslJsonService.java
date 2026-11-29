@@ -2,6 +2,7 @@ package com.reactor.rust.json;
 
 import com.dslplatform.json.ConfigurationException;
 import com.dslplatform.json.DslJson;
+import com.dslplatform.json.JsonReader;
 import com.dslplatform.json.JsonWriter;
 import com.reactor.rust.config.PropertiesLoader;
 import com.reactor.rust.exception.BadRequestException;
@@ -17,9 +18,9 @@ import java.util.ServiceConfigurationError;
 /**
  * DSL-JSON serialization service.
  *
- * Generated configurations are discovered at startup. Thread-local writers reduce repeated
- * allocation, and oversized writers are discarded according to the configured retention cap.
- * Registered direct writers can bypass the generic serializer for selected response types.
+ * Generated configurations are discovered at startup. Thread-local writers and byte-array
+ * readers reduce repeated allocation, ClassValue caches avoid ConcurrentHashMap lookups on
+ * hot serialize/parse paths, and oversized writers are discarded according to the retention cap.
  */
 public final class DslJsonService {
 
@@ -87,11 +88,27 @@ public final class DslJsonService {
             true
     );
 
-    // Thread-local writer pool - eliminates allocation per serialize call
-    private static final ThreadLocal<JsonWriter> WRITER_CACHE =
-        ThreadLocal.withInitial(DslJsonService::newWriter);
+    // O(1) ClassLoader-safe caches bypassing DslJson's ConcurrentHashMap per call.
+    private static final ClassValue<JsonWriter.WriteObject<Object>> WRITER_BY_CLASS = new ClassValue<>() {
+        @Override
+        @SuppressWarnings("unchecked")
+        protected JsonWriter.WriteObject<Object> computeValue(Class<?> type) {
+            return (JsonWriter.WriteObject<Object>) DSL_JSON.tryFindWriter(type);
+        }
+    };
+    private static final ClassValue<JsonReader.ReadObject<?>> READER_BY_CLASS = new ClassValue<>() {
+        @Override
+        protected JsonReader.ReadObject<?> computeValue(Class<?> type) {
+            return DSL_JSON.tryFindReader(type);
+        }
+    };
 
-    // Pre-allocated null bytes
+    // Single lazy ThreadLocal holder: read-only threads never allocate a JsonReader and vice versa.
+    private static final ThreadLocal<ThreadJsonState> THREAD_STATE =
+            ThreadLocal.withInitial(ThreadJsonState::new);
+
+    // Pre-allocated empty & null bytes
+    private static final byte[] EMPTY_BYTES = new byte[0];
     private static final byte[] NULL_BYTES = "null".getBytes(StandardCharsets.UTF_8);
 
     // Shared immutable error response templates avoid rebuilding common payloads.
@@ -103,7 +120,7 @@ public final class DslJsonService {
     private DslJsonService() {}
 
     public static void warmup() {
-        JsonWriter writer = WRITER_CACHE.get();
+        JsonWriter writer = THREAD_STATE.get().writer();
         writer.reset();
         DirectJsonWriterRegistry.providerCount();
     }
@@ -133,10 +150,18 @@ public final class DslJsonService {
         return DSL_JSON.newWriter(WRITER_INITIAL_BYTES);
     }
 
-    private static void releaseOversizedWriter(JsonWriter writer) {
-        if (writer.getByteBuffer().length > WRITER_RETAIN_MAX_BYTES) {
-            WRITER_CACHE.set(newWriter());
+    private static void serializeWithCachedWriter(JsonWriter writer, Object obj) throws IOException {
+        JsonWriter.WriteObject<Object> writeObject = WRITER_BY_CLASS.get(obj.getClass());
+        if (writeObject != null) {
+            writeObject.write(writer, obj);
+        } else {
+            DSL_JSON.serialize(writer, obj);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> JsonReader.ReadObject<T> cachedReader(Class<T> clazz) {
+        return clazz == null ? null : (JsonReader.ReadObject<T>) READER_BY_CLASS.get(clazz);
     }
 
     /**
@@ -171,11 +196,11 @@ public final class DslJsonService {
         }
 
         try {
-            // Reuse ThreadLocal writer - no allocation
-            JsonWriter writer = WRITER_CACHE.get();
+            ThreadJsonState state = THREAD_STATE.get();
+            JsonWriter writer = state.writer();
             try {
                 writer.reset();
-                DSL_JSON.serialize(writer, obj);
+                serializeWithCachedWriter(writer, obj);
 
                 // Write directly to buffer
                 byte[] data = writer.getByteBuffer();
@@ -191,7 +216,7 @@ public final class DslJsonService {
                 out.put(data, 0, size);
                 return size;
             } finally {
-                releaseOversizedWriter(writer);
+                state.releaseOversizedWriter(writer);
             }
         } catch (Exception e) {
             String errorType = e.getClass().getName();
@@ -211,6 +236,18 @@ public final class DslJsonService {
     public static <T> T parse(byte[] bytes, Class<T> clazz) {
         if (bytes == null || bytes.length == 0) return null;
         try {
+            JsonReader.ReadObject<T> readObject = cachedReader(clazz);
+            if (readObject != null) {
+                JsonReader<Object> reader = THREAD_STATE.get().byteArrayReader();
+                try {
+                    reader.process(bytes, bytes.length);
+                    reader.getNextToken();
+                    if (reader.wasNull()) return null;
+                    return readObject.read(reader);
+                } finally {
+                    reader.process(EMPTY_BYTES, 0);
+                }
+            }
             return DSL_JSON.deserialize(clazz, bytes, bytes.length);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
@@ -235,6 +272,18 @@ public final class DslJsonService {
     public static <T> java.util.List<T> parseList(byte[] bytes, Class<T> elementType) {
         if (bytes == null || bytes.length == 0) return java.util.List.of();
         try {
+            JsonReader.ReadObject<T> readObject = cachedReader(elementType);
+            if (readObject != null) {
+                JsonReader<Object> reader = THREAD_STATE.get().byteArrayReader();
+                try {
+                    reader.process(bytes, bytes.length);
+                    reader.getNextToken();
+                    if (reader.wasNull()) return null;
+                    return reader.readCollection(readObject);
+                } finally {
+                    reader.process(EMPTY_BYTES, 0);
+                }
+            }
             return DSL_JSON.deserializeList(elementType, bytes, bytes.length);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + elementType.getName(), e);
@@ -251,13 +300,14 @@ public final class DslJsonService {
         }
 
         try {
-            JsonWriter writer = WRITER_CACHE.get();
+            ThreadJsonState state = THREAD_STATE.get();
+            JsonWriter writer = state.writer();
             try {
                 writer.reset();
-                DSL_JSON.serialize(writer, obj);
+                serializeWithCachedWriter(writer, obj);
                 return Arrays.copyOf(writer.getByteBuffer(), writer.size());
             } finally {
-                releaseOversizedWriter(writer);
+                state.releaseOversizedWriter(writer);
             }
         } catch (Exception e) {
             String errorType = e.getClass().getName();
@@ -286,6 +336,36 @@ public final class DslJsonService {
         } finally {
             // A cached JSON reader may retain its stream, but never its native input alias.
             if (input != null) input.close();
+        }
+    }
+
+    private static final class ThreadJsonState {
+        private JsonWriter writer;
+        // Dedicated byte[]-only reader (zero stream refill buffer retained).
+        private JsonReader<Object> byteArrayReader;
+
+        private JsonWriter writer() {
+            JsonWriter current = writer;
+            if (current == null) {
+                current = newWriter();
+                writer = current;
+            }
+            return current;
+        }
+
+        private void releaseOversizedWriter(JsonWriter current) {
+            if (current.getByteBuffer().length > WRITER_RETAIN_MAX_BYTES) {
+                writer = newWriter();
+            }
+        }
+
+        private JsonReader<Object> byteArrayReader() {
+            JsonReader<Object> current = byteArrayReader;
+            if (current == null) {
+                current = DSL_JSON.newReader(EMPTY_BYTES, 0);
+                byteArrayReader = current;
+            }
+            return current;
         }
     }
 
@@ -411,15 +491,16 @@ public final class DslJsonService {
      */
     public static byte[] serialize(Object obj) {
         if (obj == null) return NULL_BYTES;
-        JsonWriter writer = WRITER_CACHE.get();
+        ThreadJsonState state = THREAD_STATE.get();
+        JsonWriter writer = state.writer();
         try {
             writer.reset();
-            DSL_JSON.serialize(writer, obj);
+            serializeWithCachedWriter(writer, obj);
             return writer.toByteArray();
         } catch (Exception e) {
             throw new RuntimeException("Failed to serialize JSON: " + e.getMessage(), e);
         } finally {
-            releaseOversizedWriter(writer);
+            state.releaseOversizedWriter(writer);
         }
     }
 
@@ -429,15 +510,16 @@ public final class DslJsonService {
      */
     public static int getSerializedSize(Object obj) {
         if (obj == null) return NULL_BYTES.length;
-        JsonWriter writer = WRITER_CACHE.get();
+        ThreadJsonState state = THREAD_STATE.get();
+        JsonWriter writer = state.writer();
         try {
             writer.reset();
-            DSL_JSON.serialize(writer, obj);
+            serializeWithCachedWriter(writer, obj);
             return writer.size();
         } catch (Exception e) {
             throw new RuntimeException("Failed to get serialized size: " + e.getMessage(), e);
         } finally {
-            releaseOversizedWriter(writer);
+            state.releaseOversizedWriter(writer);
         }
     }
 

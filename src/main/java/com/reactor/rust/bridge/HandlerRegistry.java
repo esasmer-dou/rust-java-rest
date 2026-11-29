@@ -158,7 +158,7 @@ public class HandlerRegistry {
         if (result instanceof JsonProducerResponse response) result = response.producer();
         if (result instanceof RawResponse raw) {
             // The body and cached headers already have an exact size; do not serialize to size them.
-            long required = (long) RESPONSE_FRAME_HEADER_SIZE + raw.getEncodedHeaders().length + raw.getBody().length;
+            long required = (long) RESPONSE_FRAME_HEADER_SIZE + raw.encodedHeadersLength() + raw.getBody().length;
             if (required > MAX_ASYNC_RESPONSE_FRAME_BYTES) {
                 throw new IllegalStateException("async response frame too large: " + required);
             }
@@ -1500,7 +1500,7 @@ public class HandlerRegistry {
                     && entity.getBody() instanceof RawResponse raw && raw.getNativeId() > 0) {
                 int status = entity.getStatus() != null ? entity.getStatus().getCode() : 200;
                 written = writeStaticResponseFrame(raw.getNativeId(), raw.nativeStatus(status),
-                        encodeHeaders(entity.readOnlyHeaders()), raw.getEncodedHeaders(), out, offset);
+                        encodeHeaders(entity.readOnlyHeaders()), raw, out, offset);
             } else {
                 written = writeAnnotatedResultOnce(desc, result, out, offset);
             }
@@ -2259,15 +2259,15 @@ public class HandlerRegistry {
                     rawResponse.getNativeId(),
                     rawResponse.nativeStatus(statusCode),
                     entityHeaderBytes,
-                    rawResponse.getEncodedHeaders(),
+                    rawResponse,
                     out,
                     offset
             );
         }
 
-        byte[] rawHeaderBytes = rawResponse.getEncodedHeaders();
+        int rawHeaderLen = rawResponse.encodedHeadersLength();
         byte[] bodyBytes = rawResponse.getBody();
-        int headersLen = entityHeaderBytes.length + rawHeaderBytes.length;
+        int headersLen = entityHeaderBytes.length + rawHeaderLen;
         int totalSize = RESPONSE_FRAME_HEADER_SIZE + headersLen + bodyBytes.length;
         if (totalSize > out.capacity() - offset) {
             return -totalSize;
@@ -2281,8 +2281,8 @@ public class HandlerRegistry {
         if (entityHeaderBytes.length > 0) {
             out.put(entityHeaderBytes);
         }
-        if (rawHeaderBytes.length > 0) {
-            out.put(rawHeaderBytes);
+        if (rawHeaderLen > 0) {
+            rawResponse.writeEncodedHeadersTo(out);
         }
         if (bodyBytes.length > 0) {
             out.put(bodyBytes);
@@ -2294,11 +2294,12 @@ public class HandlerRegistry {
             int nativeId,
             int statusCode,
             byte[] entityHeaderBytes,
-            byte[] rawHeaderBytes,
+            RawResponse rawResponse,
             ByteBuffer out,
             int offset
     ) {
-        int headersLen = entityHeaderBytes.length + rawHeaderBytes.length;
+        int rawHeaderLen = rawResponse.encodedHeadersLength();
+        int headersLen = entityHeaderBytes.length + rawHeaderLen;
         int totalSize = RESPONSE_FRAME_HEADER_SIZE + headersLen;
         if (totalSize > out.capacity() - offset) {
             return -totalSize;
@@ -2312,8 +2313,8 @@ public class HandlerRegistry {
         if (entityHeaderBytes.length > 0) {
             out.put(entityHeaderBytes);
         }
-        if (rawHeaderBytes.length > 0) {
-            out.put(rawHeaderBytes);
+        if (rawHeaderLen > 0) {
+            rawResponse.writeEncodedHeadersTo(out);
         }
         return totalSize;
     }
@@ -2725,13 +2726,13 @@ public class HandlerRegistry {
             // Java byte frame unless an older runtime needs the ABI-29 fallback.
             if (result instanceof ResponseEntity<?> entity
                     && entity.getBody() instanceof RawResponse raw
-                    && raw.getNativeId() > 0 && raw.getEncodedHeaders().length == 0
+                    && raw.getNativeId() > 0 && raw.encodedHeadersLength() == 0
                     && entity.readOnlyHeaders().isEmpty()) {
                 return new AsyncResponseFrame(raw.getNativeId(),
                         raw.nativeStatus(entity.getStatus() == null ? 200 : entity.getStatus().getCode()));
             }
             if (result instanceof RawResponse raw && raw.getNativeId() > 0
-                    && raw.getEncodedHeaders().length == 0) {
+                    && raw.encodedHeadersLength() == 0) {
                 return new AsyncResponseFrame(raw.getNativeId(), defaultRawResponseStatus(raw));
             }
             buffer = acquireAsyncFrame(result);

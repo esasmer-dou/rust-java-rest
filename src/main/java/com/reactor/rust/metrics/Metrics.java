@@ -1,10 +1,9 @@
 package com.reactor.rust.metrics;
 
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.DoubleAdder;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Simple metrics registry with Prometheus-compatible output.
@@ -12,6 +11,52 @@ import java.util.concurrent.atomic.LongAdder;
  */
 public final class Metrics {
 
+    private static final String HTTP_REQUESTS_TOTAL = "http_requests_total";
+    private static final String HTTP_USER_REQUESTS_TOTAL = "http_user_requests_total";
+    private static final String HTTP_CONNECTIONS_TOTAL = "http_connections_total";
+    private static final String HTTP_CONNECTIONS_ACTIVE = "http_connections_active";
+    private static final String HTTP_REQUEST_DURATION_MS = "http_request_duration_ms";
+
+    private static final int IDX_REQUESTS_TOTAL = 0;
+    private static final int IDX_USER_REQUESTS_TOTAL = 1;
+    private static final int IDX_CONNECTIONS_TOTAL = 2;
+    private static final int IDX_GET = 3;
+    private static final int IDX_POST = 4;
+    private static final int IDX_PUT = 5;
+    private static final int IDX_PATCH = 6;
+    private static final int IDX_DELETE = 7;
+    private static final int IDX_HEAD = 8;
+    private static final int IDX_OPTIONS = 9;
+    private static final int IDX_1XX = 10;
+    private static final int IDX_2XX = 11;
+    private static final int IDX_3XX = 12;
+    private static final int IDX_4XX = 13;
+    private static final int IDX_5XX = 14;
+
+    private static final String[] KNOWN_COUNTER_NAMES = {
+        HTTP_REQUESTS_TOTAL,
+        HTTP_USER_REQUESTS_TOTAL,
+        HTTP_CONNECTIONS_TOTAL,
+        "http_requests_get_total",
+        "http_requests_post_total",
+        "http_requests_put_total",
+        "http_requests_patch_total",
+        "http_requests_delete_total",
+        "http_requests_head_total",
+        "http_requests_options_total",
+        "http_responses_1xx_total",
+        "http_responses_2xx_total",
+        "http_responses_3xx_total",
+        "http_responses_4xx_total",
+        "http_responses_5xx_total"
+    };
+
+    // Default histogram buckets (milliseconds for timing)
+    private static final double[] DEFAULT_BUCKETS = {
+        1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000
+    };
+
+    // Initialized after static constants because Registry reads KNOWN_COUNTER_NAMES and DEFAULT_BUCKETS.
     private static final Metrics INSTANCE = new Metrics();
 
     // The registry is detached when built-in metrics are disabled. This keeps optional
@@ -57,7 +102,7 @@ public final class Metrics {
     public void increment(String name, long value) {
         Registry current = registry;
         if (current != null) {
-            current.counters.computeIfAbsent(name, k -> new LongAdder()).add(value);
+            current.addCounter(name, value);
         }
     }
 
@@ -66,11 +111,7 @@ public final class Metrics {
      */
     public long getCounter(String name) {
         Registry current = registry;
-        if (current == null) {
-            return 0;
-        }
-        LongAdder adder = current.counters.get(name);
-        return adder != null ? adder.sum() : 0;
+        return current != null ? current.getCounter(name) : 0;
     }
 
     // ==================== GAUGES ====================
@@ -81,7 +122,7 @@ public final class Metrics {
     public void setGauge(String name, long value) {
         Registry current = registry;
         if (current != null) {
-            current.gauges.computeIfAbsent(name, k -> new AtomicLong()).set(value);
+            current.setGauge(name, value);
         }
     }
 
@@ -90,11 +131,7 @@ public final class Metrics {
      */
     public long getGauge(String name) {
         Registry current = registry;
-        if (current == null) {
-            return 0;
-        }
-        AtomicLong gauge = current.gauges.get(name);
-        return gauge != null ? gauge.get() : 0;
+        return current != null ? current.getGauge(name) : 0;
     }
 
     // ==================== HISTOGRAMS ====================
@@ -106,7 +143,7 @@ public final class Metrics {
     public void record(String name, double value) {
         Registry current = registry;
         if (current != null) {
-            current.histograms.computeIfAbsent(name, k -> new Histogram(k, DEFAULT_BUCKETS)).record(value);
+            current.histogram(name).record(value);
         }
     }
 
@@ -114,36 +151,24 @@ public final class Metrics {
      * Record a timing value in milliseconds.
      */
     public void recordTiming(String name, long millis) {
-        record(name, millis);
+        Registry current = registry;
+        if (current != null) {
+            current.histogram(name).recordLong(millis);
+        }
     }
-
-    // Default histogram buckets (milliseconds for timing)
-    private static final double[] DEFAULT_BUCKETS = {
-        1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000
-    };
 
     // ==================== HTTP METRICS ====================
 
     /**
-     * Record an HTTP request.
+     * Record an HTTP request with zero String allocations, zero ConcurrentHashMap lookups,
+     * and minimal JIT IR footprint for standard HTTP methods and status families.
      */
     public void recordRequest(String method, String path, int status, long durationMs) {
-        // Total requests
-        increment("http_requests_total");
-        if (isUserTrafficPath(path)) {
-            increment("http_user_requests_total");
+        Registry current = registry;
+        if (current == null) {
+            return;
         }
-
-        // Requests by method
-        increment("http_requests_" + method.toLowerCase(java.util.Locale.ROOT) + "_total");
-
-        // Requests by status
-        increment("http_responses_" + status / 100 + "xx_total");
-
-        // Request duration
-        recordTiming("http_request_duration_ms", durationMs);
-
-        // Active connections (increment at start, decrement at end - handled separately)
+        current.recordRequest(method, path, status, durationMs);
     }
 
     private static boolean isUserTrafficPath(String path) {
@@ -160,15 +185,25 @@ public final class Metrics {
      * Increment active connections.
      */
     public void connectionStarted() {
-        increment("http_connections_total");
-        setGauge("http_connections_active", getGauge("http_connections_active") + 1);
+        Registry current = registry;
+        if (current == null) {
+            return;
+        }
+        current.knownCounters[IDX_CONNECTIONS_TOTAL].incrementAndGet();
+        current.connectionsActiveTracked = true;
+        current.httpConnectionsActive.incrementAndGet();
     }
 
     /**
      * Decrement active connections.
      */
     public void connectionEnded() {
-        setGauge("http_connections_active", Math.max(0, getGauge("http_connections_active") - 1));
+        Registry current = registry;
+        if (current == null) {
+            return;
+        }
+        current.connectionsActiveTracked = true;
+        current.httpConnectionsActive.updateAndGet(v -> v > 0 ? v - 1 : 0);
     }
 
     // ==================== PROMETHEUS OUTPUT ====================
@@ -202,23 +237,37 @@ public final class Metrics {
         sb.append("# HELP http_requests_total Total HTTP requests\n");
         sb.append("# TYPE http_requests_total counter\n");
         if (current != null) {
-            for (Map.Entry<String, LongAdder> entry : current.counters.entrySet()) {
-                sb.append(entry.getKey().replace(".", "_")).append(" ").append(entry.getValue().sum()).append("\n");
+            for (int i = 0; i < KNOWN_COUNTER_NAMES.length; i++) {
+                long value = current.knownCounters[i].get();
+                if (value != 0) {
+                    sb.append(KNOWN_COUNTER_NAMES[i]).append(' ').append(value).append('\n');
+                }
+            }
+            for (Map.Entry<String, AtomicLong> entry : current.counters.entrySet()) {
+                sb.append(entry.getKey().replace(".", "_")).append(' ').append(entry.getValue().get()).append('\n');
             }
         }
-        sb.append("\n");
+        sb.append('\n');
 
         // Gauges
-        if (current != null && !current.gauges.isEmpty()) {
+        boolean hasKnownGauge = current != null && current.connectionsActiveTracked;
+        boolean hasCustomGauges = current != null && !current.gauges.isEmpty();
+        if (hasKnownGauge || hasCustomGauges) {
             sb.append("# TYPE gauge gauge\n");
-            for (Map.Entry<String, AtomicLong> entry : current.gauges.entrySet()) {
-                sb.append(entry.getKey().replace(".", "_")).append(" ").append(entry.getValue().get()).append("\n");
+            if (hasKnownGauge) {
+                sb.append(HTTP_CONNECTIONS_ACTIVE).append(' ').append(current.httpConnectionsActive.get()).append('\n');
             }
-            sb.append("\n");
+            for (Map.Entry<String, AtomicLong> entry : current.gauges.entrySet()) {
+                sb.append(entry.getKey().replace(".", "_")).append(' ').append(entry.getValue().get()).append('\n');
+            }
+            sb.append('\n');
         }
 
         // Histograms
         if (current != null) {
+            if (current.httpRequestDurationMs.hasSamples()) {
+                sb.append(current.httpRequestDurationMs.toPrometheusFormat());
+            }
             for (Map.Entry<String, Histogram> entry : current.histograms.entrySet()) {
                 sb.append(entry.getValue().toPrometheusFormat());
             }
@@ -230,52 +279,202 @@ public final class Metrics {
     /**
      * Reset all metrics.
      */
-    public void reset() {
-        Registry current = registry;
-        if (current != null) {
-            current.counters.clear();
-            current.gauges.clear();
-            current.histograms.clear();
+    public synchronized void reset() {
+        if (registry != null) {
+            // Swap in a fresh Registry so both maps and fixed hot-path counters stay consistent.
+            registry = new Registry();
         }
     }
 
+    private static int knownCounterIndex(String name) {
+        if (name == null || !name.startsWith("http_")) {
+            return -1;
+        }
+        for (int i = 0; i < KNOWN_COUNTER_NAMES.length; i++) {
+            if (KNOWN_COUNTER_NAMES[i].equals(name)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int httpMethodIndex(String method) {
+        if (method == null) {
+            return -1;
+        }
+        return switch (method) {
+            case "GET" -> IDX_GET;
+            case "POST" -> IDX_POST;
+            case "PUT" -> IDX_PUT;
+            case "PATCH" -> IDX_PATCH;
+            case "DELETE" -> IDX_DELETE;
+            case "HEAD" -> IDX_HEAD;
+            case "OPTIONS" -> IDX_OPTIONS;
+            default -> -1;
+        };
+    }
+
+    private static int httpStatusIndex(int status) {
+        int family = status / 100;
+        return (family >= 1 && family <= 5) ? (IDX_1XX + family - 1) : -1;
+    }
+
     private static final class Registry {
-        private final Map<String, LongAdder> counters = new ConcurrentHashMap<>();
+        private final Map<String, AtomicLong> counters = new ConcurrentHashMap<>();
         private final Map<String, AtomicLong> gauges = new ConcurrentHashMap<>();
         private final Map<String, Histogram> histograms = new ConcurrentHashMap<>();
+
+        // Pre-allocated fixed slots eliminate lazy volatile checks, CHM lookups, and Striped64 JIT bloat.
+        private final AtomicLong[] knownCounters = new AtomicLong[KNOWN_COUNTER_NAMES.length];
+        private final AtomicLong httpConnectionsActive = new AtomicLong();
+        private volatile boolean connectionsActiveTracked;
+        private final Histogram httpRequestDurationMs = new Histogram(HTTP_REQUEST_DURATION_MS, DEFAULT_BUCKETS);
+
+        private Registry() {
+            for (int i = 0; i < knownCounters.length; i++) {
+                knownCounters[i] = new AtomicLong();
+            }
+        }
+
+        private void recordRequest(String method, String path, int status, long durationMs) {
+            knownCounters[IDX_REQUESTS_TOTAL].incrementAndGet();
+            if (isUserTrafficPath(path)) {
+                knownCounters[IDX_USER_REQUESTS_TOTAL].incrementAndGet();
+            }
+            int methodIdx = httpMethodIndex(method);
+            if (methodIdx >= 0) {
+                knownCounters[methodIdx].incrementAndGet();
+            } else {
+                incrementCustomMethod(method);
+            }
+            int statusIdx = httpStatusIndex(status);
+            if (statusIdx >= 0) {
+                knownCounters[statusIdx].incrementAndGet();
+            } else {
+                incrementCustomStatus(status);
+            }
+            httpRequestDurationMs.recordLong(durationMs);
+        }
+
+        private void incrementCustomMethod(String method) {
+            String normalized = method == null ? "unknown" : method.toLowerCase(Locale.ROOT);
+            customCounter("http_requests_" + normalized + "_total").incrementAndGet();
+        }
+
+        private void incrementCustomStatus(int status) {
+            customCounter("http_responses_" + (status / 100) + "xx_total").incrementAndGet();
+        }
+
+        private AtomicLong customCounter(String name) {
+            AtomicLong existing = counters.get(name);
+            return existing != null ? existing : counters.computeIfAbsent(name, k -> new AtomicLong());
+        }
+
+        private void addCounter(String name, long value) {
+            int knownIdx = knownCounterIndex(name);
+            if (knownIdx >= 0) {
+                knownCounters[knownIdx].addAndGet(value);
+            } else {
+                customCounter(name).addAndGet(value);
+            }
+        }
+
+        private long getCounter(String name) {
+            int knownIdx = knownCounterIndex(name);
+            if (knownIdx >= 0) {
+                return knownCounters[knownIdx].get();
+            }
+            AtomicLong counter = counters.get(name);
+            return counter != null ? counter.get() : 0;
+        }
+
+        private void setGauge(String name, long value) {
+            if (HTTP_CONNECTIONS_ACTIVE.equals(name)) {
+                connectionsActiveTracked = true;
+                httpConnectionsActive.set(value);
+                return;
+            }
+            AtomicLong existing = gauges.get(name);
+            (existing != null ? existing : gauges.computeIfAbsent(name, k -> new AtomicLong())).set(value);
+        }
+
+        private long getGauge(String name) {
+            if (HTTP_CONNECTIONS_ACTIVE.equals(name)) {
+                return httpConnectionsActive.get();
+            }
+            AtomicLong gauge = gauges.get(name);
+            return gauge != null ? gauge.get() : 0;
+        }
+
+        private Histogram histogram(String name) {
+            if (HTTP_REQUEST_DURATION_MS.equals(name)) {
+                return httpRequestDurationMs;
+            }
+            Histogram existing = histograms.get(name);
+            return existing != null ? existing : histograms.computeIfAbsent(name, k -> new Histogram(k, DEFAULT_BUCKETS));
+        }
     }
 
     // ==================== HISTOGRAM CLASS ====================
 
-    private static class Histogram {
+    private static final class Histogram {
         private final String name;
         private final double[] buckets;
-        private final LongAdder[] bucketCounts;
-        private final DoubleAdder sum = new DoubleAdder();
-        private final LongAdder count = new LongAdder();
+        private final AtomicLong[] bucketCounts;
+        private final AtomicLong wholeSum = new AtomicLong();
+        private final AtomicLong fractionalSumBits = new AtomicLong();
 
         Histogram(String name, double[] buckets) {
             this.name = name;
             this.buckets = buckets.clone();
-            this.bucketCounts = new LongAdder[buckets.length + 1]; // +1 for +Inf bucket
+            this.bucketCounts = new AtomicLong[buckets.length + 1]; // +1 for +Inf bucket
             for (int i = 0; i < bucketCounts.length; i++) {
-                bucketCounts[i] = new LongAdder();
+                bucketCounts[i] = new AtomicLong();
             }
         }
 
-        void record(double value) {
-            sum.add(value);
-            count.increment();
+        void recordLong(long value) {
+            wholeSum.addAndGet(value);
+            bucketCounts[findBucketIndex(value)].incrementAndGet();
+        }
 
-            // Find bucket
-            int bucketIndex = buckets.length; // Default to +Inf
-            for (int i = 0; i < buckets.length; i++) {
-                if (value <= buckets[i]) {
-                    bucketIndex = i;
-                    break;
+        void record(double value) {
+            long asLong = (long) value;
+            if (asLong == value && value > Long.MIN_VALUE && value < Long.MAX_VALUE) {
+                wholeSum.addAndGet(asLong);
+            } else {
+                addFractional(value);
+            }
+            bucketCounts[findBucketIndex(value)].incrementAndGet();
+        }
+
+        private int findBucketIndex(double value) {
+            double[] bounds = buckets;
+            for (int i = 0; i < bounds.length; i++) {
+                if (value <= bounds[i]) {
+                    return i;
                 }
             }
-            bucketCounts[bucketIndex].increment();
+            return bounds.length;
+        }
+
+        private void addFractional(double value) {
+            for (;;) {
+                long currentBits = fractionalSumBits.get();
+                long nextBits = Double.doubleToRawLongBits(Double.longBitsToDouble(currentBits) + value);
+                if (fractionalSumBits.compareAndSet(currentBits, nextBits)) {
+                    return;
+                }
+            }
+        }
+
+        boolean hasSamples() {
+            for (AtomicLong bucket : bucketCounts) {
+                if (bucket.get() != 0) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         String toPrometheusFormat() {
@@ -286,17 +485,18 @@ public final class Metrics {
 
             long cumulative = 0;
             for (int i = 0; i < buckets.length; i++) {
-                cumulative += bucketCounts[i].sum();
+                cumulative += bucketCounts[i].get();
                 sb.append(name).append("_bucket{le=\"").append(buckets[i]).append("\"} ")
-                  .append(cumulative).append("\n");
+                  .append(cumulative).append('\n');
             }
 
-            // +Inf bucket
-            cumulative += bucketCounts[buckets.length].sum();
-            sb.append(name).append("_bucket{le=\"+Inf\"} ").append(cumulative).append("\n");
+            // +Inf bucket equals total sample count
+            cumulative += bucketCounts[buckets.length].get();
+            sb.append(name).append("_bucket{le=\"+Inf\"} ").append(cumulative).append('\n');
 
-            sb.append(name).append("_sum ").append(sum.sum()).append("\n");
-            sb.append(name).append("_count ").append(count.sum()).append("\n\n");
+            double totalSum = wholeSum.get() + Double.longBitsToDouble(fractionalSumBits.get());
+            sb.append(name).append("_sum ").append(totalSum).append('\n');
+            sb.append(name).append("_count ").append(cumulative).append("\n\n");
 
             return sb.toString();
         }

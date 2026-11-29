@@ -14,6 +14,7 @@ final class AsyncFrameBufferPool {
 
     private final AtomicReferenceArray<ByteBuffer> buffers;
     private final int configuredCapacity;
+    private final int capacityMask; // >= 0 when configuredCapacity is a power of two
     private final int initialBufferBytes;
     private final int retainMaxBytes;
     private final int frameMaxBytes;
@@ -37,6 +38,9 @@ final class AsyncFrameBufferPool {
             throw new IllegalArgumentException("invalid async frame buffer limits");
         }
         this.configuredCapacity = configuredCapacity;
+        this.capacityMask = configuredCapacity > 0 && (configuredCapacity & (configuredCapacity - 1)) == 0
+                ? configuredCapacity - 1
+                : -1;
         this.initialBufferBytes = initialBufferBytes;
         this.retainMaxBytes = retainMaxBytes;
         this.frameMaxBytes = frameMaxBytes;
@@ -141,9 +145,23 @@ final class AsyncFrameBufferPool {
         return wantDirect ? ByteBuffer.allocateDirect(capacity) : ByteBuffer.allocate(capacity);
     }
 
+    private int startSlot() {
+        int tid = (int) Thread.currentThread().threadId();
+        return capacityMask >= 0 ? (tid & capacityMask) : Math.floorMod(tid, configuredCapacity);
+    }
+
+    private int wrapSlot(int slot) {
+        if (capacityMask >= 0) {
+            return slot & capacityMask;
+        }
+        return slot < configuredCapacity ? slot : slot - configuredCapacity;
+    }
+
     private ByteBuffer poll(boolean wantDirect, int requiredCapacity) {
-        // Reuse the compact working set without a contended cursor on every completion.
-        for (int index = 0; index < configuredCapacity; index++) {
+        // Spread CAS probes across slots per thread instead of contending on slot 0.
+        int start = startSlot();
+        for (int step = 0; step < configuredCapacity; step++) {
+            int index = wrapSlot(start + step);
             ByteBuffer candidate = buffers.get(index);
             if (candidate != null && candidate.isDirect() == wantDirect
                     && candidate.capacity() >= requiredCapacity
@@ -155,7 +173,9 @@ final class AsyncFrameBufferPool {
     }
 
     private boolean offer(ByteBuffer buffer) {
-        for (int index = 0; index < configuredCapacity; index++) {
+        int start = startSlot();
+        for (int step = 0; step < configuredCapacity; step++) {
+            int index = wrapSlot(start + step);
             if (buffers.get(index) == null && buffers.compareAndSet(index, null, buffer)) {
                 return true;
             }
@@ -165,7 +185,9 @@ final class AsyncFrameBufferPool {
 
     // A heap-only warm pool must not force a new direct allocation on every native response.
     private boolean replaceOtherKind(ByteBuffer buffer) {
-        for (int index = 0; index < configuredCapacity; index++) {
+        int start = startSlot();
+        for (int step = 0; step < configuredCapacity; step++) {
+            int index = wrapSlot(start + step);
             ByteBuffer previous = buffers.get(index);
             if (previous != null && previous.isDirect() != buffer.isDirect()
                     && buffers.compareAndSet(index, previous, buffer)) {

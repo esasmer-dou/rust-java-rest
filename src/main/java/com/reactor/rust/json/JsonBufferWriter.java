@@ -10,30 +10,49 @@ import java.nio.ByteBuffer;
  */
 public final class JsonBufferWriter {
 
-    private static final ThreadLocal<byte[]> NUMBER_BUFFER =
-            ThreadLocal.withInitial(() -> new byte[32]);
-    private static final ThreadLocal<StringScratch> STRING_BUFFER =
-            ThreadLocal.withInitial(StringScratch::new);
+    private static final ThreadLocal<ThreadState> THREAD_STATE =
+            ThreadLocal.withInitial(ThreadState::new);
 
     private static final class StringScratch {
         private final char[] chars = new char[128];
         private final byte[] bytes = new byte[6 * chars.length];
     }
-    private static final ThreadLocal<JsonBufferWriter> REUSABLE_WRITER =
-            ThreadLocal.withInitial(JsonBufferWriter::new);
-    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
+    private static final class ThreadState {
+        private final byte[] numberBuffer = new byte[32];
+        private StringScratch stringScratch;
+        private final JsonBufferWriter writer = new JsonBufferWriter(this);
+
+        private StringScratch stringScratch() {
+            StringScratch current = stringScratch;
+            if (current == null) {
+                current = new StringScratch();
+                stringScratch = current;
+            }
+            return current;
+        }
+    }
+
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
+    private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
+    private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
+    private static final byte[] MIN_LONG_BYTES = "-9223372036854775808".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+    private final ThreadState threadState;
     private ByteBuffer out;
     private int start;
     private int limit;
     private int cursor;
     private int required;
 
-    private JsonBufferWriter() {
+    private JsonBufferWriter(ThreadState threadState) {
+        this.threadState = threadState;
         reset(null, 0);
     }
 
     private JsonBufferWriter(ByteBuffer out, int offset) {
+        this.threadState = null;
         reset(out, offset);
     }
 
@@ -47,16 +66,20 @@ public final class JsonBufferWriter {
      * <p>The returned writer must be used synchronously and not stored beyond the current write call.</p>
      */
     public static JsonBufferWriter reusable(ByteBuffer out, int offset) {
-        return REUSABLE_WRITER.get().reset(out, offset);
+        return THREAD_STATE.get().writer.reset(out, offset);
     }
 
     // End the framework write scope without pinning its heap/direct/native buffer on a worker.
     static void releaseReusableBuffer(ByteBuffer buffer) {
-        JsonBufferWriter writer = REUSABLE_WRITER.get();
+        JsonBufferWriter writer = THREAD_STATE.get().writer;
         if (writer.out == buffer) {
             writer.out = null;
             writer.limit = 0;
         }
+    }
+
+    private ThreadState scratchState() {
+        return threadState != null ? threadState : THREAD_STATE.get();
     }
 
     private JsonBufferWriter reset(ByteBuffer out, int offset) {
@@ -235,7 +258,7 @@ public final class JsonBufferWriter {
             return;
         }
         // Bulk-copy chars so the UTF-8 loop has neither String coder branches nor NIO checks.
-        StringScratch scratch = STRING_BUFFER.get();
+        StringScratch scratch = scratchState().stringScratch();
         int start = 0;
         while (start < value.length()) {
             int end = start + Math.min(scratch.chars.length, value.length() - start);
@@ -398,12 +421,12 @@ public final class JsonBufferWriter {
     }
 
     public JsonBufferWriter bool(boolean value) {
-        rawAscii(value ? "true" : "false");
+        writeBytes(value ? TRUE_BYTES : FALSE_BYTES);
         return this;
     }
 
     public JsonBufferWriter nullValue() {
-        rawAscii("null");
+        writeBytes(NULL_BYTES);
         return this;
     }
 
@@ -421,23 +444,21 @@ public final class JsonBufferWriter {
 
     private void writeLong(long value) {
         if (value == Long.MIN_VALUE) {
-            rawAscii("-9223372036854775808");
+            writeBytes(MIN_LONG_BYTES);
             return;
         }
         if (value < 0) {
             writeByte('-');
             value = -value;
         }
-        byte[] digits = NUMBER_BUFFER.get();
+        byte[] digits = scratchState().numberBuffer;
         int pos = digits.length;
         do {
             long next = value / 10;
             digits[--pos] = (byte) ('0' + (value - next * 10));
             value = next;
         } while (value != 0);
-        while (pos < digits.length) {
-            writeByte(digits[pos++]);
-        }
+        writeBytes(digits, pos, digits.length - pos);
     }
 
     private void unicodeEscape(char ch) {
