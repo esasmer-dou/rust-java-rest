@@ -77,6 +77,8 @@ public final class RouteScanner {
 
             // Register all routes with Rust
             NativeBridge.registerRoutes(routes);
+            registerScopedDtoDecodeRoutes(routes, registry, NativeBridge::supportsScopedDtoDecode,
+                    NativeBridge::registerScopedDtoDecode);
 
             if (FrameworkLogger.isInfoEnabled()) {
                 int patternRoutes = 0;
@@ -88,6 +90,32 @@ public final class RouteScanner {
                 FrameworkLogger.info("[RUST] Routes registered: exact="
                         + (routes.size() - patternRoutes) + " pattern=" + patternRoutes);
             }
+        }
+    }
+
+    static int registerScopedDtoDecodeRoutes(List<RouteDef> routes, HandlerRegistry registry,
+            java.util.function.BooleanSupplier capability, java.util.function.IntConsumer registration) {
+        boolean requested = routes.stream().anyMatch(route -> registry.usesScopedDtoDecode(route.handlerId));
+        if (!requested) return 0;
+        if (!capability.getAsBoolean()) {
+            FrameworkLogger.info("[RUST] Scoped DTO-decode capability unavailable; selecting legacy heap body dispatch");
+            return 0;
+        }
+        int registered = 0;
+        for (RouteDef route : routes) {
+            if (registry.usesScopedDtoDecode(route.handlerId) && !registry.isGuarded(route.handlerId)) {
+                registration.accept(route.handlerId);
+                registered++;
+            }
+        }
+        return registered;
+    }
+
+    static void selectRequestMetadata(RouteDef route, MethodMetadata metadata,
+            boolean fullQuery, boolean fullHeaders) {
+        // Default on since the 2026-11-28 paired measurement (RD-06): +2.3% RPS at c16, neutral at c64.
+        if (PropertiesLoader.getBoolean("reactor.rust.request-metadata.selective-enabled", true)) {
+            route.selectRequestMetadata(metadata, fullQuery, fullHeaders);
         }
     }
 
@@ -569,8 +597,10 @@ public final class RouteScanner {
                     routeInfo.requestType.getName(),
                     routeInfo.responseType.getName(),
                     bodyless,
-                    legacyV4 || directNeedsPathParams || (metadata.needsPathParams && !generatedPath),
-                    legacyV4 || directNeedsQueryParams || (metadata.needsQueryParams && !generatedQuery),
+                    requestGuard != null || legacyV4 || directNeedsPathParams
+                            || (metadata.needsPathParams && !generatedPath),
+                    requestGuard != null || legacyV4 || directNeedsQueryParams
+                            || (metadata.needsQueryParams && !generatedQuery),
                     requestGuard != null || legacyV4 || directNeedsHeaders || metadata.needsHeaders,
                     asyncRoute,
                     routeInfo.maxRequestBodyBytes,
@@ -620,6 +650,9 @@ public final class RouteScanner {
                     jniAdmission.maxPending,
                     jniAdmission.queueTimeoutMs
             );
+            selectRequestMetadata(route, metadata,
+                    requestGuard != null || legacyV4 || directNeedsQueryParams,
+                    requestGuard != null || legacyV4 || directNeedsHeaders);
             routes.add(route);
             RoutePlanRegistry.getInstance().add(RouteExecutionPlan.from(
                     route,

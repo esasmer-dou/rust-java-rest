@@ -158,7 +158,12 @@ class NativeHttpTransportTlsTest {
             var cancelled = awaitAdmission(() -> client.request("GET", "/", null, null, 5000, 0, true)
                     .execute(String.class).toCompletableFuture(),
                     attempt -> awaitBlackholeAcceptance(attempt, accepted));
-            assertTrue(cancelled.cancel(true), () -> "Handshake was no longer pending: " + cancelled);
+                cancelled.cancel(true);
+                // Native acknowledgement can finish a derived future before cancel() returns.
+                // Assert the terminal cause, not which side won that publication race.
+                Throwable cancellation = assertThrows(Exception.class,
+                        () -> cancelled.get(2, TimeUnit.SECONDS));
+                assertInstanceOf(java.util.concurrent.CancellationException.class, rootCause(cancellation));
         }
         // A successful call in the same runtime proves cancellation acknowledged its reservations.
         property("test.tls.ready-url", "https://localhost:" + server.getAddress().getPort());

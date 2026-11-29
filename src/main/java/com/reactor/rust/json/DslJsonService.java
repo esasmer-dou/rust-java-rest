@@ -11,6 +11,7 @@ import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Objects;
 import java.util.ServiceConfigurationError;
 
 /**
@@ -156,7 +157,7 @@ public final class DslJsonService {
             DirectJsonWriter<Object> directWriter =
                     (DirectJsonWriter<Object>) findDirectWriter(obj.getClass());
             if (directWriter != null) {
-                return directWriter.write(obj, out, offset);
+                return directWriter.writeScoped(obj, out, offset);
             }
         }
 
@@ -268,47 +269,65 @@ public final class DslJsonService {
 
     /**
      * Deserialize directly from a ByteBuffer-backed stream.
-     * This avoids the JNI byte[] copy for modern handlers.
+     * Eligible scoped DTO decoders avoid the JNI byte[] copy; DSL-JSON still refills its reader buffer.
      */
     public static <T> T parse(ByteBuffer buffer, int length, Class<T> clazz) {
         if (buffer == null || length <= 0) return null;
+        ByteBufferInputStream input = null;
         try {
-            ByteBuffer duplicate = buffer.duplicate();
-            duplicate.position(0);
-            duplicate.limit(Math.min(length, duplicate.capacity()));
-            return DSL_JSON.deserialize(clazz, new ByteBufferInputStream(duplicate));
+            input = new ByteBufferInputStream(buffer, Math.min(length, buffer.capacity()));
+            return DSL_JSON.deserialize(clazz, input);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
         } catch (IOException e) {
             throw new BadRequestException("Malformed JSON request body", e);
         } catch (Exception e) {
             throw new RuntimeException("Failed to parse JSON: " + e.getMessage(), e);
+        } finally {
+            // A cached JSON reader may retain its stream, but never its native input alias.
+            if (input != null) input.close();
         }
     }
 
     private static final class ByteBufferInputStream extends InputStream {
-        private final ByteBuffer buffer;
+        private ByteBuffer buffer;
+        private final int length;
+        private int position;
 
-        private ByteBufferInputStream(ByteBuffer buffer) {
-            this.buffer = buffer;
+        private ByteBufferInputStream(ByteBuffer buffer, int length) {
+            // Absolute reads preserve caller state; only limit expansion needs a private view.
+            this.buffer = length > buffer.limit() ? buffer.duplicate().limit(length) : buffer;
+            this.length = length;
         }
 
         @Override
         public int read() throws IOException {
-            if (!buffer.hasRemaining()) {
+            if (buffer == null) throw new IOException("Request decode scope is closed");
+            if (position >= length) {
                 return -1;
             }
-            return buffer.get() & 0xFF;
+            int value = buffer.get(position) & 0xFF;
+            position++;
+            return value;
         }
 
         @Override
         public int read(byte[] bytes, int off, int len) throws IOException {
-            if (!buffer.hasRemaining()) {
+            if (buffer == null) throw new IOException("Request decode scope is closed");
+            Objects.checkFromIndexSize(off, len, bytes.length);
+            if (len == 0) return 0;
+            if (position >= length) {
                 return -1;
             }
-            int toRead = Math.min(len, buffer.remaining());
-            buffer.get(bytes, off, toRead);
+            int toRead = Math.min(len, length - position);
+            buffer.get(position, bytes, off, toRead);
+            position += toRead;
             return toRead;
+        }
+
+        @Override
+        public void close() {
+            buffer = null;
         }
     }
 

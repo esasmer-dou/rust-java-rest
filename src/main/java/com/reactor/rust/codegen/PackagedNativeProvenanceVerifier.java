@@ -42,18 +42,44 @@ public final class PackagedNativeProvenanceVerifier {
             contract = readProperties(input, contractFile.toString());
         }
         for (String abi : ABI_KEYS) {
-            if (!required(contract, abi).matches("[1-9][0-9]*")) {
+            boolean omitted = contract.getProperty("artifact.variant", "full").equals("rest-redis")
+                    && (abi.equals("dubbo.abi") || abi.equals("glowroot.abi"));
+            if (!required(contract, abi).matches(omitted ? "0" : "[1-9][0-9]*")) {
                 throw new IllegalStateException("Invalid ABI contract: " + abi);
             }
         }
+        String variant = contract.getProperty("artifact.variant", "full").trim();
+        if (!variant.equals("full") && !variant.equals("rest-redis")) {
+            throw new IllegalStateException("Unsupported native artifact variant: " + variant);
+        }
+        if (variant.equals("rest-redis")) {
+            requireEquals(contract, "rest.abi", "29", "contract");
+            requireEquals(contract, "redis.abi", "6", "contract");
+            requireEquals(contract, "features", "redis", "contract");
+        }
         try (JarFile jar = new JarFile(jarPath.toFile())) {
+            var candidateEntries = new HashSet<String>();
+            if (variant.equals("rest-redis")) {
+                candidateEntries.add(ROOT_MANIFEST);
+                for (String platform : PLATFORMS) {
+                    candidateEntries.add(required(contract, platform + ".resource"));
+                    candidateEntries.add("native/" + platform + "/native-provenance.properties");
+                }
+            }
             var names = new HashSet<String>();
             for (var entries = jar.entries(); entries.hasMoreElements();) {
-                String name = entries.nextElement().getName();
+                JarEntry entry = entries.nextElement();
+                String name = entry.getName();
                 if (name.startsWith("native/") && !names.add(name)) {
                     throw new IllegalStateException(jarPath + ": duplicate native entry " + name);
                 }
+                if (variant.equals("rest-redis") && name.startsWith("native/")
+                        && !entry.isDirectory() && !candidateEntries.contains(name)) {
+                    throw new IllegalStateException(jarPath + ": unexpected REST+Redis native entry " + name);
+                }
             }
+            String candidateRevision = null;
+            String candidateVersion = null;
             for (String platform : PLATFORMS) {
                 String binaryName = required(contract, platform + ".resource");
                 if (!binaryName.startsWith("native/" + platform + "/") || binaryName.contains("..")) {
@@ -68,11 +94,31 @@ public final class PackagedNativeProvenanceVerifier {
                     manifest = readProperties(input, jarPath + "!/" + selected);
                 }
                 requireEquals(manifest, "schema", "2", selected);
+                if (!variant.equals(manifest.getProperty("artifact.variant", "full").trim())) {
+                    throw new IllegalStateException(selected + ": native artifact variant mismatch");
+                }
+                if (variant.equals("rest-redis")) requireEquals(manifest, "features", "redis", selected);
                 for (String abi : ABI_KEYS) {
                     requireEquals(manifest, abi, required(contract, abi), selected);
                 }
+                String glibcKey = platform + ".glibc-minimum";
+                if (contract.containsKey(glibcKey)) {
+                    requireEquals(manifest, glibcKey, required(contract, glibcKey), selected);
+                }
                 required(manifest, "source.revision");
                 required(manifest, "crate.version");
+                if (variant.equals("rest-redis")) {
+                    if (candidateRevision == null) {
+                        candidateRevision = required(manifest, "source.revision");
+                        candidateVersion = required(manifest, "crate.version");
+                    }
+                    requireEquals(manifest, "source.revision", candidateRevision, selected);
+                    requireEquals(manifest, "crate.version", candidateVersion, selected);
+                    String platformRevision = platform + ".source.revision";
+                    if (manifest.containsKey(platformRevision)) {
+                        requireEquals(manifest, platformRevision, candidateRevision, selected);
+                    }
+                }
                 String expected = required(manifest, platform + ".sha256");
                 String actual;
                 try (InputStream input = jar.getInputStream(binary)) {

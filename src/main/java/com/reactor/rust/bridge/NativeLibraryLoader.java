@@ -32,7 +32,7 @@ public final class NativeLibraryLoader {
     private static final String LIBRARY_NAME = "rust_hyper";
     private static final long TEMP_FILE_NONCE = System.nanoTime() ^ System.currentTimeMillis();
     private static final AtomicLong TEMP_FILE_SEQUENCE = new AtomicLong();
-    private static boolean loaded = false;
+    private static volatile boolean loaded = false;
     private static volatile LoadedArtifact loadedArtifact =
             LoadedArtifact.external("not-loaded", "unknown", "unknown");
 
@@ -354,6 +354,7 @@ public final class NativeLibraryLoader {
     static NativeProvenance.BuildInfo validateRuntimeProvenance(
             String nativeBuildInfo, int expectedRestAbi, NativeProvenance.Manifest manifest) {
         NativeProvenance.BuildInfo buildInfo = NativeProvenance.parseBuildInfo(nativeBuildInfo);
+        boolean restRedis = NativeProvenance.isRestRedisBuild(buildInfo);
         if (buildInfo.restAbi() != expectedRestAbi) {
             throw new IllegalStateException(
                     "Native build provenance ABI mismatch: expected " + expectedRestAbi
@@ -367,14 +368,14 @@ public final class NativeLibraryLoader {
                             + " but binary reported " + buildInfo.redisAbi()
             );
         }
-        if (buildInfo.dubboAbi() != NativeBridge.EXPECTED_DUBBO_NATIVE_ABI_VERSION) {
+        if (!restRedis && buildInfo.dubboAbi() != NativeBridge.EXPECTED_DUBBO_NATIVE_ABI_VERSION) {
             throw new IllegalStateException(
                     "Native Dubbo build provenance ABI mismatch: expected "
                             + NativeBridge.EXPECTED_DUBBO_NATIVE_ABI_VERSION
                             + " but binary reported " + buildInfo.dubboAbi()
             );
         }
-        if (buildInfo.glowrootAbi() != NativeBridge.EXPECTED_GLOWROOT_NATIVE_ABI_VERSION) {
+        if (!restRedis && buildInfo.glowrootAbi() != NativeBridge.EXPECTED_GLOWROOT_NATIVE_ABI_VERSION) {
             throw new IllegalStateException(
                     "Native Glowroot build provenance ABI mismatch: expected "
                             + NativeBridge.EXPECTED_GLOWROOT_NATIVE_ABI_VERSION
@@ -383,6 +384,13 @@ public final class NativeLibraryLoader {
         }
 
         if (manifest != null) {
+            if (!manifest.variant().equals(restRedis ? "rest-redis" : "full")) {
+                throw new IllegalStateException("Native artifact variant does not match the loaded binary");
+            }
+            if (manifest.features() != null
+                    && !manifest.features().equals(NativeProvenance.canonicalFeatures(buildInfo.features()))) {
+                throw new IllegalStateException("Native manifest features do not match the loaded binary");
+            }
             if (!manifest.sourceRevision().equals(buildInfo.sourceRevision())) {
                 throw new IllegalStateException(
                         "Packaged native source revision mismatch: manifest="

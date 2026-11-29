@@ -281,6 +281,9 @@ registry and startup-only route-plan objects. If `@ReactorApplication(metrics = 
 
 ## Idle Native Trim
 
+For buffer lifetime and the distinction between pool byte estimates and process
+RSS, see [response buffer ownership](response-pool-ownership.md).
+
 Native allocator retention can keep RSS/anonymous memory elevated after a burst even when the Java
 heap is small. The framework exposes an optional idle-only policy for this case:
 
@@ -545,6 +548,32 @@ metadata, thread stacks, request bursts, and JIT/runtime state.
 | Hot predictable JSON | `JsonBufferWriter` or direct writer | `@RustRoute` plus optional `@DirectQuery*` / `@DirectPath*` | Avoids DTO graph and serializer buffer |
 | File/download/export | `FileResponse` | route `responseType = FileResponse.class` | File body stays out of Java heap |
 | Immutable static file | `FileResponse` + `@NativeStaticFileRoute` | `@NativeStaticFileRoute` | Rust serves path directly after startup |
+
+### Serving assets from a JAR
+
+Use this path for files that change only when you build a new JAR, such as a versioned JavaScript bundle or CSS file. For files that change while the app is running, keep the existing filesystem or dynamic response path.
+
+1. After copying resources and before packaging, run the following command with the framework JAR and its runtime dependencies on the classpath. Here they are in `lib/`:
+
+   ```sh
+   java -cp 'lib/*' com.reactor.rust.http.PackagedAsset target/classes/static/app.js application/javascript
+   ```
+
+2. Include the original file, `app.js.asset`, and `app.js.asset-gzip` if generated, under `static/` in the JAR. The manifest contains the content type and a hash for each representation. The gzip file is kept only if it is smaller.
+
+3. Register an exact `GET` route without parameters. Use the matched Java and native artifacts from the same release; an older ABI 29 binary need not contain the additive asset export.
+
+   ```java
+   @GetMapping(value = "/assets/app.js", responseType = FileResponse.class)
+   @NativeStaticFileRoute
+   public FileResponse appJs() {
+       return FileResponse.packagedAsset(AssetsController.class, "/static/app.js");
+   }
+   ```
+
+At startup the app verifies the packaged bytes and extracts them into a private directory under `java.io.tmpdir`. With a read-only container root, mount a writable, disk-backed `emptyDir` there. A normal JVM shutdown removes the extracted files; pod replacement also clears the `emptyDir`. Size the volume for the asset set and possible leftovers after forced shutdowns.
+
+Rust serves the bytes without calling the Java handler again. It selects gzip when accepted and uses the selected representation's ETag for `304 Not Modified`. The route serves full responses, not byte ranges. The process allows up to 256 registrations and 64 MiB of extracted bytes across both variants. Up to 1 MiB can be retained inline in total, subject to `reactor.rust.static-file.inline-max-bytes` per file; larger files use the existing bounded file stream. A missing or mismatched asset fails startup rather than serving a partial deployment.
 
 ## Runtime Flow By JSON Path
 

@@ -96,7 +96,7 @@ Parent, codegen sınıflarını compiler yolunda tutar. Processor sınıfları r
 | `ReactorStartupProcessor` | Component factory, route, condition, config binding, client ve index üretir |
 | `DirectJsonWriterProcessor` | Desteklenen response record'ları için direct writer üretir |
 | `reactor:doctor` | Yaygın dependency ve config hatalarını bulur |
-| `reactor:verify-aot` | Generated startup ve route yüzeyini doğrular |
+| `reactor:verify-aot` | Varsayılan REST paketi, `core-runtime` ve `rest-redis` için derlemede üretilen başlangıç dosyalarını kontrol eder. Rota indeksini de zorunlu kılmak için `reactor.aot.requireRoutes=true` ayarlayın. |
 | `reactor:verify-native-abi` | Paketlemeden önce Java/native sözleşmesini doğrular |
 
 Generated dosyalar build çıktısıdır. Bu dosyaları commit etmeyin ve elle değiştirmeyin.

@@ -19,9 +19,11 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -31,6 +33,29 @@ import static org.junit.jupiter.api.Assertions.*;
 /** No simulated transport: every success/failure below crosses a real loopback socket and JNI. */
 @EnabledIfSystemProperty(named = "reactor.http-client.native-test-library", matches = ".+")
 class NativeHttpTransportTest {
+    @Test
+    void byteArrayDecoderPreservesEmptyAndBinaryBodiesWithAndWithoutBreaker() throws Exception {
+        byte[] binary = {0, (byte) 0xff, 31};
+        server.createContext("/binary", exchange -> respond(exchange, 200, binary));
+        server.createContext("/empty", exchange -> respond(exchange, 200, new byte[0]));
+        open();
+        var breaker = new CircuitBreakerState(8, 8, 50, 1000, 1, true);
+        for (String path : List.of("/binary", "/empty")) {
+            byte[] expected = path.equals("/binary") ? binary : new byte[0];
+            assertArrayEquals(expected, get(path, 2000, 0).execute(byte[].class)
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS));
+            assertArrayEquals(expected, get(path, 2000, 0).executeResponse(byte[].class)
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS).body());
+            assertArrayEquals(expected, get(path, 2000, 0)
+                    .circuitExecute(byte[].class, breaker, breaker.acquirePermission())
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS));
+            assertArrayEquals(expected, get(path, 2000, 0)
+                    .circuitExecuteResponse(byte[].class, breaker, breaker.acquirePermission())
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS).body());
+        }
+        assertEquals(CircuitBreakerState.Phase.CLOSED, breaker.phase());
+    }
+
     private HttpServer server;
     private ThreadPoolExecutor serverWorkers;
     private final List<ReactorHttpClientRuntime> runtimes = new ArrayList<>();
@@ -39,19 +64,299 @@ class NativeHttpTransportTest {
     private ReactorHttpClientRuntime.Client client;
 
     @Test
+    void localCapacityFailureKeepsThe503RestContract() throws Exception {
+        property("reactor.http-client.max-inflight", "1");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        server.createContext("/held", exchange -> {
+            entered.countDown();
+            try { release.await(3, TimeUnit.SECONDS); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            respond(exchange, 200, "ok");
+        });
+        open();
+        var admitted = get("/held", 2000, 0).execute(String.class).toCompletableFuture();
+        try {
+            assertTrue(entered.await(1, TimeUnit.SECONDS));
+            var rejected = assertThrows(CompletionException.class,
+                    () -> get("/held", 2000, 0).execute(String.class).toCompletableFuture().join());
+            assertInstanceOf(NativeHttpAdmissionException.class, rejected.getCause());
+            assertEquals(503, com.reactor.rust.exception.HttpErrorMapper.map(rejected).status());
+        } finally { release.countDown(); }
+        assertEquals("ok", admitted.get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void nativeTargetsMatchUriValidationAndEscapingWithoutReparsingOrdinaryPaths() {
+        open();
+        String origin = System.getProperty("test.native.base-url");
+        for (String basePath : List.of("", "/base%20path", "/m\u00fc\u015fteri", "/e\u0301", "/\ud83d\ude00")) {
+            property("test.native.base-url", origin + basePath);
+            var owner = runtime.client("test.native.base-url");
+            for (int ch = 0; ch < 128; ch++) {
+                for (String prefix : List.of("/a", "/a?value=")) {
+                    String path = prefix + (char) ch + "b";
+                    String expected;
+                    try {
+                        expected = java.net.URI.create(origin + basePath + path).toASCIIString();
+                    } catch (IllegalArgumentException invalid) {
+                        assertThrows(IllegalArgumentException.class, () -> owner
+                                .request("GET", path, null, null, 2000, 0, true).prepareNative(null));
+                        continue;
+                    }
+                    assertEquals(expected, owner.request("GET", path, null, null, 2000, 0, true)
+                            .prepareNative(null).uri, basePath + " char=" + ch);
+                }
+            }
+            for (String path : List.of("/ordinary", "//not-an-origin/path", "/%2f%2F%20", "/%252F%00%0D%0A", "/./../item",
+                    "/a-._~!$&'()*+,;=:@/b?x=a/b?c", "/a?x=[value]", "/fragment#part",
+                    "/m\u00fc\u015fteri", "/e\u0301")) {
+                String expected = java.net.URI.create(origin + basePath + path).toASCIIString();
+                assertEquals(expected, owner.request("GET", path, null, null, 2000, 0, true)
+                        .prepareNative(null).uri, basePath + path);
+                assertEquals(java.net.URI.create(origin + basePath + path + "?city=%C4%B0stanbul%20%2B").toASCIIString(),
+                        owner.request("GET", path, null, null, 2000, 0, true)
+                                .query("city", "\u0130stanbul +").prepareNative(null).uri);
+            }
+            for (String path : List.of("/bad space", "/bad\\path", "/bad\r\nInjected", "/%", "/%2", "/%xz",
+                    "/bad[value]", "/bad\u0000", "/{unresolved}")) {
+                assertThrows(IllegalArgumentException.class, () -> owner
+                        .request("GET", path, null, null, 2000, 0, true).prepareNative(null), basePath + path);
+            }
+        }
+        for (String basePath : List.of("/\ud800", "/\udc00")) {
+            property("test.native.base-url", origin + basePath);
+            var owner = assertDoesNotThrow(() -> runtime.client("test.native.base-url"));
+            for (String path : List.of("/ordinary", "/e\u0301")) {
+                var original = java.net.URI.create(origin + basePath + path);
+                String expected;
+                try {
+                    expected = original.toASCIIString();
+                } catch (RuntimeException failure) {
+                    assertThrows(failure.getClass(), () -> owner
+                            .request("GET", path, null, null, 2000, 0, true).prepareNative(null));
+                    continue;
+                }
+                assertEquals(expected, owner.request("GET", path, null, null, 2000, 0, true)
+                        .prepareNative(null).uri);
+            }
+        }
+    }
+
+    @Test
+    void nativeMetadataPreservesJdkHeaderValuesAndMethodValidationWithoutJdkRequestGraph() {
+        open();
+        var request = get("/headers-parity", 2000, 0)
+                .header("X-Case", " \tvalue \t").header("x-case", "value")
+                .header("X-Case", "second").header("X-Empty", "  ")
+                .header("X-Latin", "\u00e9\u00ff").header("X-Tab", "a\tb");
+        var expected = java.net.http.HttpRequest.newBuilder(java.net.URI.create("http://localhost/"))
+                .header("Accept", "application/json")
+                .header("X-Case", " \tvalue \t").header("x-case", "value")
+                .header("X-Case", "second").header("X-Empty", "  ")
+                .header("X-Latin", "\u00e9\u00ff").header("X-Tab", "a\tb").build().headers();
+        var actual = request.prepareNative(null);
+        var grouped = new java.util.TreeMap<String, List<String>>(String.CASE_INSENSITIVE_ORDER);
+        for (int i = 0; i < actual.headers.length; i += 2) {
+            grouped.computeIfAbsent(actual.headers[i], ignored -> new ArrayList<>()).add(actual.headers[i + 1]);
+        }
+        assertEquals(expected.map(), grouped);
+        assertEquals(2000, actual.timeoutMs);
+        var padded = get("/headers-parity", 2000, 0)
+                .header("X-Padded", " ".repeat(8192) + "value\t ").prepareNative(null);
+        assertEquals("value", padded.headers[padded.headers.length - 1]);
+        for (String value : List.of("\rvalue", "value\n", "a\u0000b", "a\u007fb", "\u0100")) {
+            assertThrows(IllegalArgumentException.class, () -> java.net.http.HttpRequest.newBuilder()
+                    .uri(java.net.URI.create("http://localhost/")).header("X-Bad", value));
+            assertThrows(IllegalArgumentException.class, () -> get("/headers-parity", 2000, 0)
+                    .header("X-Bad", value).prepareNative(null));
+        }
+        for (String name : List.of("", " X-Bad", "X Bad", "X-\u00e9", "X-Bad:")) {
+            assertThrows(IllegalArgumentException.class, () -> get("/headers-parity", 2000, 0)
+                    .header(name, "value").prepareNative(null));
+        }
+        for (String method : List.of("", "BAD METHOD", "GET\r", "CONNECT")) {
+            assertThrows(IllegalArgumentException.class, () -> client
+                    .request(method, "/headers-parity", null, null, 2000, 0, false).prepareNative(null));
+        }
+        assertEquals("CUSTOM-VERB", client.request("custom-verb", "/headers-parity", null, null, 2000, 0, false)
+                .prepareNative(null).method);
+    }
+
+    @Test
+    void nativeNullAndEmptyBodyKeepDistinctContentTypesAndInvalidHeadersReleaseAdmission() throws Exception {
+        // A completed future may still be unwinding its bounded completion callback.
+        property("reactor.http-client.max-inflight", "2");
+        var calls = new AtomicInteger();
+        server.createContext("/body-policy", exchange -> {
+            calls.incrementAndGet();
+            respond(exchange, 200, String.valueOf(exchange.getRequestHeaders().getFirst("Content-Type")));
+        });
+        open();
+        assertEquals("null", get("/body-policy", 2000, 0).execute(String.class).toCompletableFuture().join());
+        assertEquals("application/json; charset=utf-8", client.request("POST", "/body-policy", null, null, 2000, 0, false)
+                .body(new byte[0]).execute(String.class).toCompletableFuture().join());
+        for (String name : List.of("Host", "Content-Length", "Transfer-Encoding", "Connection", "Expect", "Upgrade")) {
+            var failure = assertThrows(CompletionException.class, () -> get("/body-policy", 2000, 0).header(name, "invalid")
+                    .execute(String.class).toCompletableFuture().join());
+            try {
+                java.net.http.HttpRequest.newBuilder().header(name, "invalid");
+                assertInstanceOf(IllegalStateException.class, failure.getCause());
+            } catch (IllegalArgumentException rejectedByJdk) {
+                assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+            }
+            assertEquals("null", get("/body-policy", 2000, 0).execute(String.class).toCompletableFuture().join());
+        }
+        assertEquals(8, calls.get(), "Invalid requests must never reach the socket");
+    }
+
+    @Test
+    void nativeEncodedByteLimitAndRawProviderHeaderBudgetSurviveFlatMetadata() {
+        property("reactor.http-client.max-request-bytes", "8");
+        property("test.native.header-provider", "true");
+        property("test.native.header-count", "1");
+        property("test.native.header-value", " ".repeat(8180) + "ok");
+        server.createContext("/limits", exchange -> respond(exchange, 200, "ok"));
+        open();
+        var bytes = assertThrows(CompletionException.class, () -> client
+                .request("POST", "/limits", null, null, 2000, 0, false).body("\u00e9".repeat(5))
+                .execute(String.class).toCompletableFuture().join());
+        assertEquals(413, assertInstanceOf(HttpClientException.class, bytes.getCause()).status());
+        var headers = assertThrows(CompletionException.class, () -> get("/limits", 2000, 0)
+                .execute(String.class).toCompletableFuture().join());
+        assertEquals(413, assertInstanceOf(HttpClientException.class, headers.getCause()).status());
+        property("test.native.header-value", "value");
+        assertEquals("ok", get("/limits", 2000, 0).execute(String.class).toCompletableFuture().join());
+    }
+
+    @Test
+    void framedEmptySmallAndChunkedBodiesPreservePayloadAndNativeOwnership() throws Exception {
+        property("reactor.http-client.max-response-bytes", "8192");
+        byte[] payload = new byte[128];
+        java.util.Arrays.fill(payload, (byte) 0xa5);
+        server.createContext("/framed-small", exchange -> respond(exchange, 200, payload));
+        server.createContext("/framed-empty", exchange -> {
+            exchange.sendResponseHeaders(204, -1);
+            exchange.close();
+        });
+        server.createContext("/framed-head", exchange -> {
+            exchange.getResponseHeaders().set("Content-Length", "4096");
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+        });
+        server.createContext("/framed-chunked", exchange -> {
+            exchange.sendResponseHeaders(200, 0);
+            try (var output = exchange.getResponseBody()) {
+                for (int i = 0; i < payload.length; i += 16) {
+                    output.write(payload, i, 16);
+                    output.flush();
+                }
+            }
+            exchange.close();
+        });
+        open();
+        for (int attempt = 0; attempt < 4; attempt++) {
+            for (String path : List.of("/framed-small", "/framed-chunked")) {
+                assertArrayEquals(payload, get(path, 2000, 0).execute(byte[].class)
+                        .toCompletableFuture().get(3, TimeUnit.SECONDS));
+            }
+            assertEquals(0, get("/framed-empty", 2000, 0).execute(byte[].class)
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS).length);
+            assertEquals(0, client.request("HEAD", "/framed-head", null, null, 2000, 0, false)
+                    .execute(byte[].class).toCompletableFuture().get(3, TimeUnit.SECONDS).length);
+            for (String path : List.of("/framed-small", "/framed-empty", "/framed-chunked")) {
+                try (var response = get(path, 2000, 0).executeNativeResponse()
+                        .toCompletableFuture().get(3, TimeUnit.SECONDS)) {
+                    assertTrue(response.ownsNativeResponse());
+                    assertEquals(0, response.getBody().length);
+                }
+            }
+        }
+    }
+
+    @Test
+    void nativeBodyTransferDoesNotMaterializePayloadAndCanBeAbandoned() throws Exception {
+        byte[] payload = new byte[48 * 1024];
+        property("reactor.http-client.max-response-bytes", Integer.toString(payload.length));
+        java.util.Arrays.fill(payload, (byte) 0xa5);
+        server.createContext("/owned-body", exchange -> respond(exchange, 206, payload));
+        open();
+        for (int i = 0; i < 16; i++) {
+            var response = get("/owned-body", 2000, 0).executeNativeResponse()
+                    .toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertTrue(response.getNativeId() > 0);
+            assertTrue(response.ownsNativeResponse());
+            assertEquals(0, response.getBody().length, "The payload must remain native");
+            response.close();
+            response.close();
+            assertFalse(response.ownsNativeResponse());
+        }
+        assertArrayEquals(payload, get("/owned-body", 2000, 0).execute(byte[].class)
+                .toCompletableFuture().get(3, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void defaultRequestHeadersAreSharedWithoutCachingCallsOrContext() {
+        try (var transport = new NativeHttpTransport()) {
+            var first = transport.prepare("GET", "http://localhost/one", 1000, "/one",
+                    "application/json", null, null, List.of());
+            var second = transport.prepare("GET", "http://localhost/two", 2000, "/two",
+                    "application/json", null, List.of(), List.of());
+            assertNotSame(first, second);
+            assertSame(first.headers, second.headers);
+            assertArrayEquals(new String[]{"Accept", "application/json"}, first.headers);
+            assertEquals("http://localhost/two", second.uri);
+            assertEquals(2000, second.timeoutMs);
+            assertEquals("/two", second.path());
+
+            var supplied = new java.util.ArrayList<>(List.of("X-Caller", "one"));
+            var custom = transport.prepare("GET", first.uri, 1000, "/one",
+                    "application/json", null, supplied, List.of());
+            supplied.set(1, "changed");
+            assertNotSame(first.headers, custom.headers);
+            assertArrayEquals(new String[]{"Accept", "application/json", "X-Caller", "one"}, custom.headers);
+
+            AtomicInteger contexts = new AtomicInteger();
+            OutboundHeaderProvider provider = target -> target.accept("X-Context", "" + contexts.incrementAndGet());
+            var contextual = transport.prepare("GET", first.uri, 1000, "/one",
+                    "application/json", null, null, List.of(provider));
+            var next = transport.prepare("GET", first.uri, 1000, "/one",
+                    "application/json", null, null, List.of(provider));
+            assertArrayEquals(new String[]{"Accept", "application/json", "X-Context", "1"}, contextual.headers);
+            assertArrayEquals(new String[]{"Accept", "application/json", "X-Context", "2"}, next.headers);
+            assertArrayEquals(new String[]{"Accept", "application/json"}, first.headers);
+
+            assertThrows(IllegalArgumentException.class, () -> transport.prepare("CONNECT", first.uri,
+                    1000, "/one", "application/json", null, null, List.of()));
+            assertThrows(IllegalArgumentException.class, () -> transport.prepare("GET\r\n", first.uri,
+                    1000, "/one", "application/json", null, null, List.of()));
+            assertThrows(HttpClientException.class, () -> transport.prepare("GET", "a".repeat(9000),
+                    1000, "/one", "application/json", null, null, List.of()));
+        }
+    }
+
+    @Test
+    void fixedRequestHeadersDoNotBypassHeaderLimitsOrValidation() {
+        property("reactor.http-client.max-headers", "1");
+        try (var transport = new NativeHttpTransport()) {
+            assertArrayEquals(new String[]{"Accept", "application/json"}, transport.prepare("GET",
+                    "http://localhost/one", 1000, "/one", "application/json", null, null, List.of()).headers);
+            assertThrows(HttpClientException.class, () -> transport.prepare("POST", "http://localhost/one",
+                    1000, "/one", "application/json", "application/json", null, List.of()));
+            assertThrows(HttpClientException.class, () -> transport.prepare("GET", "http://localhost/one",
+                    1000, "/one", "application/json", null, List.of("X-Caller", "one"), List.of()));
+            assertThrows(IllegalArgumentException.class, () -> transport.prepare("GET", "http://localhost/one",
+                    1000, "/one", "application/json\r\nInjected: yes", null, null, List.of()));
+        }
+    }
+
+    @Test
     void preparedMetadataIsSharedButCallsBodiesAndMutationsAreIndependent() throws Exception {
+        property("reactor.http-client.native.prepared-requests-enabled", "true");
         var calls = new AtomicInteger();
         server.createContext("/base/prepared", exchange -> respond(exchange, 200,
                 calls.incrementAndGet() + ":" + exchange.getRequestURI().getRawQuery()));
-        ClassLoader previousLoader = Thread.currentThread().getContextClassLoader();
-        Thread.currentThread().setContextClassLoader(new ClassLoader(previousLoader) {
-            @Override
-            public java.util.Enumeration<java.net.URL> getResources(String name) throws IOException {
-                return name.equals("META-INF/services/" + OutboundHeaderProvider.class.getName())
-                        ? java.util.Collections.emptyEnumeration() : super.getResources(name);
-            }
-        });
-        try { open(); } finally { Thread.currentThread().setContextClassLoader(previousLoader); }
+        openWithoutHeaderProviders();
         property("test.native.base-url", System.getProperty("test.native.base-url") + "/base");
         var owner = runtime.client("test.native.base-url");
         var plan = owner.prepare("GET", "/prepared", null, null, 2000, 0, true);
@@ -60,16 +365,108 @@ class NativeHttpTransportTest {
         assertNotSame(first, second);
         assertNotNull(first.nativeMetadata());
         assertSame(first.nativeMetadata(), second.nativeMetadata());
+        assertEquals(NativeOutboundHttp.supportsPreparedRequests(), first.nativeMetadata().preparedId > 0);
         var breaker = new CircuitBreakerState(64, 16, 50, 1000, 1, true);
         assertEquals("1:null", HttpCircuitBreakerInvocation.execute(first, String.class, breaker,
                 breaker.acquirePermission()).toCompletableFuture().get(3, TimeUnit.SECONDS));
         assertEquals("2:null", second.execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        try (var owned = plan.request().executeNativeResponse().toCompletableFuture().get(3, TimeUnit.SECONDS)) {
+            assertTrue(owned.ownsNativeResponse());
+            assertEquals(0, owned.getBody().length, "Prepared requests must preserve native body ownership");
+        }
         var mutated = plan.request().query("name", "İzmir").header("X-Per-Call", "one");
         assertNull(mutated.nativeMetadata());
-        assertEquals("3:name=%C4%B0zmir", mutated.execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertEquals("4:name=%C4%B0zmir", mutated.execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
         assertSame(first.nativeMetadata(), plan.request().nativeMetadata());
         assertThrows(IllegalArgumentException.class, () -> owner.prepare("GET", "/prepared", null, "bad\r\nvalue", 2000, 0, true));
         assertThrows(HttpClientException.class, () -> owner.prepare("GET", "/" + "a".repeat(9000), null, null, 2000, 0, true));
+    }
+
+    @Test
+    void nativePreparationDefaultsOffAndIsFixedForTheRuntimeLifetime() throws Exception {
+        server.createContext("/prepared-off", exchange -> respond(exchange, 200, "unchanged"));
+        openWithoutHeaderProviders();
+        property("reactor.http-client.native.prepared-requests-enabled", "true");
+        var plan = client.prepare("GET", "/prepared-off", null, null, 2000, 0, true);
+        assertEquals(0, plan.request().nativeMetadata().preparedId);
+        assertEquals("unchanged", plan.request().execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        property("reactor.http-client.native.prepared-requests-enabled", "false");
+        var next = openWithoutHeaderProviders();
+        assertEquals(0, next.client("test.native.base-url")
+                .prepare("GET", "/prepared-off", null, null, 2000, 0, true).request().nativeMetadata().preparedId);
+    }
+
+    @Test
+    void preparedAndDynamicRequestsPreserveEncodedTargetHostAndLargeBody() throws Exception {
+        property("reactor.http-client.native.prepared-requests-enabled", "true");
+        property("reactor.http-client.max-response-bytes", "49152");
+        byte[] body = new byte[49152];
+        java.util.Arrays.fill(body, (byte) 0xa5);
+        String path = "/wire/%C4%B0zmir%2Fitem?key=%252F&key=+&empty=";
+        var calls = new AtomicInteger();
+        server.createContext("/wire/", exchange -> {
+            assertEquals(path, exchange.getRequestURI().toASCIIString());
+            assertEquals("127.0.0.1:" + server.getAddress().getPort(), exchange.getRequestHeaders().getFirst("Host"));
+            calls.incrementAndGet();
+            respond(exchange, 200, body);
+        });
+        openWithoutHeaderProviders();
+        var plan = client.prepare("GET", path, null, null, 2000, 0, true);
+        assertEquals(NativeOutboundHttp.supportsPreparedRequests(), plan.request().nativeMetadata().preparedId > 0);
+        assertArrayEquals(body, plan.request().execute(byte[].class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        assertArrayEquals(body, get(path, 2000, 0).execute(byte[].class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        try (var owned = plan.request().executeNativeResponse().toCompletableFuture().get(3, TimeUnit.SECONDS)) {
+            assertTrue(owned.ownsNativeResponse());
+            assertEquals(0, owned.getBody().length);
+        }
+        assertEquals(3, calls.get());
+    }
+
+    private ReactorHttpClientRuntime openWithoutHeaderProviders() {
+        ClassLoader previousLoader = Thread.currentThread().getContextClassLoader();
+        Thread.currentThread().setContextClassLoader(new ClassLoader(previousLoader) {
+            @Override
+            public java.util.Enumeration<java.net.URL> getResources(String name) throws IOException {
+                return name.equals("META-INF/services/" + OutboundHeaderProvider.class.getName())
+                        ? java.util.Collections.emptyEnumeration() : super.getResources(name);
+            }
+        });
+        try { return open(); } finally { Thread.currentThread().setContextClassLoader(previousLoader); }
+    }
+
+    @Test
+    void nativePreparedRequestsAreBoundedDeduplicatedAndRejectForeignIds() {
+        open();
+        if (!NativeOutboundHttp.supportsPreparedRequests()) {
+            assertFalse(Boolean.getBoolean("reactor.http-client.prepared-required"));
+            return;
+        }
+        long handle = NativeOutboundHttp.create(1, 1, 1, 1, 1, 1024, 8192, 16, 8192,
+                1048576, 1000, 1000);
+        try {
+            String origin = System.getProperty("test.native.base-url");
+            NativeOutboundHttp.register(handle, origin);
+            String[] headers = {"Accept", "application/json"};
+            int first = NativeOutboundHttp.prepare(handle, "GET", origin + "/bounded/0", headers);
+            assertEquals(1, first);
+            assertEquals(first, NativeOutboundHttp.prepare(handle, "GET", origin + "/bounded/0", headers));
+            assertThrows(RuntimeException.class, () -> NativeOutboundHttp.sendPrepared(handle, 4096,
+                    Integer.MIN_VALUE, new byte[0], 1000, 0, false));
+            assertThrows(RuntimeException.class, () -> NativeOutboundHttp.sendPrepared(handle, 4096,
+                    65, new byte[0], 1000, 0, false));
+            assertThrows(RuntimeException.class, () -> NativeOutboundHttp.prepare(handle, "GET",
+                    "http://unregistered.invalid/path", headers));
+            assertThrows(RuntimeException.class, () -> NativeOutboundHttp.prepare(handle, "GET",
+                    origin + "/bounded/invalid", new String[]{"Content-Length", "5"}));
+            for (int index = 1; index < 64; index++) {
+                assertEquals(index + 1, NativeOutboundHttp.prepare(handle, "GET", origin + "/bounded/" + index, headers));
+            }
+            assertEquals(0, NativeOutboundHttp.prepare(handle, "GET", origin + "/bounded/full", headers),
+                    "A full optimization cache must fall back without increasing its bound");
+        } finally {
+            NativeOutboundHttp.stop(handle);
+            NativeOutboundHttp.destroy(handle);
+        }
     }
 
     @Test
@@ -145,17 +542,306 @@ class NativeHttpTransportTest {
 
     @Test
     void unusedHeaderFieldsStillRejectMalformedFrameLengths() {
-        var valid = java.nio.ByteBuffer.allocate(12).putInt(4).putInt(123).putInt(456).flip();
-        byte[] unchanged = valid.array().clone();
+        byte[] frameBytes = java.nio.ByteBuffer.allocate(12).putInt(4).putInt(123).putInt(456).array();
+        byte[] unchanged = frameBytes.clone();
+        var valid = new NativeHttpTransport.CompletionMetadata();
+        valid.reset(frameBytes);
         NativeHttpTransport.skipHeaderField(valid);
         assertEquals(456, valid.getInt());
-        assertArrayEquals(unchanged, valid.array());
+        assertArrayEquals(unchanged, frameBytes);
         for (int invalid : new int[]{-1, 1, Integer.MAX_VALUE}) {
-            var frame = java.nio.ByteBuffer.allocate(4).putInt(invalid).flip();
+            var frame = new NativeHttpTransport.CompletionMetadata();
+            frame.reset(java.nio.ByteBuffer.allocate(4).putInt(invalid).array());
             assertThrows(IllegalStateException.class, () -> NativeHttpTransport.skipHeaderField(frame));
         }
+        var truncated = new NativeHttpTransport.CompletionMetadata();
+        truncated.reset(new byte[3]);
         assertThrows(java.nio.BufferUnderflowException.class,
-                () -> NativeHttpTransport.skipHeaderField(java.nio.ByteBuffer.allocate(3)));
+                () -> NativeHttpTransport.skipHeaderField(truncated));
+    }
+
+    @Test
+    void completionMetadataCursorPreservesBigEndianValuesAndClearsBetweenFrames() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        for (long id : new long[]{0, -1, Long.MIN_VALUE, Long.MAX_VALUE, 0x12345678abcdef01L}) {
+            byte[] frame = java.nio.ByteBuffer.allocate(12).putLong(id).putInt(Integer.MIN_VALUE).array();
+            cursor.reset(frame);
+            assertEquals(id, cursor.getLong());
+            assertEquals(Integer.MIN_VALUE, cursor.getInt());
+            assertFalse(cursor.hasRemaining());
+            assertThrows(java.nio.BufferUnderflowException.class, cursor::getInt);
+            cursor.reset(frame);
+            cursor.clear();
+            assertEquals(0, cursor.remaining(), "Idle workers must release the previous frame");
+            assertThrows(java.nio.BufferUnderflowException.class, cursor::getInt);
+        }
+        cursor.reset(new byte[7]);
+        assertThrows(java.nio.BufferUnderflowException.class, cursor::getLong);
+        cursor.clear();
+        assertThrows(IllegalStateException.class, () -> cursor.skip(-1));
+        assertThrows(IllegalStateException.class, () -> cursor.skip(1));
+    }
+
+    @Test
+    void responseHeadersRemainImmutableAndIndependentOfStatusBodyAndJniFrame() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        byte[] headers = headerFrame("x-empty", "", "x-latin", "\u00e9\u00ff", "set-cookie", "first", "set-cookie", "second");
+        byte[] firstFrame = java.nio.ByteBuffer.allocate(headers.length + 12)
+                .putInt(200).put(headers).putInt(4).putInt(123).array();
+        cursor.reset(firstFrame);
+        assertEquals(200, cursor.getInt());
+        var first = cursor.readHeaders(4, true);
+        assertEquals(List.of("first", "second"), first.allValues("set-cookie"));
+        assertEquals("\u00e9\u00ff", first.firstValue("x-latin").orElseThrow());
+        assertEquals("", first.firstValue("x-empty").orElseThrow());
+        assertEquals(4, cursor.getInt());
+        assertEquals(123, cursor.getInt());
+        assertFalse(cursor.hasRemaining());
+        java.util.Arrays.fill(firstFrame, (byte) 0);
+        cursor.clear();
+        cursor.reset(java.nio.ByteBuffer.allocate(headers.length + 8).putInt(201).put(headers).putInt(0).array());
+        assertEquals(201, cursor.getInt());
+        var second = cursor.readHeaders(4, true);
+        assertEquals(first, second);
+        assertNotSame(first, second, "Completion workers must not retain response header graphs");
+        assertEquals(0, cursor.getInt());
+        assertFalse(cursor.hasRemaining());
+        assertThrows(UnsupportedOperationException.class, () -> first.allValues("set-cookie").add("third"));
+        assertThrows(UnsupportedOperationException.class, () -> first.map().clear());
+    }
+
+    @Test
+    void smallHeaderFramesPreserveJdkNormalizationDuplicatesAndFrameOwnership() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        for (String[] fields : List.of(new String[]{}, new String[]{"x", ""},
+                new String[]{"Content-Type", " application/json "},
+                new String[]{"x-latin", "\u00e9\u00ff", "Content-Length", "128"},
+                new String[]{"set-cookie", "first", "set-cookie", "second"},
+                new String[]{"x", "same", "x", "same"})) {
+            var reference = new HashMap<String, List<String>>();
+            for (int i = 0; i < fields.length; i += 2) {
+                reference.computeIfAbsent(fields[i], key -> new ArrayList<>()).add(fields[i + 1]);
+            }
+            var expected = java.net.http.HttpHeaders.of(reference, (name, value) -> true);
+            byte[] frame = headerFrame(fields);
+            cursor.reset(frame);
+            var actual = cursor.readHeaders(2, true);
+            assertEquals(expected, actual);
+            assertFalse(cursor.hasRemaining());
+            java.util.Arrays.fill(frame, (byte) 0);
+            cursor.clear();
+            assertEquals(expected, actual, "Returned headers must not depend on the JNI frame");
+            assertThrows(UnsupportedOperationException.class, () -> actual.map().clear());
+        }
+        cursor.reset(headerFrame("X-Name", "first", "x-name", "second"));
+        assertThrows(IllegalArgumentException.class, () -> cursor.readHeaders(2, true),
+                "Case-colliding names must retain the existing HttpHeaders.of contract");
+        byte[] twoHeaders = headerFrame("x", "first", "y", "second");
+        cursor.reset(java.util.Arrays.copyOf(twoHeaders, twoHeaders.length - 1));
+        assertThrows(IllegalStateException.class, () -> cursor.readHeaders(2, true));
+    }
+
+    @Test
+    void standardAndSameLengthHeaderValuesRemainIndependent() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        for (String value : List.of("application/json", "application/octet-stream",
+                "application/json; charset=utf-8", "text/plain; charset=utf-8")) {
+            cursor.reset(headerFrame("content-type", value, "content-length", "128"));
+            var headers = cursor.readHeaders(2, true);
+            assertTrue(headers.map().containsKey("content-type"));
+            assertEquals(value, headers.firstValue("content-type").orElseThrow());
+            assertEquals("128", headers.firstValue("content-length").orElseThrow());
+            String changed = value.substring(0, value.length() - 1) + "X";
+            cursor.reset(headerFrame("content-type", changed, "x-user-value", "\u00e9"));
+            var next = cursor.readHeaders(2, true);
+            assertEquals(changed, next.firstValue("content-type").orElseThrow());
+            assertEquals("\u00e9", next.firstValue("x-user-value").orElseThrow());
+            assertEquals(value, headers.firstValue("content-type").orElseThrow());
+        }
+        cursor.reset(headerFrame("Content-Type", "application/json", "content-typeX", "custom"));
+        var mixed = cursor.readHeaders(2, true);
+        assertTrue(mixed.map().containsKey("Content-Type"));
+        assertEquals("custom", mixed.firstValue("content-typeX").orElseThrow());
+        cursor.clear();
+        assertEquals(0, cursor.remaining());
+    }
+
+    @Test
+    void headerFramesAboveTheInitialMapCapacityPreserveEveryValue() {
+        var fields = new String[64];
+        var reference = new HashMap<String, List<String>>();
+        for (int i = 0; i < 32; i++) {
+            String name = "x-header-" + (i % 20);
+            String value = "value-" + i;
+            fields[i * 2] = name;
+            fields[i * 2 + 1] = value;
+            reference.computeIfAbsent(name, key -> new ArrayList<>()).add(value);
+        }
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        byte[] frame = headerFrame(fields);
+        cursor.reset(frame);
+        var actual = cursor.readHeaders(32, true);
+        assertEquals(java.net.http.HttpHeaders.of(reference, (name, value) -> true), actual);
+        assertFalse(cursor.hasRemaining());
+        java.util.Arrays.fill(frame, (byte) 0);
+        cursor.clear();
+        assertEquals(List.of("value-0", "value-20"), actual.allValues("x-header-0"));
+        assertEquals("value-19", actual.firstValue("x-header-19").orElseThrow());
+    }
+
+    @Test
+    void changingHeadersAndDuplicateOrderRemainIndependentOfPreviousResponses() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        cursor.reset(headerFrame("x-name", "first", "set-cookie", "one", "set-cookie", "two"));
+        var first = cursor.readHeaders(3, true);
+        cursor.clear();
+        cursor.reset(headerFrame("x-name", "other", "set-cookie", "one", "set-cookie", "two"));
+        var changed = cursor.readHeaders(3, true);
+        assertNotSame(first, changed);
+        assertEquals("other", changed.firstValue("x-name").orElseThrow());
+        cursor.reset(headerFrame("x-name", "other", "set-cookie", "two", "set-cookie", "one"));
+        var orderOnly = cursor.readHeaders(3, true);
+        assertNotSame(changed, orderOnly);
+        assertEquals(List.of("two", "one"), orderOnly.allValues("set-cookie"));
+        cursor.reset(headerFrame("x-next", "other", "set-cookie", "two", "set-cookie", "one"));
+        var reordered = cursor.readHeaders(3, true);
+        assertNotSame(orderOnly, reordered);
+        assertEquals(List.of("two", "one"), reordered.allValues("set-cookie"));
+        assertEquals(List.of("one", "two"), first.allValues("set-cookie"));
+        assertEquals("first", first.firstValue("x-name").orElseThrow());
+    }
+
+    @Test
+    void parsingDoesNotRetainSmallOrLargeResponseHeaderGraphs() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        for (int size : new int[]{1023, 1024, 1025}) {
+            byte[] frame = headerFrame("x", "a".repeat(size - 13));
+            assertEquals(size, frame.length);
+            cursor.reset(frame);
+            var first = cursor.readHeaders(1, true);
+            cursor.clear();
+            cursor.reset(frame.clone());
+            var second = cursor.readHeaders(1, true);
+            assertEquals(first, second);
+            assertNotSame(first, second);
+        }
+        byte[] small = headerFrame("x", "small");
+        cursor.reset(small);
+        var original = cursor.readHeaders(1, true);
+        cursor.reset(headerFrame("x", "b".repeat(1012)));
+        cursor.readHeaders(1, true);
+        cursor.reset(small);
+        var afterLarge = cursor.readHeaders(1, true);
+        assertNotSame(original, afterLarge);
+        cursor.clear();
+        cursor.reset(small);
+        assertNotSame(afterLarge, cursor.readHeaders(1, true));
+        cursor.reset(headerFrame());
+        var empty = cursor.readHeaders(0, true);
+        cursor.reset(headerFrame());
+        assertEquals(empty, cursor.readHeaders(0, true));
+        assertTrue(empty.map().isEmpty());
+    }
+
+    @Test
+    void idleCompletionWorkerProducesIndependentResponseHeaders() throws Exception {
+        open();
+        try (var rawServer = new java.net.ServerSocket(0, 2, InetAddress.getLoopbackAddress())) {
+            byte[] wire = ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n"
+                    + "Connection: close\r\nX-Stable: same\r\n\r\nawake").getBytes(StandardCharsets.US_ASCII);
+            var serving = new java.util.concurrent.FutureTask<Void>(() -> {
+                for (int i = 0; i < 2; i++) {
+                    try (var socket = rawServer.accept()) {
+                        socket.setSoTimeout(3000);
+                        var input = new java.io.BufferedReader(new java.io.InputStreamReader(
+                                socket.getInputStream(), StandardCharsets.US_ASCII));
+                        boolean ended = false;
+                        for (int line = 0; line < 32; line++) {
+                            String value = input.readLine();
+                            if (value == null) throw new IOException("Unexpected request EOF");
+                            if (value.isEmpty()) { ended = true; break; }
+                        }
+                        if (!ended) throw new IOException("Request header limit exceeded");
+                        socket.getOutputStream().write(wire);
+                        socket.getOutputStream().flush();
+                    }
+                }
+                return null;
+            });
+            Thread producer = Thread.ofPlatform().name("native-idle-header-fixture").start(serving);
+            try (var transport = new NativeHttpTransport()) {
+                String host = rawServer.getInetAddress().getHostAddress();
+                property("test.raw.base-url", "http://" + (host.contains(":") ? "[" + host + "]" : host)
+                        + ":" + rawServer.getLocalPort());
+                var origin = java.net.URI.create(System.getProperty("test.raw.base-url"));
+                var owner = runtime.client("test.raw.base-url");
+                transport.start();
+                transport.register(origin);
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (transport.idleParkCount() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+                assertTrue(transport.idleParkCount() > 0);
+                long parked = transport.idleParkCount();
+                var first = transport.execute(owner.request("GET", "/idle", null, null, 2000, 0, true),
+                        bytes -> bytes, true).get(3, TimeUnit.SECONDS);
+                deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (transport.idleParkCount() == parked && System.nanoTime() < deadline) Thread.sleep(1);
+                assertTrue(transport.idleParkCount() > parked, "The worker must genuinely reach idle parking");
+                var second = transport.execute(owner.request("GET", "/idle", null, null, 2000, 0, true),
+                        bytes -> bytes, true).get(3, TimeUnit.SECONDS);
+                assertEquals(first.headers(), second.headers());
+                assertNotSame(first.headers(), second.headers(), "A worker must not retain a previous response header graph");
+                assertArrayEquals("awake".getBytes(StandardCharsets.US_ASCII), second.body());
+                serving.get(3, TimeUnit.SECONDS);
+            } finally {
+                rawServer.close();
+                producer.join(3000);
+                assertFalse(producer.isAlive(), "The bounded socket fixture must terminate");
+            }
+        }
+    }
+
+    @Test
+    void headerParsingAndSkippingEnforceLimitsTruncationAndBodySuffixValidation() {
+        var cursor = new NativeHttpTransport.CompletionMetadata();
+        byte[] headers = headerFrame("x", "value");
+        cursor.reset(headers);
+        cursor.readHeaders(1, true);
+        cursor.reset(headers);
+        assertThrows(IllegalStateException.class, () -> cursor.readHeaders(0, true));
+        cursor.reset(java.util.Arrays.copyOf(headers, headers.length - 1));
+        assertThrows(IllegalStateException.class, () -> cursor.readHeaders(1, true));
+        for (byte[] invalid : List.of(new byte[3], java.nio.ByteBuffer.allocate(4).putInt(-1).array(),
+                java.nio.ByteBuffer.allocate(8).putInt(1).putInt(-1).array())) {
+            cursor.reset(invalid);
+            assertThrows(RuntimeException.class, () -> cursor.readHeaders(1, true));
+            cursor.reset(invalid);
+            assertThrows(RuntimeException.class, () -> cursor.readHeaders(1, false));
+        }
+        cursor.reset(headers);
+        assertNull(cursor.readHeaders(1, false));
+        assertFalse(cursor.hasRemaining());
+        cursor.reset(headers);
+        cursor.readHeaders(1, true);
+        assertThrows(java.nio.BufferUnderflowException.class, cursor::getInt,
+                "Valid headers must not hide a missing body length");
+        cursor.reset(java.nio.ByteBuffer.allocate(headers.length + 5).put(headers).putInt(0).put((byte) 1).array());
+        cursor.readHeaders(1, true);
+        assertEquals(0, cursor.getInt());
+        assertTrue(cursor.hasRemaining(), "The caller must still reject trailing bytes after the body length");
+    }
+
+    private static byte[] headerFrame(String... fields) {
+        assertEquals(0, fields.length % 2);
+        var encoded = new ArrayList<byte[]>(fields.length);
+        int length = Integer.BYTES;
+        for (String field : fields) {
+            byte[] bytes = field.getBytes(StandardCharsets.ISO_8859_1);
+            encoded.add(bytes);
+            length += Integer.BYTES + bytes.length;
+        }
+        var frame = java.nio.ByteBuffer.allocate(length).putInt(fields.length / 2);
+        for (byte[] bytes : encoded) frame.putInt(bytes.length).put(bytes);
+        return frame.array();
     }
 
     @Test
@@ -237,28 +923,63 @@ class NativeHttpTransportTest {
     void nativeBreakerCancellationCountsOnceAndDoesNotReplayALateReply() throws Exception {
         var entered = new CountDownLatch(1);
         var release = new CountDownLatch(1);
+        var sendBlocker = new CountDownLatch(1);
+        var callbackEntered = new CountDownLatch(1);
+        var callbackRelease = new CountDownLatch(1);
+        var lateReplyFinished = new CountDownLatch(1);
         server.createContext("/pending", exchange -> {
             entered.countDown();
-            try { release.await(10, TimeUnit.SECONDS); respond(exchange, 200, "late"); }
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Late reply was not released");
+                respond(exchange, 200, "late");
+            }
             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            finally { exchange.close(); lateReplyFinished.countDown(); }
+        });
+        server.createContext("/blocker", exchange -> {
+            try {
+                if (!sendBlocker.await(10, TimeUnit.SECONDS)) throw new AssertionError("Blocker response was not released");
+                respond(exchange, 200, "held");
+            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
             finally { exchange.close(); }
         });
         server.createContext("/ok", exchange -> respond(exchange, 200, "ok"));
         open();
         var breaker = new CircuitBreakerState(64, 2, 50, 1000, 1, true);
         try {
-            var result = HttpCircuitBreakerInvocation.execute(get("/pending", 5000, 0), String.class,
-                    breaker, breaker.acquirePermission()).thenApply(value -> value).toCompletableFuture();
+            // Hold this runtime's completion worker so native acknowledgement cannot
+            // complete the dependent future before the explicit cancellation assertion.
+            var blocker = get("/blocker", 5000, 0).execute(String.class).thenApply(value -> {
+                callbackEntered.countDown();
+                try {
+                    if (!callbackRelease.await(10, TimeUnit.SECONDS)) throw new AssertionError("Callback was not released");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(interrupted);
+                }
+                return value;
+            }).toCompletableFuture();
+            sendBlocker.countDown();
+            assertTrue(callbackEntered.await(4, TimeUnit.SECONDS));
+            var root = HttpCircuitBreakerInvocation.execute(get("/pending", 5000, 0), String.class,
+                    breaker, breaker.acquirePermission()).toCompletableFuture();
+            var result = root.thenApply(value -> value);
             assertTrue(entered.await(4, TimeUnit.SECONDS));
             assertTrue(result.cancel(false));
             assertTrue(result.isCancelled());
             assertEquals(CircuitBreakerState.Phase.CLOSED, breaker.phase(), "One cancellation, not two outcomes");
+            callbackRelease.countDown();
+            assertThrows(java.util.concurrent.CancellationException.class, () -> root.get(3, TimeUnit.SECONDS));
+            assertEquals("held", blocker.get(3, TimeUnit.SECONDS));
             release.countDown();
+            assertTrue(lateReplyFinished.await(3, TimeUnit.SECONDS));
             assertEquals("ok", get("/ok", 2000, 0).execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
             assertEquals(CircuitBreakerState.Phase.CLOSED, breaker.phase(), "Late native completion must not record again");
             breaker.recordSuccess(breaker.acquirePermission());
             assertEquals(CircuitBreakerState.Phase.OPEN, breaker.phase(), "Exactly one failure and one success");
-        } finally { release.countDown(); }
+        } finally {
+            sendBlocker.countDown(); callbackRelease.countDown(); release.countDown();
+        }
     }
 
     @Test
@@ -333,6 +1054,155 @@ class NativeHttpTransportTest {
             assertNull(NativeOutboundHttp.pollBody(handle, holder, 0));
             assertNull(holder[0], "Idle polling must not retain the previous metadata");
         } finally { NativeOutboundHttp.destroy(handle); }
+    }
+
+    @Test
+    void ownedCompletionKeepsHeadersNativeAndLeavesDecodedResponseUnchanged() throws Exception {
+        NativeOutboundHttp.loadAndProbe();
+        byte[] expected = new byte[8192];
+        property("reactor.http-client.max-response-bytes", Integer.toString(expected.length));
+        java.util.Arrays.fill(expected, (byte) 0xa5);
+        server.createContext("/compact-owned", exchange -> {
+            exchange.getResponseHeaders().add("Set-Cookie", "a=1");
+            exchange.getResponseHeaders().add("Set-Cookie", "b=2");
+            exchange.getResponseHeaders().add("X-Large", "a".repeat(2048));
+            respond(exchange, 206, expected);
+        });
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        long handle = NativeOutboundHttp.create(1, 2, 1, 1, 1, 256, 8192, 16, 8192, 1048576, 1000, 1000);
+        int nativeId = 0;
+        try {
+            NativeOutboundHttp.register(handle, url);
+            NativeOutboundHttp.sendOwned(handle, 4096, "GET", url + "/compact-owned", new String[0], new byte[0], 2000, 0);
+            Object[] holder = new Object[1];
+            byte[] body = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+            while (body == null && System.nanoTime() < deadline) body = NativeOutboundHttp.pollNativeBody(handle, holder, 100);
+            assertNotNull(body);
+            var metadata = java.nio.ByteBuffer.wrap(assertInstanceOf(byte[].class, holder[0]));
+            nativeId = metadata.getInt();
+            assertTrue(nativeId > 0);
+            assertEquals(28, metadata.capacity(), "Forwarded headers must stay native");
+            assertEquals(4096, metadata.getLong());
+            assertEquals(0, metadata.getInt());
+            assertEquals(206, metadata.getInt());
+            assertEquals(0, metadata.getInt());
+            assertEquals(expected.length, metadata.getInt());
+            assertFalse(metadata.hasRemaining());
+            assertEquals(0, body.length);
+        } finally {
+            if (nativeId > 0) com.reactor.rust.bridge.NativeBridge.discardNativeResponse(nativeId);
+            NativeOutboundHttp.destroy(handle);
+        }
+        open();
+        var decoded = get("/compact-owned", 2000, 0).executeResponse(byte[].class)
+                .toCompletableFuture().get(3, TimeUnit.SECONDS);
+        assertEquals(206, decoded.status());
+        assertArrayEquals(expected, decoded.body());
+        assertEquals("a".repeat(2048), decoded.headers().firstValue("x-large").orElseThrow());
+        assertEquals(Set.of("a=1", "b=2"), Set.copyOf(decoded.headers().allValues("set-cookie")));
+    }
+
+    @Test
+    void reusableCompletionPreservesEmptyIdentityWithoutSharingDecodedPayloads() throws Exception {
+        NativeOutboundHttp.loadAndProbe();
+        if (Boolean.getBoolean("reactor.http-client.reusable-empty-body-required")) {
+            assertTrue(NativeOutboundHttp.supportsReusableEmptyBody());
+        }
+        String expectedCapability = System.getProperty("reactor.http-client.reusable-empty-body-expected");
+        if (expectedCapability != null) {
+            assertEquals(Boolean.parseBoolean(expectedCapability), NativeOutboundHttp.supportsReusableEmptyBody());
+        }
+        if (!NativeOutboundHttp.supportsReusableEmptyBody()) {
+            assertThrows(UnsatisfiedLinkError.class, () ->
+                    NativeOutboundHttp.pollNativeBodyReusable(0, new Object[1], new byte[0], 0));
+            return;
+        }
+        byte[] expected = {0, (byte) 0xff, 31};
+        byte[] empty = new byte[0];
+        server.createContext("/reusable", exchange -> respond(exchange, 200, expected));
+        server.createContext("/reusable-empty", exchange -> respond(exchange, 200, empty));
+        server.createContext("/reusable-slow", exchange -> {
+            LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(200));
+            respond(exchange, 200, expected);
+        });
+        String url = "http://127.0.0.1:" + server.getAddress().getPort();
+        long handle = NativeOutboundHttp.create(1, 2, 1, 1, 1, 256, 8192, 16, 8192, 1048576, 1000, 1000);
+        Object[] holder = new Object[1];
+        try {
+            NativeOutboundHttp.register(handle, url);
+            for (int scenario = 0; scenario < 4; scenario++) {
+                long id = ((long) scenario + 1) << 12;
+                boolean owned = scenario == 0;
+                boolean failure = scenario == 3;
+                String path = failure ? "/reusable-slow" : scenario == 1 ? "/reusable-empty" : "/reusable";
+                if (owned) NativeOutboundHttp.sendOwned(handle, id, "GET", url + path,
+                        new String[0], empty, 2000, 0);
+                else NativeOutboundHttp.send(handle, id, "GET", url + path,
+                        new String[0], empty, failure ? 20 : 2000, 0);
+                // Invalid callers cannot dequeue a response or strand its native owner.
+                assertThrows(IllegalStateException.class, () ->
+                        NativeOutboundHttp.pollNativeBodyReusable(handle, holder, null, 0));
+                assertThrows(IllegalStateException.class, () ->
+                        NativeOutboundHttp.pollNativeBodyReusable(handle, holder, new byte[1], 0));
+                byte[] body = null;
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (body == null && System.nanoTime() < deadline) {
+                    body = NativeOutboundHttp.pollNativeBodyReusable(handle, holder, empty, 100);
+                }
+                assertNotNull(body);
+                var metadata = java.nio.ByteBuffer.wrap(assertInstanceOf(byte[].class, holder[0]));
+                int nativeId = metadata.getInt();
+                try {
+                    assertEquals(id, metadata.getLong());
+                    int error = metadata.getInt();
+                    assertEquals(failure, error != 0);
+                    if (owned) assertTrue(nativeId > 0);
+                    else assertEquals(0, nativeId);
+                    if (scenario == 2) {
+                        assertNotSame(empty, body);
+                        assertArrayEquals(expected, body);
+                    } else {
+                        assertSame(empty, body);
+                    }
+                } finally {
+                    if (nativeId > 0) com.reactor.rust.bridge.NativeBridge.discardNativeResponse(nativeId);
+                }
+            }
+            holder[0] = new byte[1];
+            assertNull(NativeOutboundHttp.pollNativeBodyReusable(handle, holder, empty, 0));
+            assertNull(holder[0]);
+        } finally { NativeOutboundHttp.destroy(handle); }
+    }
+
+    @Test
+    void responseHeadersPreserveSingletonAndGrowingDuplicateValuesWithoutExposingMutableLists() throws Exception {
+        property("reactor.http-client.max-headers", "32");
+        for (int count : List.of(0, 1, 16)) {
+            String path = "/response-header-values-" + count;
+            List<String> expected = new ArrayList<>();
+            for (int index = 0; index < count; index++) expected.add("item=" + index);
+            server.createContext(path, exchange -> {
+                for (String value : expected) exchange.getResponseHeaders().add("Set-Cookie", value);
+                exchange.getResponseHeaders().add("X-Single", "single");
+                exchange.getResponseHeaders().add("X-Empty", "");
+                respond(exchange, 200, "headers");
+            });
+        }
+        open();
+        for (int count : List.of(0, 1, 16)) {
+            var request = get("/response-header-values-" + count, 2000, 0);
+            var response = request.executeResponse(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertEquals("headers", response.body());
+            assertEquals("single", response.headers().firstValue("X-SINGLE").orElseThrow());
+            assertEquals("", response.headers().firstValue("x-empty").orElseThrow());
+            List<String> values = response.headers().allValues("set-cookie");
+            assertEquals(count, values.size());
+            for (int index = 0; index < count; index++) assertTrue(values.contains("item=" + index));
+            assertThrows(UnsupportedOperationException.class, () -> values.add("mutated"));
+            assertThrows(UnsupportedOperationException.class, () -> response.headers().map().clear());
+            assertEquals("headers", request.execute(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -533,6 +1403,51 @@ class NativeHttpTransportTest {
     }
 
     @Test
+    void successfulResponsesNeverRetryWithConfiguredRetryBudget() {
+        AtomicInteger calls = new AtomicInteger();
+        for (int status : new int[]{200, 201, 202, 206, 299}) {
+            server.createContext("/success-" + status, exchange -> {
+                calls.incrementAndGet();
+                respond(exchange, status, "ok");
+            });
+        }
+        open();
+        for (int status : new int[]{200, 201, 202, 206, 299}) {
+            var response = get("/success-" + status, 2000, 2)
+                    .executeResponse(String.class).toCompletableFuture().join();
+            assertEquals(status, response.status());
+            assertEquals("ok", response.body());
+        }
+        assertEquals(5, calls.get());
+    }
+
+    @Test
+    void exposedErrorsStillRetryTransientStatusesBeforeReturningFinalResponse() {
+        AtomicInteger transientCalls = new AtomicInteger();
+        AtomicInteger rejectedCalls = new AtomicInteger();
+        server.createContext("/exposed-transient", exchange -> {
+            transientCalls.incrementAndGet();
+            respond(exchange, 503, "busy");
+        });
+        server.createContext("/exposed-rejected", exchange -> {
+            rejectedCalls.incrementAndGet();
+            respond(exchange, 409, "conflict");
+        });
+        open();
+        var transientResponse = get("/exposed-transient", 2000, 1)
+                .executeResponse(String.class).toCompletableFuture().join();
+        assertEquals(503, transientResponse.status());
+        assertEquals("busy", transientResponse.body());
+        assertEquals("present", transientResponse.headers().firstValue("X-Native-Test").orElseThrow());
+        assertEquals(2, transientCalls.get());
+        var rejectedResponse = get("/exposed-rejected", 2000, 2)
+                .executeResponse(String.class).toCompletableFuture().join();
+        assertEquals(409, rejectedResponse.status());
+        assertEquals("conflict", rejectedResponse.body());
+        assertEquals(1, rejectedCalls.get());
+    }
+
+    @Test
     void retriesReuseOnceOnlyCallerHeadersAndPostRequiresIdempotency() {
         property("test.native.header-provider", "true");
         NativeHeaderProvider.BUILDS.set(0);
@@ -630,6 +1545,65 @@ class NativeHttpTransportTest {
     }
 
     @Test
+    void cancellationWhileCompletionWorkerIsBusyStillDrainsAndCannotCancelReusedSlot() throws Exception {
+        property("reactor.http-client.max-inflight", "2");
+        CountDownLatch decoderEntered = new CountDownLatch(1);
+        CountDownLatch decoderRelease = new CountDownLatch(1);
+        CountDownLatch slowEntered = new CountDownLatch(1);
+        CountDownLatch slowRelease = new CountDownLatch(1);
+        AtomicInteger cancelledDecodes = new AtomicInteger();
+        server.createContext("/ready", exchange -> respond(exchange, 200, "ready"));
+        server.createContext("/cancel-busy", exchange -> {
+            slowEntered.countDown();
+            try { slowRelease.await(5, TimeUnit.SECONDS); respond(exchange, 200, "late"); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        });
+        open();
+        try (var transport = new NativeHttpTransport()) {
+            transport.start();
+            transport.register(java.net.URI.create(System.getProperty("test.native.base-url")));
+            var first = transport.execute(get("/ready", 3000, 0), bytes -> {
+                decoderEntered.countDown();
+                try {
+                    if (!decoderRelease.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("decoder release timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }, false);
+            try {
+                assertTrue(decoderEntered.await(2, TimeUnit.SECONDS));
+                var second = transport.execute(get("/cancel-busy", 3000, 1), bytes -> {
+                    cancelledDecodes.incrementAndGet();
+                    return new String(bytes, StandardCharsets.UTF_8);
+                }, false);
+                var dependent = second.thenApply(response -> response.body());
+                assertTrue(slowEntered.await(2, TimeUnit.SECONDS));
+                assertTrue(dependent.cancel(false));
+                assertTrue(transport.execute(get("/ready", 1000, 0), bytes -> "unexpected", false)
+                        .isCompletedExceptionally(), "Cancellation must not release capacity before acknowledgement");
+                decoderRelease.countDown();
+                assertEquals("ready", first.get(2, TimeUnit.SECONDS).body());
+                assertThrows(java.util.concurrent.CancellationException.class, () -> second.get(2, TimeUnit.SECONDS));
+                slowRelease.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                while (true) {
+                    try {
+                        assertEquals("fresh", transport.execute(get("/ready", 1000, 0), bytes -> "fresh", false)
+                                .get(2, TimeUnit.SECONDS).body());
+                        break;
+                    } catch (java.util.concurrent.ExecutionException busy) {
+                        if (System.nanoTime() >= deadline) throw busy;
+                        Thread.sleep(5);
+                    }
+                }
+                assertEquals(0, cancelledDecodes.get());
+            } finally { decoderRelease.countDown(); slowRelease.countDown(); }
+        }
+    }
+
+    @Test
     void cancellationAbortsSocketAndReleasesCapacityOnlyAfterAcknowledgment() throws Exception {
         property("reactor.http-client.max-inflight", "1");
         CountDownLatch entered = new CountDownLatch(1);
@@ -711,6 +1685,37 @@ class NativeHttpTransportTest {
     }
 
     @Test
+    void slotCollisionsAndPreparationFailuresNeverReleaseAnotherCall() throws Exception {
+        property("reactor.http-client.max-inflight", "3");
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger requests = new AtomicInteger();
+        server.createContext("/held-slot", exchange -> {
+            held.countDown();
+            try { release.await(5, TimeUnit.SECONDS); respond(exchange, 200, "held"); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        });
+        server.createContext("/reused-slot", exchange -> respond(exchange, 200,
+                Integer.toString(requests.incrementAndGet())));
+        open();
+        var pending = get("/held-slot", 6000, 0).execute(String.class).toCompletableFuture();
+        try {
+            assertTrue(held.await(2, TimeUnit.SECONDS));
+            for (int i = 1; i <= 24; i++) {
+                var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                        () -> get("/reused-slot", 2000, 0).header("X-Invalid", "bad\r\nvalue")
+                                .execute(String.class).toCompletableFuture().get(2, TimeUnit.SECONDS));
+                assertInstanceOf(IllegalArgumentException.class, failure.getCause());
+                assertEquals(Integer.toString(i), get("/reused-slot", 2000, 0).execute(String.class)
+                        .toCompletableFuture().get(2, TimeUnit.SECONDS));
+                assertFalse(pending.isDone(), "Reusing a collision slot must not complete the held call");
+            }
+        } finally { release.countDown(); }
+        assertEquals("held", pending.get(2, TimeUnit.SECONDS));
+        assertEquals(24, requests.get(), "Invalid preparation must not submit or retry a request");
+    }
+
+    @Test
     void byteBudgetRejectsConcurrentReservationBeforeBuildingRequest() throws Exception {
         property("reactor.http-client.native.byte-budget-bytes", "250000");
         CountDownLatch entered = new CountDownLatch(1);
@@ -743,6 +1748,146 @@ class NativeHttpTransportTest {
                 .request("POST", "/disconnect", null, null, 2000, 0, false).body("write")
                 .execute(String.class).toCompletableFuture().join());
         assertEquals(1, received.get());
+    }
+
+    @Test
+    void slowClientDoesNotBlockOtherClientOnSharedIoExecutor() throws Exception {
+        property("reactor.http-client.max-inflight", "2");
+        property("reactor.http-client.native.max-connections", "2");
+        property("reactor.http-client.native.max-origins", "1");
+        property("reactor.http-client.native.byte-budget-bytes", "1048576");
+        property("reactor.http-client.retries", "0");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        AtomicBoolean closingSlow = new AtomicBoolean();
+        AtomicInteger slowCalls = new AtomicInteger();
+        AtomicInteger fastCalls = new AtomicInteger();
+        AtomicReference<Throwable> fixtureFailure = new AtomicReference<>();
+        server.createContext("/fairness-slow", exchange -> {
+            slowCalls.incrementAndGet();
+            entered.countDown();
+            try {
+                if (!release.await(15, TimeUnit.SECONDS)) {
+                    fixtureFailure.set(new AssertionError("Slow-origin latch watchdog expired"));
+                } else {
+                    respond(exchange, 200, "slow");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                fixtureFailure.set(interrupted);
+            } catch (IOException disconnected) {
+                if (!closingSlow.get()) fixtureFailure.set(disconnected);
+            } finally {
+                exchange.close();
+                finished.countDown();
+            }
+        });
+        HttpServer fastServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
+        fastServer.setExecutor(serverWorkers);
+        fastServer.createContext("/fairness-fast", exchange ->
+                respond(exchange, 200, "fast-" + fastCalls.incrementAndGet()));
+        fastServer.start();
+        property("test.native.fast-base-url", "http://127.0.0.1:" + fastServer.getAddress().getPort());
+        try {
+            var slowRuntime = open();
+            var slowClient = client;
+            var fastRuntime = ReactorHttpClientRuntime.fromProperties();
+            runtimes.add(fastRuntime);
+            var fastClient = fastRuntime.client("test.native.fast-base-url");
+            assertEquals(1, NativeOutboundHttp.version());
+            assertTrue(NativeOutboundHttp.supportsNativeResponses());
+            assertEquals(29, com.reactor.rust.bridge.NativeBridge.nativeAbiVersion());
+            var pending = slowClient.request("GET", "/fairness-slow", null, null, 20000, 0, true)
+                    .execute(String.class).toCompletableFuture();
+            assertTrue(entered.await(3, TimeUnit.SECONDS), "Slow origin did not receive its real HTTP request");
+            // One aggregate watchdog proves progress while the slow socket remains held, not a latency SLA.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            for (int i = 1; i <= 4; i++) {
+                long remaining = deadline - System.nanoTime();
+                assertTrue(remaining > 0, "Fast-origin aggregate progress watchdog expired");
+                var response = fastClient.request("GET", "/fairness-fast", null, null, 3000, 0, true)
+                        .executeResponse(String.class).toCompletableFuture().get(remaining, TimeUnit.NANOSECONDS);
+                assertEquals(200, response.status());
+                assertEquals("fast-" + i, response.body());
+                assertEquals("present", response.headers().firstValue("X-Native-Test").orElseThrow());
+                assertFalse(pending.isDone(), "Slow response must remain pending during fast-origin progress");
+                assertEquals(1L, release.getCount());
+                assertNull(fixtureFailure.get());
+            }
+            closingSlow.set(true);
+            slowRuntime.close();
+            assertTrue(pending.isCompletedExceptionally(), "Closing slow client must terminate its pending request");
+            assertThrows(CompletionException.class, () -> slowClient
+                    .request("GET", "/fairness-slow", null, null, 1000, 0, true)
+                    .execute(String.class).toCompletableFuture().join());
+            var afterClose = fastClient.request("GET", "/fairness-fast", null, null, 3000, 0, true)
+                    .executeResponse(String.class).toCompletableFuture().get(3, TimeUnit.SECONDS);
+            assertEquals(200, afterClose.status());
+            assertEquals("fast-5", afterClose.body());
+            try (var owned = fastClient.request("GET", "/fairness-fast", null, null, 3000, 0, true)
+                    .executeNativeResponse().toCompletableFuture().get(3, TimeUnit.SECONDS)) {
+                assertTrue(owned.getNativeId() > 0);
+                assertTrue(owned.ownsNativeResponse());
+                assertEquals(0, owned.getBody().length);
+            }
+            assertEquals(1L, release.getCount(), "Fast client must survive close before slow-origin release");
+            assertEquals(1, slowCalls.get(), "Neither close nor progress may replay the slow request");
+            assertEquals(6, fastCalls.get());
+            for (Class<?> type : List.of(NativeHttpTransport.class, NativeOutboundHttp.class, ReactorHttpClientRuntime.class)) {
+                System.out.println("FAIRNESS_SOURCE " + type.getName() + "="
+                        + type.getProtectionDomain().getCodeSource().getLocation());
+            }
+            System.out.println("FAIRNESS_PROOF outboundApi=1 configuredSharedIoWorkers=1 clients=2 "
+                    + "slowCalls=1 fastDecodedCalls=5 fastOwnedCalls=1 closeSlowPreservesFast=true restAbi=29");
+        } finally {
+            release.countDown();
+            fastServer.stop(0);
+            if (entered.getCount() == 0) {
+                assertTrue(finished.await(3, TimeUnit.SECONDS), "Slow fixture worker did not drain");
+            }
+            assertNull(fixtureFailure.get(), "Unexpected slow-origin fixture failure");
+        }
+    }
+
+    @Test
+    void concurrentEightClientLifecycleReusesEverySlotAfterLastClose() throws Exception {
+        server.createContext("/lifecycle", exchange -> respond(exchange, 200, "alive"));
+        var opened = new ConcurrentLinkedQueue<ReactorHttpClientRuntime>();
+        var workers = new ThreadPoolExecutor(8, 8, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(8), new ThreadPoolExecutor.AbortPolicy());
+        try {
+            for (int round = 0; round < 3; round++) {
+                CountDownLatch start = new CountDownLatch(1);
+                var calls = new ArrayList<java.util.concurrent.Future<ReactorHttpClientRuntime>>();
+                for (int i = 0; i < 8; i++) {
+                    calls.add(workers.submit(() -> {
+                        assertTrue(start.await(5, TimeUnit.SECONDS));
+                        var instance = ReactorHttpClientRuntime.fromProperties();
+                        opened.add(instance);
+                        var response = instance.client("test.native.base-url")
+                                .request("GET", "/lifecycle", null, null, 3000, 0, true)
+                                .executeResponse(String.class).toCompletableFuture().get(5, TimeUnit.SECONDS);
+                        assertEquals(200, response.status());
+                        assertEquals("alive", response.body());
+                        return instance;
+                    }));
+                }
+                start.countDown();
+                var instances = new ArrayList<ReactorHttpClientRuntime>();
+                for (var call : calls) instances.add(call.get(10, TimeUnit.SECONDS));
+                var closing = new ArrayList<java.util.concurrent.Future<?>>();
+                for (var instance : instances) {
+                    closing.add(workers.submit(() -> { instance.close(); instance.close(); }));
+                }
+                for (var close : closing) close.get(10, TimeUnit.SECONDS);
+                opened.clear();
+            }
+        } finally {
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(10, TimeUnit.SECONDS));
+            opened.forEach(ReactorHttpClientRuntime::close);
+        }
     }
 
     @Test

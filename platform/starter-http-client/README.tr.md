@@ -96,6 +96,33 @@ Kullanıcı kimliği veya `traceparent` başlangıçta sabitlenmez. Hazırlanmı
 değiştirilirse de dinamik hazırlık kullanılır. Geçersiz sabit URI veya başlık,
 native istemci kurulurken reddedilir. JDK taşımasının mevcut gönderim yolu korunur.
 
+### İsteğe Bağlı Native İstek Tanımları
+
+Yukarıdaki Java hazırlığı otomatik çalışır. Rust'ın ayrıştırılmış metodu, URI'yi
+ve sabit başlıkları da saklaması için ayrı bir seçenek vardır. Varsayılanı **kapalıdır**:
+
+```properties
+reactor.http-client.transport=rust-native
+reactor.http-client.native.prepared-requests-enabled=true
+```
+
+Bu seçeneği yalnız sabit çağrılarınızda küçük ve büyük yanıt karşılaştırması
+geçtiğinde açın. Genel bir düşük bellek profili değildir. Ayar, HTTP runtime'ı
+oluşturulurken okunur. Değişiklik için yeni runtime veya uygulama yeniden başlatması gerekir.
+
+Rust, runtime başına en fazla 64 sabit istek tanımı tutar. İndeks ilk kayıt sırasında
+oluşur. İndeks ve saklanan tanımlar mevcut native byte bütçesine dahildir. Yeni
+worker veya sınırsız map eklenmez. Son aktif sahip de işi bitirdiğinde runtime
+kapanışı bu alanı bırakır. Kayıt sınırı veya hazırlık bütçesi dolarsa mevcut dinamik
+native gönderim kullanılır. Bu isteğe bağlı yeteneği içermeyen eski outbound API 1
+binary'si de aynı yolda kalır. JDK'ya sessiz geçiş yapılmaz.
+
+İstek, gövde, zaman aşımı, retry ve tamamlama her çağrıya özeldir. Çağrı sırasında
+değiştirilen parametreler ve header provider'lar sabit tanıma alınmaz. Rust, her
+isteğin HTTP başlıklarını yine kopyalar. Bu özellik sıfır tahsisat veya uçtan uca
+zero-copy anlamına gelmez. Mevcut ABI ve iptal kuralları korunur. Açmadan önce bu
+yeteneği birlikte içeren Java ve native derlemeleri kullanın.
+
 ## Hata ve Retry Kuralları
 
 Devre açıkken tek bir ortak, stackless `HttpCircuitOpenException` kullanılır. Ortak
@@ -199,6 +226,7 @@ sayılmaz.
 | `native.byte-budget-bytes` | 1 MiB; runtime başına en fazla 3 MiB yapılandırılabilir |
 | `native.max-connections` | Bağlanan, aktif ve saklanan toplam 4 bağlantı |
 | `native.max-origins` / `native.max-idle-per-origin` | 8 origin / origin başına 1 boş bağlantı |
+| `native.prepared-requests-enabled` | `false`; isteğe bağlı sabit istek kaydı, runtime başına en fazla 64 tanım |
 | `connect-timeout-ms` / `request-timeout-ms` | Deneme başına 1000 / 2000 ms |
 | `native.idle-timeout-ms` / `shutdown-timeout-ms` | 30000 / 5000 ms |
 
@@ -209,6 +237,23 @@ bağlantı ayrıca `2 * maxHeaderBytes + 16384` bayt ayırır. Varsayılan çağ
 491520 bayttır. Bu nedenle 1 MiB bütçe sekiz değil, en fazla iki böyle çağrı kabul
 eder. Artırılan gövde sınırı tek çağrı payına sığmıyorsa başlangıç reddedilir.
 Bağlantı payları kabulü daha erken de durdurabilir. Sınırsız bekleme kuyruğu yoktur.
+
+`max-inflight` bir üst sınırdır; bu sayıda çağrının kabul edileceğini garanti etmez.
+Bayt bütçesi veya bağlantı sınırı daha önce dolabilir. Native kapasite reddi,
+`NativeHttpAdmissionException` ile bildirilir. Ortak REST hata eşleyicisi `500`
+yerine `503` döner. Java tarafında reddedilen çağrı karşı servise gönderilmez ve
+yeniden denenmez. Tamamlanan işin ayırdığı pay bırakılınca yeni çağrılar kabul
+edilebilir. Eşzamanlı çağrı sayısını artırmadan önce yanıt ve başlık sınırlarını
+gerçek ihtiyaca göre belirleyin. Yoğunluğu gizlemek için bayt bütçesini kaldırmayın.
+
+Origin bilgisi ve sabit boş bağlantı kuyruğu da başlangıçta bayt bütçesinden pay
+alır. Route eşzamanlılık sınırını client ile birlikte ayarlarken callback için
+de pay bırakın. Sekiz eşzamanlı route ve bir tamamlanma worker'ı, sekiz soket
+bağlantısıyla çalışırken dokuz mantıksal slota ihtiyaç duyabilir. Tamamlanan
+future, callback dönmeden sonraki HTTP isteğini uyandırabilir. Slotu daha erken
+serbest bırakmak, hâlâ çalışan uygulama kodunu bellek sınırının dışında bırakır.
+Ek slotların çağrı payı da mevcut bayt bütçesine sığmalıdır; bu örnek genel bir
+eşzamanlılık veya sıfır ret garantisi değildir.
 
 Her runtime'da en fazla bir kuyrukta/çalışan OS DNS işi ve en fazla sekiz dönen adres
 kabul edilir. İstek iptal olsa veya timeout alsa da DNS işi gerçekten bitene kadar
@@ -223,6 +268,82 @@ UTF-8, byte dizisi ham byte olarak kalır; ayrıca JSON'a çevrilmez. 3 MiB taş
 bütçesi, toplam RSS artışının en fazla 3 MiB olacağını garanti etmez. Üretim
 bütçesini seçmeden önce kendi payload, decoder ve callback'lerinizi seçtiğiniz
 JVM ve pod sınırlarıyla ölçün.
+
+### Yanıt Buffer Boyutu (Henüz Yayımlanmadı)
+
+Güncellenen native kaynak, HTTP aktarımının bildirdiği kesin gövde boyutunu kullanır.
+Yapılandırılan yanıt sınırı aşılmaz. Boş yanıt için gövde belleği ayrılmaz.
+128 byte yanıt, 4096 yerine 128 byte kapasiteyle başlar. Boyutu bilinen 48 KiB
+yanıt için 48 KiB ayrılır. Böylece gelen parçalar buffer'ı tekrar büyütüp kopyalamaz.
+Boyutu bilinmeyen veya chunked yanıt küçük başlar ve sınır içinde büyür.
+Property veya Java API değişikliği gerekmez. Eşleşen yeni native derlemeyi kullanın.
+
+Boyutu bilinen gövdenin kapasitesi, tüm veriler gelmeden ayrılır. Bu kapasite mevcut
+çağrı payına dahildir; bayt bütçesi ve timeout artırılmaz. Doğrudan HTTP/1 isteğinde
+path ve query yeniden ayrıştırılıp kopyalanmaz. Ayrıştırılmış URI'nin paylaşılan
+baytları kullanılır. Kodlanmış karakterler, tekrarlanan query değerleri ve karşı
+servisin Host bilgisi korunur.
+
+Gövde boyutu üst sınırı değişmez. Bellek hesabına tutulan kapasite, başlıklar ve
+yanıtın yönetim bilgileri girer. Native-owned yanıtta bu bütçe, yanıtı kullanan son
+tüketici bırakana kadar tutulur. Küçük buffer kullanılması, toplam JVM veya
+container RSS'inin aynı oranda azalacağı anlamına gelmez.
+
+### Yanıtı Java'da Açmadan İletme (Henüz Yayımlanmadı)
+
+REST endpoint'iniz başka bir servisin yanıtını değiştirmeden dönecekse
+`executeNativeResponse()` kullanın. Hangi isteğin yapılacağına yine Java karar
+verir. Gövde, durum kodu ve iletilebilir HTTP başlıkları Rust'ta tutulur.
+Java'da başlıkları veya gövdeyi okuyacaksanız `executeResponse(...)` kullanın.
+
+Native gövdeli yanıtta `RawResponse.getBody()` boş dizi döndürür. Veri Rust'ta
+kalır; HTTP yanıtında kaybolmaz. İletilen verinin boyutunu `getBody().length`
+ile kontrol etmeyin. Tanıtıcıyı framework'e döndürün. Java'nın veriyi okuması
+gerekiyorsa gövdeyi Java'ya alan API'yi seçin.
+
+```properties
+reactor.http-client.transport=rust-native
+reactor.http-client.native.tls.enabled=true
+sample.stock.base-url=http://stock-service:8080
+reactor.http-client.max-response-bytes=65536
+```
+
+```java
+import com.reactor.rust.annotations.GetMapping;
+import com.reactor.rust.annotations.RestController;
+import com.reactor.rust.http.RawResponse;
+import com.reactor.rust.http.client.ReactorHttpClientRuntime;
+import java.util.concurrent.CompletionStage;
+
+@RestController("/api/v1")
+public final class StockProxy {
+    private final ReactorHttpClientRuntime.PreparedRequest stock;
+
+    public StockProxy(ReactorHttpClientRuntime runtime) {
+        stock = runtime.client("sample.stock.base-url")
+                .prepare("GET", "/stock/small", null, "application/json", 2000, 0, true);
+    }
+
+    @GetMapping("/stock")
+    public CompletionStage<RawResponse> stock() {
+        return stock.request().executeNativeResponse();
+    }
+}
+```
+
+Yanıtı yalnız bir kez döndürün. Framework'e vermeden önce kapatmayın.
+Yanıtı alıp döndürmekten vazgeçerseniz `close()` çağırın. Bu tek kullanımlık
+tanıtıcıyı önbelleğe koymayın veya istekler arasında paylaşmayın. Kaynak servisin
+hata durum kodları da iletilir. Hata gövdesini değiştirmek istiyorsanız Java'da
+okuma yapan API'yi seçin. Bağlantıya özel başlıklar ve kaynak `Content-Length`
+başlığı aktarılmaz. Tekrarlanan uçtan uca HTTP başlıkları korunur.
+
+Güncel native kod, Java'ya sabit 28 byte tamamlama bilgisi gönderir. Bu API'nin
+okumadığı başlıklar artık Java'ya kopyalanmaz. Java gövde dizisi boştur; asıl gövde
+Rust'ta kalır. Boyut sınırları ve iptal denetimleri değişmez. Azalan maliyet,
+yanıt başına kopyalama maliyetidir. Bu, toplam belleğin 28 byte olması veya
+RSS/RPS garantisi anlamına gelmez. Eşleşen native derlemeyi kullanın.
+REST ABI 29 korunur.
 
 ## Çekişme, İptal ve Kapanış
 
@@ -243,7 +364,7 @@ registry veya havuz mutex'i almaz. Eski handle, aynı slotta yeniden açılmış
 runtime'ı etkileyemez. Başlangıç kaydı ve kapatma kilitleri ayrı kalır. Bu ifade,
 Tokio, Hyper, JVM ve allocator içindeki her işlemin lock-free olduğu anlamına gelmez.
 
-Tamamlama başlıkları ile gövdesi JNI üzerinden ayrı geçer. Gövde için tek Java
+Java'da okuma yapan API'de tamamlama başlıkları ile gövdesi JNI üzerinden ayrı geçer. Gövde için tek Java
 `byte[]` oluşturulur. Gövdeyi içeren ikinci bir frame dizisi hazırlanmaz ve
 Java'da yeniden gövde kopyası alınmaz. Her çağrının gövdesi kendisine aittir;
 başka çağrıda tekrar kullanılmaz. Worker'ın tek slotlu metadata taşıyıcısı
@@ -279,8 +400,31 @@ açmayın. Native kütüphane olası teslimden sonra gizli reconnect/replay yapm
 Close yeni kabulü kapatır, aktif/bekleyen native I/O'yu iptal eder ve worker'ları
 tanımlı süreye kadar boşaltır. Tamamlama worker'ının içinden close güvenlidir.
 Bloklanmış uygulama kodu zorla öldürülemez; worker gerçekten bitene kadar runtime
-payı tutulur. İptal edilemeyen işletim sistemi DNS işi de sınırlı shutdown worker'ında
-tutulur ve süreç runtime payını bırakmaz.
+payı tutulur. İptal edilemeyen DNS işi, işletim sistemi çağrısı dönene kadar
+native runtime ve süreç client payını tutar. Ortak runtime kaydı yalnız zayıf referans
+tutar; kapanmış client'ı hayatta tutmaz. Son sahip executor'ı I/O worker'ını
+bloklamadan kapatır. Ayrı bir kapanış thread'i oluşturulmaz.
+
+### Birden Fazla Bağımsız HTTP Client
+
+Servisler aynı çağrı ve byte limitlerini paylaşabiliyorsa tek
+`ReactorHttpClientRuntime` üzerinden birkaç `client(...)` oluşturun. Bu client'lar
+zaten aynı runtime'ı kullanır. Ek ayar gerekmez.
+
+Ayrı limitler için birden fazla runtime gerekiyorsa aşağıdaki başlangıç ayarını
+kullanabilirsiniz. `reactor.http-client.threads` değeri aynı olan runtime'lar Rust
+I/O executor'ını paylaşır:
+
+```sh
+export REACTOR_OUTBOUND_SHARED_RUNTIME=true
+```
+
+Bağlantı havuzları, TLS ayarları, DNS kabulü, byte bütçeleri ve Java tamamlama
+worker'ları client'a özel kalır. HTTP sunucusu ve agent executor'ları ayrıdır.
+Süreçteki sekiz native client runtime sınırı değişmez. Ayarı kaldırıp veya
+`false` yapıp uygulamayı yeniden başlatarak önceki davranışa dönebilirsiniz.
+Bu seçim isteğe bağlıdır. Açmadan önce tek ve çok client yükünüzü ölçün.
+Thread sayısının azalması tek başına RSS veya p99 kazancını kanıtlamaz.
 
 ## Gerçek Artifact'i Doğrulayın
 
@@ -297,3 +441,32 @@ kontrolü gerçek istemcisini başlatmalıdır. Native süreçte JDK HTTP thread
 sıfır olmalı; HttpClientImpl, HttpClientFacade ve SelectorManager yüklenmemelidir.
 Bytecode kontrolü yerel Maven cache'indeki gerçek önceki 4.8.0 starter'ını gerektirir;
 sahte transport kullanılmaz.
+
+Temiz alt JVM testleri private ve shared executor modlarını ayrı ayrı seçer.
+Ana test sürecinin paylaşım ayarını devralmaz. İki modda da HTTP bağlantısı yeniden
+kullanılmalı, JDK HTTP yoluna geçilmemeli ve dokuzuncu canlı runtime reddedilmelidir.
+Bu testler izolasyonu ve yaşam döngüsünü doğrular; RSS veya hız ölçümü değildir.
+
+Eksik özellik testi için `outbound-http` olmadan derlenmiş, gerçekten yüklenebilen
+REST ABI 29 kütüphanesini de verin:
+`-Dreactor.http-client.featureless-test-library=/absolute/path/featureless.so`.
+Test önce ABI'yi doğrular. Ardından başlangıcın hata vermesini ve JDK'ya otomatik
+geçiş yapılmamasını kontrol eder. Bulunamayan dosya veya uyumsuz SO bu kanıtın
+yerine geçmez.
+
+OpenJ9 tahsisat kontrolü için ayrı bir test JVM'si kullanın. Aşağıdaki ayar,
+tahsisat inlining optimizasyonunu kapatır ve küçük thread-local heap blokları
+kullanır. Böylece test, sayacının küçük nesneleri doğru saydığını kontrol eder:
+
+```sh
+mvn -B -ntp -f platform/starter-http-client/pom.xml \
+  -Dtest=HttpCircuitBreakerTest#warmedRejectionsAllocateAtMostThirtyTwoKiB \
+  '-DargLine=-Xjit:disableAllocationInlining -Xgc:tlhMaximumSize=768,tlhMinimumSize=768' test
+```
+
+Bu ayar yalnız OpenJ9 doğrulama testi içindir; uygulama ayarı değildir. Testte
+küçük nesne kalibrasyonu ve bilinen büyüklükte tahsisat kontrolü korunur.
+Ölçülen JVM'de yalnız heap bloklarını küçültmek kalibrasyonu her seferinde
+geçirmedi. Sayaç
+kullanılamıyorsa test geçmiş sayılmaz. RPS, RSS ve p99 karşılaştırmalarını normal
+JVM ayarlarıyla yapın; bu test JVM'sinin değerlerini karşılaştırmaya katmayın.

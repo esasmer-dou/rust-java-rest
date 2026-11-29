@@ -82,7 +82,7 @@ public final class DirectJsonResponse<T> {
     }
 
     public int writeBody(ByteBuffer out, int offset) {
-        return writer.write(body, out, offset);
+        return writer.writeScoped(body, out, offset);
     }
 
     private void invalidateEncodedHeaders() {

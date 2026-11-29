@@ -1,6 +1,5 @@
 package com.reactor.rust.bridge;
 
-import com.reactor.rust.json.DslJsonService;
 import com.reactor.rust.exception.BadRequestException;
 import com.reactor.rust.exception.ValidationException;
 import com.reactor.rust.util.RequestValueMap;
@@ -22,8 +21,6 @@ import java.util.Locale;
  * changing handler APIs.</p>
  */
 final class CompiledRouteInvoker {
-
-    private static final byte[] EMPTY_BYTES = new byte[0];
 
     private final MethodHandle handle;
     private final MethodHandle exactHandle;
@@ -51,7 +48,7 @@ final class CompiledRouteInvoker {
         MethodMetadata.ParamInfo[] infos = metadata.paramInfos;
         ArgumentResolver[] resolvers = new ArgumentResolver[infos.length];
         for (int i = 0; i < infos.length; i++) {
-            resolvers[i] = resolverFor(infos[i]);
+            resolvers[i] = resolverFor(infos[i], metadata.isAsync);
         }
         if (generatedInvoker != null && generatedInvoker.arity() != resolvers.length) {
             throw new IllegalStateException("Generated route invoker arity mismatch");
@@ -104,120 +101,167 @@ final class CompiledRouteInvoker {
     }
 
     Object invoke(byte[] body, RequestValueMap params, RequestValueMap headers) throws Throwable {
+        return invoke(body, params, params, headers);
+    }
+
+    Object invoke(byte[] body, RequestValueMap params, RequestValueMap queryParams,
+            RequestValueMap headers) throws Throwable {
         return switch (resolvers.length) {
-            case 0 -> invokeResolved();
-            case 1 -> invokeResolved(resolvers[0].resolve(body, params, headers));
+            case 0 -> invokeNoArgs();
+            case 1 -> invokeResolved(resolvers[0].resolve(body, params, queryParams, headers));
             case 2 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers)
             );
             case 3 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers)
             );
             case 4 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers),
-                    resolvers[3].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers),
+                    resolvers[3].resolve(body, params, queryParams, headers)
             );
             case 5 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers),
-                    resolvers[3].resolve(body, params, headers),
-                    resolvers[4].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers),
+                    resolvers[3].resolve(body, params, queryParams, headers),
+                    resolvers[4].resolve(body, params, queryParams, headers)
             );
             case 6 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers),
-                    resolvers[3].resolve(body, params, headers),
-                    resolvers[4].resolve(body, params, headers),
-                    resolvers[5].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers),
+                    resolvers[3].resolve(body, params, queryParams, headers),
+                    resolvers[4].resolve(body, params, queryParams, headers),
+                    resolvers[5].resolve(body, params, queryParams, headers)
             );
             case 7 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers),
-                    resolvers[3].resolve(body, params, headers),
-                    resolvers[4].resolve(body, params, headers),
-                    resolvers[5].resolve(body, params, headers),
-                    resolvers[6].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers),
+                    resolvers[3].resolve(body, params, queryParams, headers),
+                    resolvers[4].resolve(body, params, queryParams, headers),
+                    resolvers[5].resolve(body, params, queryParams, headers),
+                    resolvers[6].resolve(body, params, queryParams, headers)
             );
             case 8 -> invokeResolved(
-                    resolvers[0].resolve(body, params, headers),
-                    resolvers[1].resolve(body, params, headers),
-                    resolvers[2].resolve(body, params, headers),
-                    resolvers[3].resolve(body, params, headers),
-                    resolvers[4].resolve(body, params, headers),
-                    resolvers[5].resolve(body, params, headers),
-                    resolvers[6].resolve(body, params, headers),
-                    resolvers[7].resolve(body, params, headers)
+                    resolvers[0].resolve(body, params, queryParams, headers),
+                    resolvers[1].resolve(body, params, queryParams, headers),
+                    resolvers[2].resolve(body, params, queryParams, headers),
+                    resolvers[3].resolve(body, params, queryParams, headers),
+                    resolvers[4].resolve(body, params, queryParams, headers),
+                    resolvers[5].resolve(body, params, queryParams, headers),
+                    resolvers[6].resolve(body, params, queryParams, headers),
+                    resolvers[7].resolve(body, params, queryParams, headers)
             );
             default -> throw new IllegalStateException("Unsupported annotated parameter count: " + resolvers.length);
         };
     }
 
     Object invokeDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap headers) throws Throwable {
+        return invokeDirect(body, bodyLen, params, params, headers);
+    }
+
+    Object invokeDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap queryParams,
+            RequestValueMap headers) throws Throwable {
         return switch (resolvers.length) {
-            case 0 -> invokeResolved();
-            case 1 -> invokeResolved(resolvers[0].resolveDirect(body, bodyLen, params, headers));
-            case 2 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 3 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 4 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[3].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 5 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[3].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[4].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 6 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[3].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[4].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[5].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 7 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[3].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[4].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[5].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[6].resolveDirect(body, bodyLen, params, headers)
-            );
-            case 8 -> invokeResolved(
-                    resolvers[0].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[1].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[2].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[3].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[4].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[5].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[6].resolveDirect(body, bodyLen, params, headers),
-                    resolvers[7].resolveDirect(body, bodyLen, params, headers)
-            );
+            case 0 -> invokeNoArgs();
+            case 1 -> invokeDirect1(body, bodyLen, params, queryParams, headers);
+            case 2 -> invokeDirect2(body, bodyLen, params, queryParams, headers);
+            case 3 -> invokeDirect3(body, bodyLen, params, queryParams, headers);
+            case 4 -> invokeDirect4(body, bodyLen, params, queryParams, headers);
+            case 5 -> invokeDirect5(body, bodyLen, params, queryParams, headers);
+            case 6 -> invokeDirect6(body, bodyLen, params, queryParams, headers);
+            case 7 -> invokeDirect7(body, bodyLen, params, queryParams, headers);
+            case 8 -> invokeDirect8(body, bodyLen, params, queryParams, headers);
             default -> throw new IllegalStateException("Unsupported annotated parameter count: " + resolvers.length);
         };
     }
 
-    private Object invokeResolved() throws Throwable {
+    // Keep the direct entry small without retained strategies or request argument arrays.
+    private Object invokeDirect1(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect2(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect3(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect4(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[3].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect5(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[3].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[4].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect6(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[3].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[4].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[5].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect7(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[3].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[4].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[5].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[6].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    private Object invokeDirect8(ByteBuffer body, int bodyLen, RequestValueMap params,
+            RequestValueMap queryParams, RequestValueMap headers) throws Throwable {
+        return invokeResolved(
+                resolvers[0].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[1].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[2].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[3].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[4].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[5].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[6].resolveDirect(body, bodyLen, params, queryParams, headers),
+                resolvers[7].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    Object invokeNoArgs() throws Throwable {
+        if (resolvers.length != 0) {
+            throw new IllegalStateException("No-argument invocation requires a zero-argument route");
+        }
         if (generatedInvoker != null) {
             return generatedInvoker.invoke0(bean);
         }
@@ -343,10 +387,12 @@ final class CompiledRouteInvoker {
         }
     }
 
-    private static ArgumentResolver resolverFor(MethodMetadata.ParamInfo info) {
+    private static ArgumentResolver resolverFor(MethodMetadata.ParamInfo info, boolean asynchronous) {
         return switch (info.paramType) {
-            case PATH_VARIABLE, REQUEST_PARAM ->
-                    new ParamResolver(info.name, converterFor(info.type), info.defaultValue, info.required);
+            case PATH_VARIABLE ->
+                    new ParamResolver(info.name, converterFor(info.type), info.defaultValue, info.required, false);
+            case REQUEST_PARAM ->
+                    new ParamResolver(info.name, converterFor(info.type), info.defaultValue, info.required, true);
             case HEADER_PARAM ->
                     new HeaderResolver(
                             info.name.toLowerCase(Locale.ROOT),
@@ -357,8 +403,9 @@ final class CompiledRouteInvoker {
             case COOKIE_VALUE ->
                     new CookieResolver(info.name, converterFor(info.type), info.defaultValue, info.required);
             case REQUEST_BODY -> info.validate
-                    ? new ValidatingBodyResolver(new BodyResolver(info.type, info.required))
-                    : new BodyResolver(info.type, info.required);
+                    ? new ValidatingBodyResolver(new BodyResolver(
+                            info.type, info.required, info.maxRetainedBytes, !asynchronous))
+                    : new BodyResolver(info.type, info.required, info.maxRetainedBytes, !asynchronous);
             case LEGACY_BUFFER -> NullResolver.INSTANCE;
             case LEGACY_INT -> ZeroIntResolver.INSTANCE;
             default -> NullResolver.INSTANCE;
@@ -369,6 +416,16 @@ final class CompiledRouteInvoker {
         Object resolve(byte[] body, RequestValueMap params, RequestValueMap headers);
 
         Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap headers);
+
+        default Object resolve(byte[] body, RequestValueMap params, RequestValueMap queryParams,
+                RequestValueMap headers) {
+            return resolve(body, params, headers);
+        }
+
+        default Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params,
+                RequestValueMap queryParams, RequestValueMap headers) {
+            return resolveDirect(body, bodyLen, params, headers);
+        }
     }
 
     private interface SingleValueResolver {
@@ -379,8 +436,21 @@ final class CompiledRouteInvoker {
         Object convert(String value);
     }
 
-    private record ParamResolver(String name, ValueConverter converter, String defaultValue, boolean required)
+    private record ParamResolver(
+            String name, ValueConverter converter, String defaultValue, boolean required, boolean query)
             implements ArgumentResolver, SingleValueResolver {
+        @Override
+        public Object resolve(byte[] body, RequestValueMap params, RequestValueMap queryParams,
+                RequestValueMap headers) {
+            return value(query ? queryParams : params);
+        }
+
+        @Override
+        public Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params,
+                RequestValueMap queryParams, RequestValueMap headers) {
+            return value(query ? queryParams : params);
+        }
+
         @Override
         public Object resolve(byte[] body, RequestValueMap params, RequestValueMap headers) {
             return value(params);
@@ -487,41 +557,18 @@ final class CompiledRouteInvoker {
         }
     }
 
-    private record BodyResolver(Class<?> targetType, boolean required) implements ArgumentResolver {
+    private record BodyResolver(
+            Class<?> targetType, boolean required, int maxRetainedBytes, boolean allowBorrow)
+            implements ArgumentResolver {
         @Override
         public Object resolve(byte[] body, RequestValueMap params, RequestValueMap headers) {
-            if (body == null || body.length == 0) {
-                requireBody();
-                return null;
-            }
-            if (targetType == byte[].class) {
-                return body;
-            }
-            if (targetType == ByteBuffer.class) {
-                return ByteBuffer.wrap(body);
-            }
-            return DslJsonService.parse(body, targetType);
+            return RequestBodyBinding.resolve(body, targetType, required, maxRetainedBytes);
         }
 
         @Override
         public Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap headers) {
-            if (body == null || bodyLen <= 0) {
-                requireBody();
-                return null;
-            }
-            if (targetType == ByteBuffer.class) {
-                return duplicateBody(body, bodyLen);
-            }
-            if (targetType == byte[].class) {
-                return toByteArray(body, bodyLen);
-            }
-            return DslJsonService.parse(body, bodyLen, targetType);
-        }
-
-        private void requireBody() {
-            if (required) {
-                throw new BadRequestException("Request body is required");
-            }
+            return RequestBodyBinding.resolveDirect(
+                    body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow);
         }
     }
 
@@ -578,38 +625,6 @@ final class CompiledRouteInvoker {
         public Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap headers) {
             return 0;
         }
-    }
-
-    private static int safeBodyLength(ByteBuffer body, int length) {
-        if (body == null || length <= 0) {
-            return 0;
-        }
-        return Math.min(length, body.capacity());
-    }
-
-    private static ByteBuffer duplicateBody(ByteBuffer body, int length) {
-        if (body == null || length <= 0) {
-            return null;
-        }
-
-        ByteBuffer duplicate = body.duplicate();
-        duplicate.position(0);
-        duplicate.limit(safeBodyLength(body, length));
-        return duplicate;
-    }
-
-    private static byte[] toByteArray(ByteBuffer body, int length) {
-        if (body == null || length <= 0) {
-            return EMPTY_BYTES;
-        }
-
-        ByteBuffer duplicate = body.duplicate();
-        duplicate.position(0);
-        int safeLength = Math.min(length, duplicate.capacity());
-        duplicate.limit(safeLength);
-        byte[] bytes = new byte[safeLength];
-        duplicate.get(bytes);
-        return bytes;
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

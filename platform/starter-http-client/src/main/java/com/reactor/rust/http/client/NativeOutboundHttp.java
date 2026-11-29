@@ -4,6 +4,9 @@ import com.reactor.rust.bridge.NativeLibraryLoader;
 
 /** Additive API, independent of the existing REST ABI 29. Never invokes Java from Tokio. */
 final class NativeOutboundHttp {
+    private static volatile boolean nativeResponses;
+    private static volatile boolean reusableEmptyBody;
+    private static volatile boolean preparedRequests;
     private NativeOutboundHttp() {}
 
     static void loadAndProbe() {
@@ -18,6 +21,32 @@ final class NativeOutboundHttp {
             cancel(0, 0);
             stop(0);
             destroy(0);
+            try {
+                sendOwned(0, 0, "", "", new String[0], new byte[0], 1, 0);
+                pollNativeBody(0, new Object[1], 0);
+                nativeResponses = true;
+            } catch (UnsatisfiedLinkError olderNative) {
+                nativeResponses = false;
+            }
+            reusableEmptyBody = false;
+            if (nativeResponses) {
+                try {
+                    pollNativeBodyReusable(0, new Object[1], new byte[0], 0);
+                    reusableEmptyBody = true;
+                } catch (UnsatisfiedLinkError olderNative) {
+                    // Additive optimization: older API 1 libraries keep their original poll path.
+                }
+            }
+            preparedRequests = false;
+            try {
+                if (preparedVersion() == 1) {
+                    prepare(0, "", "", new String[0]);
+                    sendPrepared(0, 0, 0, new byte[0], 1, 0, false);
+                    preparedRequests = true;
+                }
+            } catch (UnsatisfiedLinkError olderNative) {
+                // API 1 remains valid without the additive prepared-request capability.
+            }
         } catch (UnsatisfiedLinkError missing) {
             throw new IllegalStateException("rust-native outbound HTTP requires a native library built with "
                     + "--features outbound-http (API 1 with split completion). Set rust.lib.path to the matching artifact. No JDK fallback.", missing);
@@ -35,6 +64,17 @@ final class NativeOutboundHttp {
                             byte[] body, long timeoutMs, long delayMs);
     static native byte[] poll(long handle, long timeoutMs);
     static native byte[] pollBody(long handle, Object[] metadata, long timeoutMs);
+    static boolean supportsNativeResponses() { return nativeResponses; }
+    static boolean supportsReusableEmptyBody() { return reusableEmptyBody; }
+    static boolean supportsPreparedRequests() { return preparedRequests; }
+    static native int preparedVersion();
+    static native int prepare(long handle, String method, String uri, String[] headers);
+    static native void sendPrepared(long handle, long id, int preparedId, byte[] body,
+                                    long timeoutMs, long delayMs, boolean ownedResponse);
+    static native void sendOwned(long handle, long id, String method, String uri, String[] headers,
+                                 byte[] body, long timeoutMs, long delayMs);
+    static native byte[] pollNativeBody(long handle, Object[] metadata, long timeoutMs);
+    static native byte[] pollNativeBodyReusable(long handle, Object[] metadata, byte[] emptyBody, long timeoutMs);
     static native boolean cancel(long handle, long id);
     static native void stop(long handle);
     static native void destroy(long handle);

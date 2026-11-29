@@ -163,6 +163,7 @@ final class RouteModelCollector {
             }
             return;
         }
+        if (rustRoute == null) validateScalarBindings(method);
         String fullPath = processor.combine(basePath, path);
         String key = httpMethod + " " + fullPath;
         String line = key + " " + owner.getQualifiedName() + "#" + method.getSimpleName();
@@ -563,6 +564,50 @@ final class RouteModelCollector {
                     "Generated routes support at most 8 parameters; use a request DTO",
                     method);
         }
+        int bodyCount = 0;
+        boolean scopedDecode = false;
+        for (VariableElement parameter : method.getParameters()) {
+            AnnotationMirror body = processor.annotation(parameter, REQUEST_BODY);
+            if (body == null) continue;
+            bodyCount++;
+            if (processor.annotationBoolean(body, "scopedNativeDecode", false)) {
+                scopedDecode = true;
+                TypeMirror dto = parameter.asType();
+                boolean concrete = dto instanceof DeclaredType declared
+                        && (declared.asElement().getKind() == ElementKind.CLASS
+                            || declared.asElement().getKind() == ElementKind.RECORD)
+                        && !declared.asElement().getModifiers().contains(Modifier.ABSTRACT)
+                        && !processor.environment().getTypeUtils().erasure(dto).toString().startsWith("java.");
+                TypeElement stream = processor.environment().getElementUtils().getTypeElement("java.io.InputStream");
+                if (!concrete || processor.environment().getTypeUtils().isAssignable(dto, stream.asType())) {
+                    processor.environment().getMessager().printMessage(Diagnostic.Kind.ERROR,
+                            "scopedNativeDecode requires a concrete application DTO, not a raw body or scalar", parameter);
+                }
+            }
+            long retained = processor.annotationLong(body, "maxRetainedBytes", 0L);
+            boolean buffer = processor.environment().getTypeUtils().erasure(parameter.asType())
+                    .toString().equals("java.nio.ByteBuffer");
+            if (retained < 0 || retained > 0 && !buffer) {
+                processor.environment().getMessager().printMessage(Diagnostic.Kind.ERROR,
+                        "@RequestBody maxRetainedBytes must be non-negative and requires ByteBuffer when positive",
+                        parameter);
+            } else if (buffer) {
+                processor.environment().getMessager().printMessage(Diagnostic.Kind.NOTE,
+                        "Request body ownership: async uses Java-owned JNI byte[]; sync "
+                                + (retained > 0 ? "copies for retention, max bytes=" + retained
+                                : "borrows read-only storage until dispatch returns; use maxRetainedBytes to retain"),
+                        parameter);
+            }
+        }
+        if (scopedDecode) {
+            TypeElement stage = processor.environment().getElementUtils().getTypeElement("java.util.concurrent.CompletionStage");
+            if (bodyCount != 1 || !processor.environment().getTypeUtils().isAssignable(
+                    processor.environment().getTypeUtils().erasure(method.getReturnType()),
+                    processor.environment().getTypeUtils().erasure(stage.asType()))) {
+                processor.environment().getMessager().printMessage(Diagnostic.Kind.ERROR,
+                        "scopedNativeDecode requires a CompletionStage route with exactly one DTO body", method);
+            }
+        }
         List<RouteParameterModel> parameters = method.getParameters().stream()
                 .map(parameter -> new RouteParameterModel(
                         parameter.asType().toString(),
@@ -763,28 +808,43 @@ final class RouteModelCollector {
 
         String name = processor.annotationString(requestParam, "value", "");
         String defaultValue = processor.annotationString(requestParam, "defaultValue", "");
-        boolean required = processor.annotationBoolean(requestParam, "required", true);
-        if (defaultValue.isEmpty() && !required) {
-            processor.environment().getMessager().printMessage(
-                    Diagnostic.Kind.ERROR,
-                    "Optional primitive @RequestParam requires a defaultValue or a boxed parameter type",
-                    parameter);
-            return null;
-        }
-        if (!defaultValue.isEmpty() && !validPrimitiveDefault(kind, defaultValue)) {
-            processor.environment().getMessager().printMessage(
-                    Diagnostic.Kind.ERROR,
-                    "Invalid " + kind.toLowerCase(Locale.ROOT)
-                            + " @RequestParam defaultValue: " + defaultValue,
-                    parameter);
-            return null;
-        }
         return new PrimitiveBindingModel(
                 "QUERY",
                 kind,
                 name,
                 defaultValue,
                 defaultValue.isEmpty() ? "STRICT_REQUIRED" : "STRICT_DEFAULT");
+    }
+
+    // Binding safety is independent of primitive dispatch eligibility or route arity.
+    void validateScalarBindings(ExecutableElement method) {
+        for (VariableElement parameter : method.getParameters()) {
+            for (String annotation : List.of(REQUEST_PARAM, HEADER_PARAM, COOKIE_VALUE)) {
+                AnnotationMirror binding = processor.annotation(parameter, annotation);
+                if (binding == null) continue;
+                String label = "@" + annotation.substring(annotation.lastIndexOf('.') + 1);
+                String value = processor.annotationString(binding, "defaultValue", "");
+                boolean required = processor.annotationBoolean(binding, "required", annotation.equals(REQUEST_PARAM));
+                if (parameter.asType().getKind().isPrimitive() && !required && value.isEmpty()) {
+                    processor.environment().getMessager().printMessage(Diagnostic.Kind.ERROR,
+                            "Optional primitive " + label + " requires a defaultValue or a boxed parameter type",
+                            parameter);
+                }
+                String kind = switch (parameter.asType().toString()) {
+                    case "int", "java.lang.Integer" -> "INT";
+                    case "long", "java.lang.Long" -> "LONG";
+                    case "short", "java.lang.Short" -> "SHORT";
+                    case "double", "java.lang.Double" -> "DOUBLE";
+                    case "boolean", "java.lang.Boolean" -> "BOOLEAN";
+                    default -> null;
+                };
+                if (kind != null && !value.isEmpty() && !validPrimitiveDefault(kind, value)) {
+                    processor.environment().getMessager().printMessage(Diagnostic.Kind.ERROR,
+                            "Invalid " + kind.toLowerCase(Locale.ROOT) + " " + label + " defaultValue: " + value,
+                            parameter);
+                }
+            }
+        }
     }
 
     boolean validPrimitiveDefault(String kind, String value) {

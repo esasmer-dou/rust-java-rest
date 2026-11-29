@@ -3,7 +3,10 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 Tek bir buffered multipart request alır. Dosya metadata bilgisini producer JSON olarak döner. Route
-üzerinde açık `8 MiB` body limiti vardır.
+üzerinde istek başına `8 MiB` gövde sınırı vardır. Bu örnek, eşzamanlı isteklerin toplamı için
+`reactor.rust.http.max-inflight-body-bytes=10485760` (`10 MiB`) kullanır.
+Yaklaşık `576 KiB` boyutundaki 16 form bu bütçeye sığar. `8 MiB` boyutundaki 16 form sığmaz.
+Toplam sınır dolduğunda yeni yüklemeler `503 request_body_backpressure` yanıtı alabilir.
 
 ```powershell
 mvn -f ../pom.xml -pl upload exec:java `

@@ -81,7 +81,7 @@ public final class JsonProducerResponse {
     }
 
     public int writeBody(ByteBuffer out, int offset) {
-        return producer.write(out, offset);
+        return producer.writeScoped(out, offset);
     }
 
     /** The owned producer, used by response cancellation cleanup. */

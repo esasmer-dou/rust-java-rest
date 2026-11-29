@@ -12,6 +12,13 @@ public final class JsonBufferWriter {
 
     private static final ThreadLocal<byte[]> NUMBER_BUFFER =
             ThreadLocal.withInitial(() -> new byte[32]);
+    private static final ThreadLocal<StringScratch> STRING_BUFFER =
+            ThreadLocal.withInitial(StringScratch::new);
+
+    private static final class StringScratch {
+        private final char[] chars = new char[128];
+        private final byte[] bytes = new byte[6 * chars.length];
+    }
     private static final ThreadLocal<JsonBufferWriter> REUSABLE_WRITER =
             ThreadLocal.withInitial(JsonBufferWriter::new);
     private static final char[] HEX = "0123456789abcdef".toCharArray();
@@ -41,6 +48,15 @@ public final class JsonBufferWriter {
      */
     public static JsonBufferWriter reusable(ByteBuffer out, int offset) {
         return REUSABLE_WRITER.get().reset(out, offset);
+    }
+
+    // End the framework write scope without pinning its heap/direct/native buffer on a worker.
+    static void releaseReusableBuffer(ByteBuffer buffer) {
+        JsonBufferWriter writer = REUSABLE_WRITER.get();
+        if (writer.out == buffer) {
+            writer.out = null;
+            writer.limit = 0;
+        }
     }
 
     private JsonBufferWriter reset(ByteBuffer out, int offset) {
@@ -207,7 +223,84 @@ public final class JsonBufferWriter {
         }
 
         beginString();
-        for (int i = 0; i < value.length(); i++) {
+        writeStringContent(value);
+        endString();
+        return this;
+    }
+
+    private void writeStringContent(String value) {
+        if (cursor < 0 || (out != null && out.limit() != limit)
+                || (long) cursor + 6L * value.length() > Integer.MAX_VALUE) {
+            writeStringScalar(value, 0);
+            return;
+        }
+        // Bulk-copy chars so the UTF-8 loop has neither String coder branches nor NIO checks.
+        StringScratch scratch = STRING_BUFFER.get();
+        int start = 0;
+        while (start < value.length()) {
+            int end = start + Math.min(scratch.chars.length, value.length() - start);
+            if (end < value.length() && Character.isHighSurrogate(value.charAt(end - 1))) end--;
+            int count = end - start;
+            value.getChars(start, end, scratch.chars, 0);
+            int used = encodeStringChunk(scratch.chars, count, scratch.bytes);
+            writeBytes(scratch.bytes, 0, used);
+            start = end;
+        }
+    }
+
+    private static int encodeStringChunk(char[] chars, int count, byte[] bytes) {
+        int used = 0;
+        for (int i = 0; i < count; i++) {
+            char ch = chars[i];
+            if (ch == '"' || ch == '\\') {
+                bytes[used++] = '\\';
+                bytes[used++] = (byte) ch;
+            } else if (ch < 0x20) {
+                int escaped = switch (ch) {
+                    case '\b' -> 'b';
+                    case '\f' -> 'f';
+                    case '\n' -> 'n';
+                    case '\r' -> 'r';
+                    case '\t' -> 't';
+                    default -> 0;
+                };
+                bytes[used++] = '\\';
+                if (escaped != 0) {
+                    bytes[used++] = (byte) escaped;
+                } else {
+                    bytes[used++] = 'u';
+                    bytes[used++] = '0';
+                    bytes[used++] = '0';
+                    bytes[used++] = (byte) HEX[ch >>> 4];
+                    bytes[used++] = (byte) HEX[ch & 0x0f];
+                }
+            } else if (ch < 0x80) {
+                bytes[used++] = (byte) ch;
+            } else if (ch < 0x800) {
+                bytes[used++] = (byte) (0xc0 | (ch >>> 6));
+                bytes[used++] = (byte) (0x80 | (ch & 0x3f));
+            } else if (Character.isSurrogate(ch)) {
+                if (Character.isHighSurrogate(ch) && i + 1 < count
+                        && Character.isLowSurrogate(chars[i + 1])) {
+                    int cp = Character.toCodePoint(ch, chars[++i]);
+                    bytes[used++] = (byte) (0xf0 | (cp >>> 18));
+                    bytes[used++] = (byte) (0x80 | ((cp >>> 12) & 0x3f));
+                    bytes[used++] = (byte) (0x80 | ((cp >>> 6) & 0x3f));
+                    bytes[used++] = (byte) (0x80 | (cp & 0x3f));
+                } else {
+                    bytes[used++] = '?';
+                }
+            } else {
+                bytes[used++] = (byte) (0xe0 | (ch >>> 12));
+                bytes[used++] = (byte) (0x80 | ((ch >>> 6) & 0x3f));
+                bytes[used++] = (byte) (0x80 | (ch & 0x3f));
+            }
+        }
+        return used;
+    }
+
+    private void writeStringScalar(String value, int start) {
+        for (int i = start; i < value.length(); i++) {
             char ch = value.charAt(i);
             switch (ch) {
                 case '"' -> rawAscii("\\\"");
@@ -222,18 +315,21 @@ public final class JsonBufferWriter {
                         unicodeEscape(ch);
                     } else if (ch < 0x80) {
                         writeByte(ch);
-                    } else if (Character.isHighSurrogate(ch)
-                            && i + 1 < value.length()
-                            && Character.isLowSurrogate(value.charAt(i + 1))) {
-                        writeCodePoint(Character.toCodePoint(ch, value.charAt(++i)));
+                    } else if (Character.isHighSurrogate(ch)) {
+                        if (i + 1 < value.length() && Character.isLowSurrogate(value.charAt(i + 1))) {
+                            writeCodePoint(Character.toCodePoint(ch, value.charAt(++i)));
+                        } else {
+                            writeByte('?');
+                        }
+                    } else if (Character.isLowSurrogate(ch)) {
+                        // Match String.getBytes(UTF_8) without an intermediate repaired String.
+                        writeByte('?');
                     } else {
                         writeCodePoint(ch);
                     }
                 }
             }
         }
-        endString();
-        return this;
     }
 
     public JsonBufferWriter beginString() {

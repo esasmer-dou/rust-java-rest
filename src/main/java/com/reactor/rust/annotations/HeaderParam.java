@@ -27,11 +27,14 @@ public @interface HeaderParam {
 
     /**
      * Whether the header is required.
+     * Optional primitive parameters need a non-empty defaultValue. Use a boxed
+     * type such as Integer to receive null when no header is supplied.
      */
     boolean required() default false;
 
     /**
-     * Default value if header is not provided.
+     * Default value if header is not provided. A non-empty default satisfies
+     * the required check; an explicitly empty header is not replaced.
      */
     String defaultValue() default "";
 }

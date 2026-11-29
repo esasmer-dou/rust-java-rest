@@ -33,6 +33,11 @@ class BufferedResultRetryTest {
         public ResponseEntity<RawResponse> entity() {
             return ResponseEntity.ok(annotated());
         }
+        public ResponseEntity<RawResponse> largeEntity() {
+            calls.incrementAndGet();
+            return ResponseEntity.accepted(RawResponse.json(new byte[82_358]))
+                    .header("X-Cache-Trace", "segment");
+        }
 
         public Optional<RawResponse> optional() {
             return Optional.of(annotated());
@@ -88,6 +93,29 @@ class BufferedResultRetryTest {
             assertThrows(IllegalStateException.class,
                     () -> registry.retryBufferedResult(id, out, 0));
         }
+    }
+
+    @Test
+    void largeRawEntityRetryPreservesStatusHeadersAndBodyWithoutReplay() throws Exception {
+        HandlerRegistry registry = registry();
+        registry.enableBufferedResultRetry(1);
+        Handler handler = new Handler();
+        int id = registry.registerHandler(handler, Handler.class.getMethod("largeEntity"),
+                Void.class, ResponseEntity.class);
+        int first = invoke(registry, id, 4096);
+        assertTrue(first < -FLAG);
+        assertEquals(first, registry.retryBufferedResult(id, ByteBuffer.allocateDirect(65_536), 0));
+        int needed = -first & ~FLAG;
+        ByteBuffer out = ByteBuffer.allocateDirect(needed + 7);
+        assertEquals(needed, registry.retryBufferedResult(id, out, 7));
+        assertEquals(1, handler.calls.get());
+        assertEquals(202, out.getShort(15));
+        byte[] headers = new byte[out.getInt(17)];
+        byte[] body = new byte[out.getInt(21)];
+        out.position(25);
+        out.get(headers).get(body);
+        assertTrue(new String(headers, StandardCharsets.UTF_8).contains("X-Cache-Trace: segment"));
+        assertArrayEquals(new byte[82_358], body);
     }
 
     @Test

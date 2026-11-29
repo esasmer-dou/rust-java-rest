@@ -193,9 +193,13 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
     private static List<OutboundHeaderProvider> loadHeaderProviders() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = ReactorHttpClientRuntime.class.getClassLoader();
-        return ServiceLoader.load(OutboundHeaderProvider.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .toList();
+        var iterator = ServiceLoader.load(OutboundHeaderProvider.class, loader).iterator();
+        if (!iterator.hasNext()) return List.of();
+        var providers = new ArrayList<OutboundHeaderProvider>();
+        do {
+            providers.add(iterator.next());
+        } while (iterator.hasNext());
+        return List.copyOf(providers);
     }
 
     private static int positive(String key, int fallback) {
@@ -221,10 +225,20 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
     public static final class Client {
         private final ReactorHttpClientRuntime runtime;
         private final URI baseUri;
+        private final String nativeBase;
 
         private Client(ReactorHttpClientRuntime runtime, URI baseUri) {
             this.runtime = runtime;
             this.baseUri = baseUri;
+            this.nativeBase = runtime instanceof NativeRuntime ? asciiBase(baseUri) : null;
+        }
+
+        private static String asciiBase(URI baseUri) {
+            String value = baseUri.toString();
+            for (int index = 0; index < value.length(); index++) {
+                if (value.charAt(index) >= 128) return null;
+            }
+            return value;
         }
 
         public Request request(
@@ -269,7 +283,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             Request prototype = owner.request(method, path, contentType, accept, timeoutMs, retries, idempotent);
             // A provider may read the current request context. Never freeze its values.
             nativeMetadata = prototype instanceof NativeRequest nativeRequest && owner.runtime.headerProviders.isEmpty()
-                    ? nativeRequest.transport.prepare(prototype.build(null), Request.normalizePath(path)) : null;
+                    ? nativeRequest.transport.prepareFixed(prototype.prepareNative(null)) : null;
         }
 
         public Request request() {
@@ -354,12 +368,17 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         public <T> CompletionStage<T> execute(Class<T> responseType) {
-            return executeInternal(bytes -> decode(bytes, responseType), false)
+            return executeInternal(responseDecoder(responseType), false)
                     .thenApply(HttpClientResponse::body);
         }
 
         public <T> CompletionStage<HttpClientResponse<T>> executeResponse(Class<T> responseType) {
-            return executeInternal(bytes -> decode(bytes, responseType), true);
+            return executeInternal(responseDecoder(responseType), true);
+        }
+
+        /** Transfers the upstream status, headers and body to REST without a Java payload copy. Close unused results. */
+        public CompletionStage<com.reactor.rust.http.RawResponse> executeNativeResponse() {
+            return CompletableFuture.failedFuture(new IllegalStateException("executeNativeResponse requires the rust-native transport"));
         }
 
         public <T> CompletionStage<List<T>> executeList(Class<T> elementType) {
@@ -373,7 +392,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         // Only generated opt-in wrappers call these; ordinary Request has no breaker state/checks.
         <T> CompletionStage<HttpClientResponse<T>> circuitResponse(Class<T> responseType, boolean exposeErrors) {
-            return executeInternal(bytes -> decode(bytes, responseType), exposeErrors);
+            return executeInternal(responseDecoder(responseType), exposeErrors);
         }
 
         <T> CompletionStage<HttpClientResponse<List<T>>> circuitListResponse(Class<T> elementType, boolean exposeErrors) {
@@ -462,39 +481,52 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             return builder.build();
         }
 
-        HttpRequest build(byte[] bytes) {
+        NativeHttpTransport.RequestMetadata prepareNative(byte[] bytes) {
             if (path.indexOf('{') >= 0 || path.indexOf('}') >= 0) {
                 throw new IllegalArgumentException("Not all outbound path variables were resolved: " + path);
-            }
-            StringBuilder target = new StringBuilder(owner.baseUri.toString().length() + path.length() + 32)
-                    .append(owner.baseUri).append(path);
-            if (query != null && !query.isEmpty()) {
-                target.append('?');
-                for (int index = 0; index < query.size(); index += 2) {
-                    if (index > 0) target.append('&');
-                    target.append(query.get(index)).append('=').append(query.get(index + 1));
-                }
             }
             if (bytes != null && bytes.length > owner.runtime.maxRequestBytes) {
                 throw new HttpClientException(
                         "Outbound HTTP request exceeds " + owner.runtime.maxRequestBytes + " bytes", 413);
             }
-            HttpRequest.BodyPublisher publisher = bytes == null
-                    ? HttpRequest.BodyPublishers.noBody()
-                    : HttpRequest.BodyPublishers.ofByteArray(bytes);
             long effectiveTimeout = timeoutMs > 0L ? timeoutMs : owner.runtime.defaultTimeoutMs;
-            HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(target.toString()))
-                    .timeout(Duration.ofMillis(effectiveTimeout))
-                    .method(method, publisher)
-                    .header("Accept", accept);
-            if (bytes != null) builder.header("Content-Type", contentType);
-            if (headers != null) {
-                for (int index = 0; index < headers.size(); index += 2) {
-                    builder.header(headers.get(index), headers.get(index + 1));
+            return ((NativeRequest) this).transport.prepare(method, nativeTarget(),
+                    effectiveTimeout, path, accept, bytes == null ? null : contentType,
+                    headers, owner.runtime.headerProviders);
+        }
+
+        private String nativeTarget() {
+            // The origin was validated at client creation; query() only stores encoded pairs.
+            boolean ascii = owner.nativeBase != null && asciiRequestPath(path);
+            String base = ascii ? owner.nativeBase : owner.baseUri.toString();
+            String target;
+            if (query == null || query.isEmpty()) {
+                target = base + path;
+            } else {
+                StringBuilder builder = new StringBuilder(base.length() + path.length() + 32)
+                        .append(base).append(path).append('?');
+                for (int index = 0; index < query.size(); index += 2) {
+                    if (index > 0) builder.append('&');
+                    builder.append(query.get(index)).append('=').append(query.get(index + 1));
                 }
+                target = builder.toString();
             }
-            ((NativeRequest) this).transport.contributeHeaders(builder, owner.runtime.headerProviders);
-            return builder.build();
+            return ascii ? target : URI.create(target).toASCIIString();
+        }
+
+        private static boolean asciiRequestPath(String path) {
+            for (int index = 0; index < path.length(); index++) {
+                char ch = path.charAt(index);
+                if (ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z'
+                        || ch >= '0' && ch <= '9' || "-._~!$&'()*+,;=:@/?".indexOf(ch) >= 0) continue;
+                if (ch != '%' || index + 2 >= path.length()
+                        || !hexDigit(path.charAt(++index)) || !hexDigit(path.charAt(++index))) return false;
+            }
+            return true;
+        }
+
+        private static boolean hexDigit(char ch) {
+            return ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F';
         }
 
         byte[] nativeBody() {
@@ -601,6 +633,14 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                     request, decoder, exposeErrorResponse, maximumRetries, nextAttempt));
         }
 
+        private static final ResponseDecoder<byte[]> BYTE_ARRAY_DECODER = bytes -> bytes;
+
+        @SuppressWarnings("unchecked")
+        static <T> ResponseDecoder<T> responseDecoder(Class<T> responseType) {
+            if (responseType == byte[].class) return (ResponseDecoder<T>) BYTE_ARRAY_DECODER;
+            return bytes -> decode(bytes, responseType);
+        }
+
         @SuppressWarnings("unchecked")
         static <T> T decode(byte[] bytes, Class<T> responseType) {
             if (responseType == Void.class || responseType == void.class) return null;
@@ -683,6 +723,11 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         @Override
+        public CompletionStage<com.reactor.rust.http.RawResponse> executeNativeResponse() {
+            return transport.executeNativeResponse(this);
+        }
+
+        @Override
         NativeHttpTransport.RequestMetadata nativeMetadata() {
             return metadata != null && unchangedFor(metadata.path()) ? metadata : null;
         }
@@ -694,12 +739,12 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         @Override
         <T> CompletionStage<T> circuitExecute(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return transport.executeProtectedBody(this, bytes -> decode(bytes, type), breaker, lease);
+            return transport.executeProtectedBody(this, responseDecoder(type), breaker, lease);
         }
 
         @Override
         <T> CompletionStage<HttpClientResponse<T>> circuitExecuteResponse(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return transport.executeProtected(this, bytes -> decode(bytes, type), true, breaker, lease);
+            return transport.executeProtected(this, responseDecoder(type), true, breaker, lease);
         }
 
         @Override

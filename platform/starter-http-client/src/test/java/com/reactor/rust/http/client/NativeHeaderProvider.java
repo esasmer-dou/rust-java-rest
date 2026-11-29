@@ -16,7 +16,7 @@ public final class NativeHeaderProvider implements OutboundHeaderProvider {
         THREAD.set(Thread.currentThread());
         headers.accept("traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01");
         for (int i = 0; i < Integer.getInteger("test.native.header-count", 0); i++) {
-            headers.accept("X-Provider-" + i, "value");
+            headers.accept("X-Provider-" + i, System.getProperty("test.native.header-value", "value"));
         }
     }
 }

@@ -17,6 +17,237 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class JsonBufferWriterTest {
 
     @Test
+    void stringFieldPreservesNullEscapesAndRetryBytes() {
+        String[][] cases = {
+                {"name", "value", "\"name\":\"value\""},
+                {"ad\"ı", "İstanbul\n😀", "\"ad\\\"ı\":\"İstanbul\\n😀\""},
+                {"name", null, "\"name\":null"},
+                {null, "value", "null:\"value\""},
+                {null, null, "null:null"}
+        };
+        for (boolean direct : new boolean[]{false, true}) {
+            for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+                for (String[] entry : cases) {
+                    byte[] expected = entry[2].getBytes(StandardCharsets.UTF_8);
+                    for (int available = 0; available <= expected.length; available++) {
+                        ByteBuffer out = (direct ? ByteBuffer.allocateDirect(expected.length + 4)
+                                : ByteBuffer.allocate(expected.length + 4)).order(order);
+                        for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                        out.limit(2 + available).position(1).mark();
+                        int written = JsonBufferWriter.wrap(out, 2).fieldString(entry[0], entry[1]).result();
+                        assertEquals(available == expected.length ? expected.length : -expected.length, written);
+                        byte[] actual = new byte[available];
+                        out.get(2, actual);
+                        assertArrayEquals(Arrays.copyOf(expected, available), actual);
+                        assertEquals(1, out.position());
+                        assertEquals(2 + available, out.limit());
+                        assertSame(order, out.order());
+                        out.reset();
+                        assertUntouchedOutside(out, 2, available);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void utf8ChunksPreserveEveryEscapeSurrogateAndCapacityBoundary() {
+        String pattern = "\u0130\u00e7\u4e2d\ud83d\ude80\"\\\n\u0000\ud800x\udc00";
+        String encoded = "\u0130\u00e7\u4e2d\ud83d\ude80\\\"\\\\\\n\\u0000?x?";
+        for (int repeat : new int[]{1, 11, 32, 80}) {
+            String value = pattern.repeat(repeat);
+            byte[] expected = ('"' + encoded.repeat(repeat) + '"').getBytes(StandardCharsets.UTF_8);
+            for (boolean direct : new boolean[]{false, true}) {
+                for (int available = 0; available <= expected.length; available++) {
+                    ByteBuffer out = direct ? ByteBuffer.allocateDirect(expected.length + 4)
+                            : ByteBuffer.allocate(expected.length + 4);
+                    for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                    out.limit(2 + available).position(1).mark();
+                    int written = JsonBufferWriter.wrap(out, 2).string(value).result();
+                    assertEquals(available == expected.length ? expected.length : -expected.length, written);
+                    byte[] actual = new byte[available];
+                    out.get(2, actual);
+                    assertArrayEquals(Arrays.copyOf(expected, available), actual);
+                    assertEquals(1, out.position());
+                    out.reset();
+                    assertUntouchedOutside(out, 2, available);
+                }
+            }
+        }
+    }
+
+    @Test
+    void asciiLiteralsAccountOnceAndPreserveEveryCapacityBoundary() {
+        String[] literals = {"", "x", "{\"index\":{\"name\":\"segment\",\"value\":", ",\"customers\":["};
+        for (boolean direct : new boolean[]{false, true}) {
+            for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+                for (String literal : literals) {
+                    byte[] expected = (literal + ",null").getBytes(StandardCharsets.US_ASCII);
+                    for (int available = 0; available <= expected.length; available++) {
+                        ByteBuffer out = (direct ? ByteBuffer.allocateDirect(expected.length + 8)
+                                : ByteBuffer.allocate(expected.length + 8)).order(order);
+                        for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                        out.limit(3 + available).position(1).mark();
+                        JsonBufferWriter writer = JsonBufferWriter.wrap(out, 3);
+                        assertSame(writer, writer.rawAscii(""));
+                        int written = writer.rawAscii(literal).comma().rawAscii("null").result();
+                        assertEquals(available == expected.length ? expected.length : -expected.length, written);
+                        assertEquals(1, out.position());
+                        assertEquals(3 + available, out.limit());
+                        assertSame(order, out.order());
+                        out.reset();
+                        byte[] actual = new byte[available];
+                        out.get(3, actual);
+                        assertArrayEquals(Arrays.copyOf(expected, available), actual);
+                        assertUntouchedOutside(out, 3, available);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void asciiCountingNeedsNoWritableBufferButRejectsActualReadOnlyWrites() {
+        assertEquals(-7, JsonBufferWriter.wrap(null, 0).rawAscii("literal").result());
+        ByteBuffer out = ByteBuffer.allocateDirect(8).asReadOnlyBuffer();
+        out.limit(0);
+        assertEquals(-7, JsonBufferWriter.wrap(out, 0).rawAscii("literal").result());
+        out.limit(1);
+        assertThrows(ReadOnlyBufferException.class,
+                () -> JsonBufferWriter.wrap(out, 0).rawAscii("literal"));
+        assertEquals(0, out.position());
+        assertEquals(1, out.limit());
+    }
+
+    @Test
+    void asciiPartialFailurePreservesBytesAndCountersAfterLimitShrinks() {
+        ByteBuffer out = ByteBuffer.allocate(2);
+        JsonBufferWriter writer = JsonBufferWriter.wrap(out, 0);
+        out.limit(1);
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.rawAscii("ab"));
+        assertEquals(1, writer.result());
+        assertEquals((byte) 'a', out.get(0));
+        out.limit(2);
+        assertEquals(2, writer.rawAscii(",").result());
+        assertEquals((byte) 'a', out.get(0));
+        assertEquals((byte) ',', out.get(1));
+    }
+
+    @Test
+    void asciiCursorOverflowPreservesScalarFailureAndAccounting() {
+        ByteBuffer out = ByteBuffer.allocate(1);
+        JsonBufferWriter writer = JsonBufferWriter.wrap(out, Integer.MAX_VALUE);
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.rawAscii("ab"));
+        assertEquals(-1, writer.result());
+        assertEquals(0, out.get(0));
+    }
+
+    @Test
+    void stringPartialFailureCountsOnlySuccessfullyWrittenPrefix() {
+        ByteBuffer out = ByteBuffer.allocate(8);
+        JsonBufferWriter writer = JsonBufferWriter.wrap(out, 0);
+        out.limit(3);
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.string("abcd"));
+        assertEquals(3, writer.result());
+        assertArrayEquals(new byte[]{'"', 'a', 'b'}, Arrays.copyOf(out.array(), 3));
+        out.limit(8);
+        assertEquals(4, writer.rawAscii(",").result());
+        assertEquals((byte) ',', out.get(3));
+    }
+
+    @Test
+    void stringCursorOverflowPreservesScalarFailureAndAccounting() {
+        ByteBuffer out = ByteBuffer.allocate(1);
+        JsonBufferWriter writer = JsonBufferWriter.wrap(out, Integer.MAX_VALUE - 1);
+        assertThrows(IndexOutOfBoundsException.class, () -> writer.string("ab"));
+        assertEquals(-2, writer.result());
+        assertEquals(0, out.get(0));
+    }
+
+    @Test
+    void malformedUtf16MatchesJdkUtf8WithoutChangingBufferStateOrRequiredLength() {
+        String[] values = {"", "plain", "\u0130\u0131\u015f\u011f\u00e7\u00f6\u00fc", "\ud83d\ude80",
+                "\ud800", "\udc00", "a\ud800b\udc00c", "\ud800\ud800\udc00\udc00",
+                "\ud800\ud83d\ude80\udc00", "\udc00\ud800"};
+        for (boolean direct : new boolean[]{false, true}) {
+            for (String value : values) {
+                byte[] expected = ('"' + value + '"').getBytes(StandardCharsets.UTF_8);
+                for (int available = 0; available <= expected.length; available++) {
+                    ByteBuffer out = direct ? ByteBuffer.allocateDirect(expected.length + 8)
+                            : ByteBuffer.allocate(expected.length + 8);
+                    for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                    out.limit(3 + available).position(1).mark();
+                    int written = JsonBufferWriter.wrap(out, 3).string(value).result();
+                    assertEquals(available == expected.length ? expected.length : -expected.length, written);
+                    assertEquals(1, out.position());
+                    assertEquals(3 + available, out.limit());
+                    out.reset();
+                    byte[] actual = new byte[available];
+                    out.get(3, actual);
+                    assertArrayEquals(Arrays.copyOf(expected, available), actual);
+                    assertUntouchedOutside(out, 3, available);
+                }
+            }
+        }
+    }
+
+    @Test
+    void asciiPrefixSwitchesToEscapedUtf8WithoutRepeatingOrLosingBytes() {
+        String[] prefixes = {"", "x".repeat(7), "x".repeat(8), "x".repeat(9),
+                "x".repeat(15), "x".repeat(16), "x".repeat(17),
+                "customer-", "0123456789abcdefghijklmnopqrstuvwxyz",
+                "x".repeat(31), "x".repeat(32), "x".repeat(33), "x".repeat(64), "x".repeat(65),
+                "x".repeat(127), "x".repeat(128), "x".repeat(129), "x".repeat(255)};
+        String[] tails = {"\"\\\b\f\n\r\t\u0000\u001f", "\u0130\u0131\u015f\u011f\u00e7\u00f6\u00fc",
+                "\ud83d\ude80", "\ud800x\udc00", "\u00e7\"ascii\\\ud83d\ude80"};
+        String[] encodedTails = {"\\\"\\\\\\b\\f\\n\\r\\t\\u0000\\u001f", tails[1], tails[2], "?x?",
+                "\u00e7\\\"ascii\\\\\ud83d\ude80"};
+        for (boolean direct : new boolean[]{false, true}) {
+            for (ByteOrder order : new ByteOrder[]{ByteOrder.BIG_ENDIAN, ByteOrder.LITTLE_ENDIAN}) {
+                for (String prefix : prefixes) {
+                    for (int tail = 0; tail < tails.length; tail++) {
+                        String value = prefix + tails[tail] + "-end";
+                        byte[] expected = ('"' + prefix + encodedTails[tail] + "-end\"")
+                                .getBytes(StandardCharsets.UTF_8);
+                        for (int available = 0; available <= expected.length; available++) {
+                            ByteBuffer out = (direct ? ByteBuffer.allocateDirect(expected.length + 8)
+                                    : ByteBuffer.allocate(expected.length + 8)).order(order);
+                            for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                            out.limit(3 + available).position(1).mark();
+                            int written = JsonBufferWriter.wrap(out, 3).string(value).result();
+                            assertEquals(available == expected.length ? expected.length : -expected.length, written);
+                            assertEquals(1, out.position());
+                            assertEquals(3 + available, out.limit());
+                            assertSame(order, out.order());
+                            out.reset();
+                            byte[] actual = new byte[available];
+                            out.get(3, actual);
+                            assertArrayEquals(Arrays.copyOf(expected, available), actual);
+                            assertUntouchedOutside(out, 3, available);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void asciiChunksAndNumberScratchDoNotContaminateEachOther() {
+        for (boolean direct : new boolean[]{false, true}) {
+            ByteBuffer out = direct ? ByteBuffer.allocateDirect(512) : ByteBuffer.allocate(512);
+            String text = "x".repeat(97);
+            int written = JsonBufferWriter.wrap(out, 0).beginArray().number(Long.MAX_VALUE).comma()
+                    .string(text).comma().number(-123).comma().string("short").endArray().result();
+            byte[] expected = ("[" + Long.MAX_VALUE + ",\"" + text + "\",-123,\"short\"]")
+                    .getBytes(StandardCharsets.UTF_8);
+            assertEquals(expected.length, written);
+            byte[] actual = new byte[written];
+            out.get(0, actual);
+            assertArrayEquals(expected, actual);
+        }
+    }
+
+    @Test
     void reusableWriterResetsStateBetweenBuffersOnSameThread() {
         ByteBuffer firstBuffer = ByteBuffer.allocate(64);
         JsonBufferWriter first = JsonBufferWriter.reusable(firstBuffer, 0);

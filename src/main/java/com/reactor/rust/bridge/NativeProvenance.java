@@ -30,10 +30,19 @@ final class NativeProvenance {
     private static Manifest verify(Properties properties, String platform, byte[] binary, int expectedRestAbi) {
         requireEquals(properties, "schema", "2");
         requireEquals(properties, "rest.abi", Integer.toString(expectedRestAbi));
+        String variant = properties.getProperty("artifact.variant", "full").trim();
+        if (!variant.equals("full") && !variant.equals("rest-redis")) {
+            throw new IllegalStateException("Unsupported native artifact variant: " + variant);
+        }
+        boolean narrow = variant.equals("rest-redis");
+        String features = properties.getProperty("features");
+        if (narrow && !canonicalFeatures(required(properties, "features")).equals("redis")) {
+            throw new IllegalStateException("REST+Redis artifact must contain exactly the redis feature");
+        }
         requireEquals(
                 properties,
                 "dubbo.abi",
-                Integer.toString(NativeBridge.EXPECTED_DUBBO_NATIVE_ABI_VERSION)
+                narrow ? "0" : Integer.toString(NativeBridge.EXPECTED_DUBBO_NATIVE_ABI_VERSION)
         );
         requireEquals(
                 properties,
@@ -43,7 +52,7 @@ final class NativeProvenance {
         requireEquals(
                 properties,
                 "glowroot.abi",
-                Integer.toString(NativeBridge.EXPECTED_GLOWROOT_NATIVE_ABI_VERSION)
+                narrow ? "0" : Integer.toString(NativeBridge.EXPECTED_GLOWROOT_NATIVE_ABI_VERSION)
         );
 
         String expectedHash = required(properties, platform + ".sha256");
@@ -58,10 +67,12 @@ final class NativeProvenance {
         return new Manifest(
                 properties.getProperty(platform + ".source.revision", required(properties, "source.revision")).trim(),
                 required(properties, "crate.version"),
-                parsePositiveInt(properties, "dubbo.abi"),
+                parseNonNegativeInt(properties, "dubbo.abi"),
                 parsePositiveInt(properties, "redis.abi"),
-                parsePositiveInt(properties, "glowroot.abi"),
-                actualHash
+                parseNonNegativeInt(properties, "glowroot.abi"),
+                actualHash,
+                variant,
+                features == null ? null : canonicalFeatures(features)
         );
     }
 
@@ -84,9 +95,9 @@ final class NativeProvenance {
                 required(properties, "profile"),
                 required(properties, "features"),
                 parsePositiveInt(properties, "restAbi"),
-                parsePositiveInt(properties, "dubboAbi"),
-                parsePositiveInt(properties, "redisAbi"),
-                parsePositiveInt(properties, "glowrootAbi")
+                parseNonNegativeInt(properties, "dubboAbi"),
+                parseNonNegativeInt(properties, "redisAbi"),
+                parseNonNegativeInt(properties, "glowrootAbi")
         );
     }
 
@@ -143,16 +154,39 @@ final class NativeProvenance {
     }
 
     private static int parsePositiveInt(Properties properties, String key) {
+        int value = parseNonNegativeInt(properties, key);
+        if (value == 0) throw new IllegalStateException("Native provenance field " + key + " must be positive");
+        return value;
+    }
+
+    private static int parseNonNegativeInt(Properties properties, String key) {
         String value = required(properties, key);
         try {
             int parsed = Integer.parseInt(value);
-            if (parsed <= 0) {
-                throw new NumberFormatException("not positive");
+            if (parsed < 0) {
+                throw new NumberFormatException("negative");
             }
             return parsed;
         } catch (NumberFormatException error) {
             throw new IllegalStateException("Native provenance field " + key + " is invalid: " + value, error);
         }
+    }
+
+    static String canonicalFeatures(String features) {
+        var names = new java.util.TreeSet<String>();
+        for (String name : features.split(",", -1)) {
+            String normalized = name.trim().replace('_', '-');
+            if (normalized.isEmpty() || !names.add(normalized)) {
+                throw new IllegalStateException("Invalid or duplicate native feature: " + name);
+            }
+        }
+        return String.join(",", names);
+    }
+
+    static boolean isRestRedisBuild(BuildInfo info) {
+        return info.dubboAbi() == 0 && info.glowrootAbi() == 0
+                && info.redisAbi() == NativeBridge.EXPECTED_REDIS_NATIVE_ABI_VERSION
+                && canonicalFeatures(info.features()).equals("redis");
     }
 
     private static void requireEquals(Properties properties, String key, String expected) {
@@ -178,7 +212,14 @@ final class NativeProvenance {
             int dubboAbi,
             int redisAbi,
             int glowrootAbi,
-            String sha256) {}
+            String sha256,
+            String variant,
+            String features) {
+        Manifest(String sourceRevision, String crateVersion, int dubboAbi, int redisAbi,
+                 int glowrootAbi, String sha256) {
+            this(sourceRevision, crateVersion, dubboAbi, redisAbi, glowrootAbi, sha256, "full", null);
+        }
+    }
 
     record BuildInfo(
             String crate,

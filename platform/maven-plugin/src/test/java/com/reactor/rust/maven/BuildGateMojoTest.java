@@ -18,6 +18,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BuildGateMojoTest {
 
@@ -28,7 +29,7 @@ class BuildGateMojoTest {
     void verifyAotRequiresGeneratedMetadata() throws Exception {
         VerifyAotMojo mojo = new VerifyAotMojo();
         field(mojo, "outputDirectory", tempDir.toFile());
-        field(mojo, "project", jarProject());
+        field(mojo, "project", jarProject(null, "compile"));
 
         assertThrows(MojoExecutionException.class, mojo::execute);
     }
@@ -41,7 +42,7 @@ class BuildGateMojoTest {
         write("META-INF/services/com.reactor.rust.startup.ApplicationDescriptor");
         VerifyAotMojo mojo = new VerifyAotMojo();
         field(mojo, "outputDirectory", tempDir.toFile());
-        field(mojo, "project", jarProject());
+        field(mojo, "project", jarProject(null, "compile"));
         field(mojo, "requireRoutes", true);
         field(mojo, "requireOpenApi", true);
 
@@ -62,20 +63,52 @@ class BuildGateMojoTest {
         assertDoesNotThrow(mojo::execute);
     }
 
+    @Test
+    void classifiedRuntimesRequireGeneratedMetadata() throws Exception {
+        VerifyAotMojo mojo = new VerifyAotMojo();
+        field(mojo, "outputDirectory", tempDir.toFile());
+        String[] classifiers = {"core-runtime", "rest-redis"};
+        for (String classifier : classifiers) {
+            MavenProject project = jarProject(classifier, "compile");
+            assertDoesNotThrow(doctor(project, true)::execute, classifier);
+            field(mojo, "project", project);
+            var failure = assertThrows(MojoExecutionException.class, mojo::execute, classifier);
+            assertTrue(failure.getMessage().contains("Missing generated AOT metadata"), classifier);
+        }
+
+        write("META-INF/reactor/components.idx");
+        write("META-INF/services/com.reactor.rust.startup.ApplicationDescriptor");
+        for (String classifier : classifiers) {
+            field(mojo, "project", jarProject(classifier, "compile"));
+            assertDoesNotThrow(mojo::execute, classifier);
+        }
+    }
+
+    @Test
+    void doctorRejectsCodegenOnlyDependency() throws Exception {
+        assertNotRestRuntime(jarProject("codegen", "compile"));
+    }
+
+    @Test
+    void doctorRejectsTestOnlyRuntimeDependency() throws Exception {
+        assertNotRestRuntime(jarProject(null, "test"));
+    }
+
+    private void assertNotRestRuntime(MavenProject project) throws Exception {
+        VerifyAotMojo aot = new VerifyAotMojo();
+        field(aot, "outputDirectory", tempDir.toFile());
+        field(aot, "project", project);
+        var failure = assertThrows(MojoExecutionException.class, doctor(project, true)::execute);
+        assertTrue(failure.getMessage().contains("No Rust-Java runtime found"));
+        assertDoesNotThrow(aot::execute);
+    }
+
     private ReactorDoctorMojo doctor(boolean withProcessor) throws Exception {
-        Model model = new Model();
-        Build build = new Build();
-        model.setBuild(build);
-        MavenProject project = new MavenProject(model);
-        project.setArtifacts(Set.of(new DefaultArtifact(
-                "com.reactor",
-                "rust-java-rest",
-                "4.6.0",
-                "compile",
-                "jar",
-                null,
-                new DefaultArtifactHandler("jar"))));
-        if (withProcessor) build.addPlugin(compilerPlugin());
+        return doctor(jarProject(null, "compile"), withProcessor);
+    }
+
+    private ReactorDoctorMojo doctor(MavenProject project, boolean withProcessor) throws Exception {
+        if (withProcessor) project.getBuild().addPlugin(compilerPlugin());
 
         ReactorDoctorMojo mojo = new ReactorDoctorMojo();
         field(mojo, "project", project);
@@ -83,17 +116,18 @@ class BuildGateMojoTest {
         return mojo;
     }
 
-    private static MavenProject jarProject() {
+    private static MavenProject jarProject(String classifier, String scope) {
         Model model = new Model();
         model.setPackaging("jar");
+        model.setBuild(new Build());
         MavenProject project = new MavenProject(model);
         project.setArtifacts(Set.of(new DefaultArtifact(
                 "com.reactor",
                 "rust-java-rest",
                 "4.6.0",
-                "compile",
+                scope,
                 "jar",
-                null,
+                classifier,
                 new DefaultArtifactHandler("jar"))));
         return project;
     }

@@ -33,7 +33,8 @@ public final class ReactorDoctorMojo extends AbstractMojo {
         }
 
         Set<Artifact> artifacts = project.getArtifacts();
-        boolean core = contains(artifacts, "com.reactor", "rust-java-rest", null);
+        validateNativeVariants(artifacts);
+        boolean core = hasRestRuntime(artifacts);
         boolean dubbo = contains(artifacts, "com.reactor", "java-rust-dubbo", null);
         boolean cache = contains(artifacts, "com.reactor", "java-rust-cache", null);
         if (!core && !dubbo && !cache) {
@@ -52,6 +53,39 @@ public final class ReactorDoctorMojo extends AbstractMojo {
         }
         getLog().info("Rust-Java doctor passed: Java " + feature + ", startup=" + startupMode
                 + ", rest=" + core + ", dubbo=" + dubbo + ", cache=" + cache);
+    }
+
+    static boolean hasRestRuntime(Set<Artifact> artifacts) {
+        for (Artifact artifact : artifacts) {
+            if (!"com.reactor".equals(artifact.getGroupId())
+                    || !"rust-java-rest".equals(artifact.getArtifactId())
+                    || !"jar".equals(artifact.getType())
+                    || "test".equals(artifact.getScope())) continue;
+            String classifier = artifact.getClassifier();
+            if (classifier == null || classifier.isEmpty()
+                    || "core-runtime".equals(classifier) || "rest-redis".equals(classifier)) return true;
+        }
+        return false;
+    }
+
+    static void validateNativeVariants(Set<Artifact> artifacts) throws MojoExecutionException {
+        boolean full = false;
+        boolean narrow = false;
+        for (Artifact artifact : artifacts) {
+            if (!"com.reactor".equals(artifact.getGroupId()) || "test".equals(artifact.getScope())) continue;
+            if (!"rust-java-rest".equals(artifact.getArtifactId())
+                    && !"java-rust-cache".equals(artifact.getArtifactId())) continue;
+            String classifier = artifact.getClassifier();
+            if ("rest-redis".equals(classifier)) narrow = true;
+            else if (classifier == null || classifier.isEmpty() || "core-runtime".equals(classifier)) full = true;
+        }
+        if (narrow && full) {
+            throw new MojoExecutionException("Do not mix full and rest-redis native runtimes. "
+                    + "Select classifier rest-redis consistently and exclude unclassified runtime dependencies.");
+        }
+        if (narrow && contains(artifacts, "com.reactor", "java-rust-dubbo", null)) {
+            throw new MojoExecutionException("The rest-redis native candidate does not provide Dubbo; use the full runtime.");
+        }
     }
 
     private boolean hasCodegenProcessorConfiguration() {
