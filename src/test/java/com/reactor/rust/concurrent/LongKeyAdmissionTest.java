@@ -40,4 +40,28 @@ class LongKeyAdmissionTest {
                 1L,
                 () -> CompletableFuture.completedFuture("ok")).join());
     }
+
+    @Test
+    void enforcesMultiPermitConcurrencyCapAndReleasesCleanly() {
+        LongKeyAdmission admission = new LongKeyAdmission(true, 2, 16);
+        CompletableFuture<String> first = new CompletableFuture<>();
+        CompletableFuture<String> second = new CompletableFuture<>();
+
+        CompletableFuture<String> p1 = admission.execute(99L, () -> first);
+        CompletableFuture<String> p2 = admission.execute(99L, () -> second);
+        CompletableFuture<String> p3 = admission.execute(99L, () -> CompletableFuture.completedFuture("third"));
+
+        CompletionException failure = org.junit.jupiter.api.Assertions.assertThrows(
+                CompletionException.class, p3::join);
+        assertInstanceOf(RejectedExecutionException.class, failure.getCause());
+
+        first.complete("one");
+        assertEquals("one", p1.join());
+        assertEquals("after-release", admission.execute(
+                99L, () -> CompletableFuture.completedFuture("after-release")).join());
+        second.complete("two");
+        assertEquals("two", p2.join());
+        assertTrue(admission.metricsJson().contains("\"accepted\":3"));
+        assertTrue(admission.metricsJson().contains("\"rejected\":1"));
+    }
 }

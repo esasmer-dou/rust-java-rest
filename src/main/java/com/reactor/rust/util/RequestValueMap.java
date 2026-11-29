@@ -9,10 +9,6 @@ package com.reactor.rust.util;
  * - Reuses internal arrays after capacity stabilizes; growth can allocate
  * - Cache-friendly linear memory layout
  * - Intended for thread-confined reuse; the map itself is not thread-safe
- *
- * Robin-Hood hashing:
- * - Reduces probe length variance
- * - Better cache utilization
  */
 public class RequestValueMap {
 
@@ -55,27 +51,15 @@ public class RequestValueMap {
     }
 
     /**
-     * Compute hash code (same as String.hashCode but inlined for speed).
-     */
-    private static int hash(String key) {
-        if (key == null) return 0;
-        int h = 0;
-        int len = key.length();
-        for (int i = 0; i < len; i++) {
-            h = 31 * h + key.charAt(i);
-        }
-        return h;
-    }
-
-    /**
      * Put a key-value pair using Robin-Hood hashing.
      * Rich elements (long probe distance) are moved to make room for poor elements.
      */
     public void put(String key, String value) {
         if (key == null) return;
 
-        // Check if key already exists (fast path)
-        int existingIdx = findIndex(key);
+        // Uses String's JVM-cached hashCode (O(1) on repeat lookups instead of re-scanning chars).
+        int hash = key.hashCode();
+        int existingIdx = findIndex(key, hash);
         if (existingIdx >= 0) {
             values[existingIdx] = value;
             return;
@@ -86,7 +70,6 @@ public class RequestValueMap {
             resize(mask + 1 << 1);
         }
 
-        int hash = hash(key);
         int idealPos = hash & mask;
         int dist = 0;
         String k = key;
@@ -96,7 +79,6 @@ public class RequestValueMap {
         // Robin-Hood insertion: swap with richer elements
         for (int i = idealPos; ; i = (i + 1) & mask, dist++) {
             if (distances[i] == -1) {
-                // Empty slot found
                 hashes[i] = h;
                 keys[i] = k;
                 values[i] = v;
@@ -107,7 +89,6 @@ public class RequestValueMap {
             }
 
             if (dist > distances[i]) {
-                // Current element is "richer" (closer to ideal), swap
                 int tmpH = hashes[i];
                 String tmpK = keys[i];
                 String tmpV = values[i];
@@ -141,18 +122,20 @@ public class RequestValueMap {
      */
     private int findIndex(String key) {
         if (key == null || size == 0) return -1;
+        return findIndex(key, key.hashCode());
+    }
 
-        int hash = hash(key);
+    private int findIndex(String key, int hash) {
+        if (size == 0) return -1;
+
         int pos = hash & mask;
         int dist = 0;
 
         for (int i = pos; ; i = (i + 1) & mask, dist++) {
-            // Empty slot or element further than our probe distance
             if (distances[i] == -1 || dist > distances[i]) {
                 return -1;
             }
 
-            // Check hash first (fast rejection)
             if (hashes[i] == hash && keys[i].equals(key)) {
                 return i;
             }
@@ -216,8 +199,6 @@ public class RequestValueMap {
         }
         if (size == 0) return;
 
-        // Reset only occupied slots. If a previous request forced a resize, this avoids
-        // paying O(capacity) clear cost forever on that Java thread.
         for (int n = 0; n < usedCount; n++) {
             int i = usedSlots[n];
             distances[i] = -1;
@@ -258,7 +239,6 @@ public class RequestValueMap {
         size = 0;
         usedCount = 0;
 
-        // Re-insert all elements
         for (int n = 0; n < oldUsedCount && size < oldSize; n++) {
             int i = oldUsedSlots[n];
             if (oldDistances[i] != -1) {

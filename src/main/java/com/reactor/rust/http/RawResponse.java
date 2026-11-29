@@ -2,9 +2,11 @@ package com.reactor.rust.http;
 
 import com.reactor.rust.bridge.NativeBridge;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicIntegerFieldUpdater;
 
 /**
  * Response marker for pre-serialized bytes.
@@ -20,13 +22,15 @@ public final class RawResponse implements AutoCloseable {
     private static final byte[] JSON_HEADERS = encodeContentType(MediaType.APPLICATION_JSON_UTF8);
     private static final byte[] TEXT_HEADERS = encodeContentType(MediaType.TEXT_PLAIN_UTF8);
     private static final byte[] BINARY_HEADERS = encodeContentType(MediaType.APPLICATION_OCTET_STREAM);
+    private static final AtomicIntegerFieldUpdater<RawResponse> OWNS_NATIVE_UPDATER =
+            AtomicIntegerFieldUpdater.newUpdater(RawResponse.class, "ownsNativeResponse");
 
     private final byte[] body;
     // Common heap responses materialize the mutable map only when requested.
     private volatile HeaderMap headers;
     private final int nativeId;
     private final String initialContentType;
-    private boolean ownsNativeResponse;
+    private volatile int ownsNativeResponse;
     private boolean preservesNativeStatus;
     private volatile byte[] encodedHeaders;
 
@@ -109,7 +113,7 @@ public final class RawResponse implements AutoCloseable {
     public static RawResponse ownedNativeResponse(int nativeId) {
         if (nativeId <= 0) throw new IllegalArgumentException("nativeId must be positive");
         RawResponse response = nativeResponse(nativeId);
-        response.ownsNativeResponse = true;
+        response.ownsNativeResponse = 1;
         return response;
     }
 
@@ -125,16 +129,16 @@ public final class RawResponse implements AutoCloseable {
     }
 
     /** Whether this response still owns a transient native body requiring abort cleanup. */
-    public synchronized boolean ownsNativeResponse() {
-        return ownsNativeResponse;
+    public boolean ownsNativeResponse() {
+        return ownsNativeResponse != 0;
     }
 
     /** Abort-only cleanup. Successful responses are consumed by Rust; permanent/static responses are never freed here. */
     @Override
-    public synchronized void close() {
-        if (!ownsNativeResponse) return;
-        ownsNativeResponse = false;
-        NativeBridge.discardNativeResponse(nativeId);
+    public void close() {
+        if (OWNS_NATIVE_UPDATER.compareAndSet(this, 1, 0)) {
+            NativeBridge.discardNativeResponse(nativeId);
+        }
     }
 
     /**
@@ -173,17 +177,64 @@ public final class RawResponse implements AutoCloseable {
             return cached;
         }
         HeaderMap current = headers;
-        byte[] encoded = current == null ? encodeInitialContentType() : encodeHeaders(current);
+        byte[] encoded = current == null ? encodeInitialContentType(true) : encodeHeaders(current, true);
         encodedHeaders = encoded;
         return encoded;
     }
 
-    private byte[] encodeInitialContentType() {
-        // Each response owns the byte array exposed to callers.
+    /** Returns the encoded UTF-8 header byte length without cloning shared constant templates. */
+    public int encodedHeadersLength() {
+        return readOnlyEncodedHeaders().length;
+    }
+
+    /** Writes encoded UTF-8 headers directly into {@code out} without cloning shared constant templates. */
+    public void writeEncodedHeadersTo(ByteBuffer out) {
+        byte[] bytes = readOnlyEncodedHeaders();
+        if (bytes.length > 0) {
+            out.put(bytes);
+        }
+    }
+
+    private byte[] readOnlyEncodedHeaders() {
+        byte[] cached = encodedHeaders;
+        if (cached != null) {
+            return cached;
+        }
+        HeaderMap current = headers;
+        if (current == null) {
+            byte[] shared = sharedInitialContentTypeHeaders();
+            if (shared != null) {
+                return shared;
+            }
+            byte[] encoded = encodeContentType(initialContentType);
+            encodedHeaders = encoded;
+            return encoded;
+        }
+        if (current.isEmpty()) {
+            return EMPTY_BYTES;
+        }
+        if (current.size() == 1 && MediaType.APPLICATION_JSON_UTF8.equals(current.get(CONTENT_TYPE))) {
+            return JSON_HEADERS;
+        }
+        byte[] encoded = encodeHeaders(current, false);
+        encodedHeaders = encoded;
+        return encoded;
+    }
+
+    private byte[] sharedInitialContentTypeHeaders() {
         if (initialContentType == null) return EMPTY_BYTES;
-        if (MediaType.APPLICATION_JSON_UTF8.equals(initialContentType)) return JSON_HEADERS.clone();
-        if (MediaType.TEXT_PLAIN_UTF8.equals(initialContentType)) return TEXT_HEADERS.clone();
-        if (MediaType.APPLICATION_OCTET_STREAM.equals(initialContentType)) return BINARY_HEADERS.clone();
+        if (MediaType.APPLICATION_JSON_UTF8.equals(initialContentType)) return JSON_HEADERS;
+        if (MediaType.TEXT_PLAIN_UTF8.equals(initialContentType)) return TEXT_HEADERS;
+        if (MediaType.APPLICATION_OCTET_STREAM.equals(initialContentType)) return BINARY_HEADERS;
+        return null;
+    }
+
+    private byte[] encodeInitialContentType(boolean defensiveCopy) {
+        byte[] shared = sharedInitialContentTypeHeaders();
+        if (shared != null) {
+            if (shared.length == 0 || !defensiveCopy) return shared;
+            return shared.clone();
+        }
         return encodeContentType(initialContentType);
     }
 
@@ -206,13 +257,13 @@ public final class RawResponse implements AutoCloseable {
         encodedHeaders = null;
     }
 
-    private static byte[] encodeHeaders(Map<String, String> headers) {
+    private static byte[] encodeHeaders(Map<String, String> headers, boolean defensiveCopy) {
         if (headers == null || headers.isEmpty()) {
             return EMPTY_BYTES;
         }
         if (headers.size() == 1 && MediaType.APPLICATION_JSON_UTF8.equals(headers.get("Content-Type"))) {
-            // Each response owns its exposed byte array; callers may mutate it.
-            return JSON_HEADERS.clone();
+            // Public callers own their exposed byte array; internal writers use readOnlyEncodedHeaders().
+            return defensiveCopy ? JSON_HEADERS.clone() : JSON_HEADERS;
         }
         StringBuilder sb = new StringBuilder(headers.size() * 32);
         for (Map.Entry<String, String> entry : headers.entrySet()) {

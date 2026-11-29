@@ -6,9 +6,9 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicIntegerArray;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -16,23 +16,23 @@ import java.util.function.Supplier;
 public final class LongKeyAdmission {
 
     private final boolean enabled;
-    private final Semaphore[] stripes;
+    // Flat AtomicIntegerArray replaces N*2 AQS Semaphore/NonfairSync objects (~16x smaller footprint).
+    private final AtomicIntegerArray stripes;
     private final int mask;
     private final int maxConcurrentPerStripe;
-    private final LongAdder accepted = new LongAdder();
-    private final LongAdder rejected = new LongAdder();
+    // AtomicLong compiles to a single LOCK XADD intrinsic without Striped64 JIT inlining bloat.
+    private final AtomicLong accepted = new AtomicLong();
+    private final AtomicLong rejected = new AtomicLong();
 
     public LongKeyAdmission(boolean enabled, int maxConcurrentPerKey, int stripeCount) {
         if (maxConcurrentPerKey < 1) {
             throw new IllegalArgumentException("maxConcurrentPerKey must be positive");
         }
+        int capacity = nextPowerOfTwo(stripeCount);
         this.enabled = enabled;
         this.maxConcurrentPerStripe = maxConcurrentPerKey;
-        this.stripes = new Semaphore[nextPowerOfTwo(stripeCount)];
-        this.mask = stripes.length - 1;
-        for (int index = 0; index < stripes.length; index++) {
-            stripes[index] = new Semaphore(maxConcurrentPerKey);
-        }
+        this.stripes = new AtomicIntegerArray(capacity);
+        this.mask = capacity - 1;
     }
 
     public static LongKeyAdmission fromProperties(String prefix) {
@@ -50,7 +50,7 @@ public final class LongKeyAdmission {
         }
         Permit permit = null;
         try {
-            permit = new Permit(acquire(key));
+            permit = new Permit(this, acquire(key));
             CompletableFuture<T> source = Objects.requireNonNull(action.get(), "action future");
             // Keep the releasing observer private, while preserving dependent-future cancellation semantics.
             return source.whenComplete(permit).thenApply(value -> value);
@@ -71,9 +71,9 @@ public final class LongKeyAdmission {
     <T> T invoke(long key, KeyAdmissionSupport.Action<T> action,
                  KeyAdmissionSupport.Rejection<T> onRejected) throws Throwable {
         if (!enabled) return action.get();
-        Semaphore semaphore;
+        int stripe;
         try {
-            semaphore = acquire(key);
+            stripe = acquire(key);
         } catch (RejectedExecutionException error) {
             if (onRejected == null) throw error;
             return onRejected.apply(error);
@@ -82,11 +82,11 @@ public final class LongKeyAdmission {
         try {
             result = action.get();
         } catch (Throwable error) {
-            semaphore.release();
+            releaseStripe(stripe);
             throw error;
         }
         if (result instanceof CompletionStage<?> stage) {
-            Permit permit = new Permit(semaphore);
+            Permit permit = new Permit(this, stripe);
             try {
                 // Never expose the completion observer: caller cancellation must not skip release.
                 stage.whenComplete(permit);
@@ -95,19 +95,47 @@ public final class LongKeyAdmission {
                 throw error;
             }
         } else {
-            semaphore.release();
+            releaseStripe(stripe);
         }
         return result;
     }
 
-    private Semaphore acquire(long key) {
-        Semaphore semaphore = stripes[stripeIndex(key)];
-        if (!semaphore.tryAcquire()) {
-            rejected.increment();
-            throw new RejectedExecutionException("command key is already in flight");
+    private int acquire(long key) {
+        int stripe = stripeIndex(key);
+        if (!tryAcquireStripe(stripe)) {
+            reject();
         }
-        accepted.increment();
-        return semaphore;
+        accepted.incrementAndGet();
+        return stripe;
+    }
+
+    private boolean tryAcquireStripe(int stripe) {
+        int max = maxConcurrentPerStripe;
+        if (max == 1) {
+            return stripes.compareAndSet(stripe, 0, 1);
+        }
+        return tryAcquireMulti(stripe, max);
+    }
+
+    private boolean tryAcquireMulti(int stripe, int max) {
+        for (;;) {
+            int current = stripes.get(stripe);
+            if (current >= max) {
+                return false;
+            }
+            if (stripes.compareAndSet(stripe, current, current + 1)) {
+                return true;
+            }
+        }
+    }
+
+    private void reject() {
+        rejected.incrementAndGet();
+        throw new RejectedExecutionException("command key is already in flight");
+    }
+
+    private void releaseStripe(int stripe) {
+        stripes.decrementAndGet(stripe);
     }
 
     /** FNV-1a over UTF-16 code units; deterministic and allocation-free for all Java Strings. */
@@ -121,10 +149,12 @@ public final class LongKeyAdmission {
     }
 
     private static final class Permit extends AtomicBoolean implements BiConsumer<Object, Throwable> {
-        private final Semaphore semaphore;
+        private final LongKeyAdmission owner;
+        private final int stripe;
 
-        Permit(Semaphore semaphore) {
-            this.semaphore = semaphore;
+        Permit(LongKeyAdmission owner, int stripe) {
+            this.owner = owner;
+            this.stripe = stripe;
         }
 
         @Override
@@ -133,21 +163,21 @@ public final class LongKeyAdmission {
         }
 
         void release() {
-            if (compareAndSet(false, true)) semaphore.release();
+            if (compareAndSet(false, true)) owner.releaseStripe(stripe);
         }
     }
 
     public void reset() {
-        accepted.reset();
-        rejected.reset();
+        accepted.set(0);
+        rejected.set(0);
     }
 
     public String metricsJson() {
         return "{\"enabled\":" + enabled
-                + ",\"stripes\":" + stripes.length
+                + ",\"stripes\":" + stripes.length()
                 + ",\"maxConcurrentPerStripe\":" + maxConcurrentPerStripe
-                + ",\"accepted\":" + accepted.sum()
-                + ",\"rejected\":" + rejected.sum() + '}';
+                + ",\"accepted\":" + accepted.get()
+                + ",\"rejected\":" + rejected.get() + '}';
     }
 
     private int stripeIndex(long key) {
