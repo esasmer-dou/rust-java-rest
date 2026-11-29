@@ -27,6 +27,7 @@ public final class MethodMetadata {
     public final boolean needsQueryParams;
     public final boolean needsHeaders;
     public final boolean needsBody;
+    public final boolean scopedNativeDecode;
     public final boolean needsCookies;
     public final String[] pathParamNames;
     public final String[] queryParamNames;
@@ -46,9 +47,23 @@ public final class MethodMetadata {
         public final boolean required;
         public final String defaultValue;
         public final boolean validate;
+        public final int maxRetainedBytes;
+        public final boolean scopedNativeDecode;
 
         public ParamInfo(int index, Class<?> type, ParamType paramType,
                         String name, boolean required, String defaultValue, boolean validate) {
+            this(index, type, paramType, name, required, defaultValue, validate, 0);
+        }
+
+        public ParamInfo(int index, Class<?> type, ParamType paramType,
+                        String name, boolean required, String defaultValue, boolean validate,
+                        int maxRetainedBytes) {
+            this(index, type, paramType, name, required, defaultValue, validate, maxRetainedBytes, false);
+        }
+
+        public ParamInfo(int index, Class<?> type, ParamType paramType,
+                        String name, boolean required, String defaultValue, boolean validate,
+                        int maxRetainedBytes, boolean scopedNativeDecode) {
             this.index = index;
             this.type = type;
             this.paramType = paramType;
@@ -56,6 +71,8 @@ public final class MethodMetadata {
             this.required = required;
             this.defaultValue = defaultValue;
             this.validate = validate;
+            this.maxRetainedBytes = maxRetainedBytes;
+            this.scopedNativeDecode = scopedNativeDecode;
         }
     }
 
@@ -126,6 +143,16 @@ public final class MethodMetadata {
             .isAssignableFrom(method.getReturnType());
         this.isAsync = java.util.concurrent.CompletionStage.class
             .isAssignableFrom(method.getReturnType());
+        int bodyCount = 0;
+        boolean scopedDecode = false;
+        for (ParamInfo info : this.paramInfos) {
+            if (info.paramType == ParamType.REQUEST_BODY) bodyCount++;
+            scopedDecode |= info.scopedNativeDecode;
+        }
+        if (scopedDecode && (!this.isAsync || bodyCount != 1)) {
+            throw new IllegalArgumentException("scopedNativeDecode requires a CompletionStage route with exactly one DTO body");
+        }
+        this.scopedNativeDecode = scopedDecode;
 
         // Check for @ResponseStatus annotation
         com.reactor.rust.annotations.ResponseStatus responseStatus =
@@ -166,9 +193,12 @@ public final class MethodMetadata {
         com.reactor.rust.annotations.RequestBody requestBody =
             param.getAnnotation(com.reactor.rust.annotations.RequestBody.class);
         if (requestBody != null) {
+            RequestBodyBinding.validateOptions(type, requestBody.maxRetainedBytes());
+            if (requestBody.scopedNativeDecode()) RequestBodyBinding.validateScopedDto(type);
             return new ParamInfo(index, type, ParamType.REQUEST_BODY,
                 null, requestBody.required(), null,
-                param.isAnnotationPresent(com.reactor.rust.annotations.Valid.class));
+                param.isAnnotationPresent(com.reactor.rust.annotations.Valid.class),
+                requestBody.maxRetainedBytes(), requestBody.scopedNativeDecode());
         }
 
         // Check @CookieValue

@@ -28,6 +28,106 @@ Contracts remain REST 29, Dubbo 7, Redis 6 and Glowroot 6; separate Spring Dubbo
 OpenJ9 uses JNI by default. FFM is a separate opt-in HotSpot Java 21 module.
 Never replace the default packaged binary with the FFM binary implicitly.
 
+## REST + Redis Candidate
+
+The source tree also contains an explicit `rest-redis` build candidate. It keeps
+REST and Redis JNI support and omits Dubbo, Glowroot, WebSocket, outbound HTTP,
+shared-slab, edge-cache and edge-JWT support. Choose it only for an application that needs none
+of those omitted features. It is not an automatic replacement for the ordinary
+runtime, and an ABI number alone does not establish feature availability.
+
+The Maven Doctor and ABI checks validate the classifier and manifest together.
+The native build checks required and forbidden JNI exports without loading the
+library. These checks do not establish four-platform runtime compatibility or
+lower RSS. The ordinary full artifact remains the default; candidate use is opt-in.
+Never relabel a full native file as `rest-redis`.
+
+For example, a REST application that reads Redis and does not use the omitted
+features is a candidate. A Dubbo consumer or an application with the Glowroot
+exporter still needs the ordinary artifact.
+
+### Select Both Maven Classifiers
+
+The source versions below are REST `4.8.2` and cache `0.9.2`, not new published
+versions. Use matching candidate JARs packaged from the verified distribution. For a
+cache-reader starter application, amend the existing starter dependency and add
+both classified dependencies; do not add a second copy of the starter:
+
+```xml
+<dependencies>
+  <dependency>
+    <groupId>com.reactor</groupId>
+    <artifactId>rust-java-starter-cache-reader</artifactId>
+    <version>4.8.2</version>
+    <exclusions>
+      <exclusion><groupId>com.reactor</groupId><artifactId>rust-java-rest</artifactId></exclusion>
+      <exclusion><groupId>com.reactor</groupId><artifactId>java-rust-cache</artifactId></exclusion>
+    </exclusions>
+  </dependency>
+  <dependency>
+    <groupId>com.reactor</groupId>
+    <artifactId>rust-java-rest</artifactId>
+    <version>4.8.2</version>
+    <classifier>rest-redis</classifier>
+  </dependency>
+  <dependency>
+    <groupId>com.reactor</groupId>
+    <artifactId>java-rust-cache</artifactId>
+    <version>0.9.2</version>
+    <classifier>rest-redis</classifier>
+  </dependency>
+</dependencies>
+```
+
+Remove direct ordinary runtime dependencies and exclude them on any other
+transitive path too. Do not mix unclassified or `core-runtime` full JARs with
+`rest-redis`. Keep the platform parent/compiler configuration: REST and cache
+`codegen` classifiers stay on `annotationProcessorPaths`, not the runtime
+classpath; do not change processor classifiers to `rest-redis`.
+
+The library's `native-rest-redis` producer profile attaches the candidate JAR;
+it does not select an application's dependency. It reads
+`reactor.native.rest-redis.dir`: use the verified distribution's absolute
+`rest/native` directory for REST and `cache/native` for cache.
+
+When testing matching candidate JARs, declare the selected capabilities at startup:
+
+```sh
+java -Dreactor.native.capabilities=http,redis -jar application.jar
+```
+
+This property does not choose a Maven artifact or classifier. It selects startup
+capabilities, not Redis connections, and does not shrink or replace the JARs.
+It replaces automatic
+optional-capability selection. Keep Glowroot disabled with this candidate; enabling
+it requires a binary that includes Glowroot. A requested capability missing from
+the selected file fails startup; it does not silently fall back to another file.
+
+### Verified Evidence And Limits
+
+On November 16, 2026, clean Native Build CI run `43840542141` at revision
+`0fa06147cdf488025f2be320f2714ecdca5bf04d` passed all four cross-builds:
+Linux x64, Linux ARM64, Windows x64 and macOS ARM64 with `compile_only=true`. Its
+`rest-redis-distribution` contains separate `rest/native` and `cache/native`
+overlays; Linux candidates retain the GLIBC `2.17` floor.
+
+The actual Maven classifier gate has also passed: both resolved REST and cache
+`rest-redis` JARs passed packaged provenance checks for all four platforms.
+This is packaging and dependency-resolution evidence, not four-platform runtime
+qualification. Producer metadata remains `runtime.verified=false`.
+
+Runtime evidence is limited to Linux x64: fresh narrow and full libraries were
+loaded from actual JARs and shared between REST and cache. The export gate also
+covers Redis pinned responses, deferred responses and lease renewal. No Windows
+or ARM64 runtime acceptance, new release or publication of new versions is claimed.
+The Linux x64 sample/Redis A/B ran three pairs. Load RSS fell by 5.46-10.23 MiB
+and all memory and p99 gates passed. However, six of twelve RPS comparisons
+failed the 0.98x minimum, so overall performance acceptance remains open.
+Keep the full package as the default. These results apply to this workload;
+they are not a general throughput guarantee or four-platform runtime approval.
+
+## Startup Checks
+
 The loader first reads the selected binary's platform sidecar in its owning JAR.
 Only an absent sidecar permits the root manifest in that same JAR. Invalid metadata, hash or ABI fails startup.
 REST also verifies its source revision. Checks run at startup, not on each request.

@@ -4,11 +4,13 @@ import com.reactor.rust.annotations.HeaderParam;
 import com.reactor.rust.annotations.MaxRequestBodySize;
 import com.reactor.rust.annotations.PostMapping;
 import com.reactor.rust.annotations.RequestBody;
+import com.reactor.rust.annotations.RestController;
 import com.reactor.rust.http.JsonProducerResponse;
 import com.reactor.rust.json.JsonBufferWriter;
 import com.reactor.rust.multipart.MultipartFile;
 import com.reactor.rust.multipart.MultipartParser;
 
+@RestController
 public final class UploadHandler {
 
     @PostMapping(value = "/api/v1/files", responseType = JsonProducerResponse.class)

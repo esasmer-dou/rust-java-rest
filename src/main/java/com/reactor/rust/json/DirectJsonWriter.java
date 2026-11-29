@@ -11,4 +11,13 @@ import java.nio.ByteBuffer;
 @FunctionalInterface
 public interface DirectJsonWriter<T> {
     int write(T value, ByteBuffer out, int offset);
+
+    /** Framework-owned write scope; releases the reusable writer's output reference on every exit. */
+    default int writeScoped(T value, ByteBuffer out, int offset) {
+        try {
+            return write(value, out, offset);
+        } finally {
+            JsonBufferWriter.releaseReusableBuffer(out);
+        }
+    }
 }

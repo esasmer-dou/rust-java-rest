@@ -3,7 +3,10 @@
 [English](README.md) | [Türkçe](README.tr.md)
 
 This module accepts one buffered multipart request and returns file metadata as producer JSON.
-The route has an explicit `8 MiB` body limit.
+The route has an explicit `8 MiB` per-request body limit. This sample sets
+`reactor.rust.http.max-inflight-body-bytes=10485760` (`10 MiB`) for all concurrent bodies combined.
+Sixteen forms of about `576 KiB` fit in that budget. Sixteen `8 MiB` forms do not.
+When the combined limit is full, new uploads can receive `503 request_body_backpressure`.
 
 ```powershell
 mvn -f ../pom.xml -pl upload exec:java `

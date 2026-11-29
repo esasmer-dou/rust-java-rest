@@ -152,6 +152,22 @@ public class HandlerRegistry {
         return false;
     }
 
+    private ByteBuffer acquireAsyncFrame(Object result) {
+        if (result instanceof Optional<?> optional) result = optional.orElse(null);
+        if (result instanceof ResponseEntity<?> entity) result = entity.getBody();
+        if (result instanceof JsonProducerResponse response) result = response.producer();
+        if (result instanceof RawResponse raw) {
+            // The body and cached headers already have an exact size; do not serialize to size them.
+            long required = (long) RESPONSE_FRAME_HEADER_SIZE + raw.getEncodedHeaders().length + raw.getBody().length;
+            if (required > MAX_ASYNC_RESPONSE_FRAME_BYTES) {
+                throw new IllegalStateException("async response frame too large: " + required);
+            }
+            return asyncFramePool.acquire(Math.max(initialAsyncFrameBytes, (int) required), true);
+        }
+        return asyncFramePool.acquire(initialAsyncFrameBytes,
+                result instanceof JsonBodyProducer producer && producer.requiresDirectBuffer());
+    }
+
     private static final class CompatibilityHolder {
         private static final HandlerRegistry INSTANCE =
                 new HandlerRegistry(ExceptionHandlerRegistry.getInstance());
@@ -159,11 +175,37 @@ public class HandlerRegistry {
 
     private static final int MAX_ASYNC_RESPONSE_FRAME_BYTES = 8 * 1024 * 1024 + 64 * 1024;
 
-    // Thread-confined maps avoid request-level allocation after the first use on a worker.
-    private static final ThreadLocal<RequestValueMap> PARAM_MAP_POOL =
-        ThreadLocal.withInitial(RequestValueMap::new);
-    private static final ThreadLocal<RequestValueMap> HEADER_MAP_POOL =
-        ThreadLocal.withInitial(RequestValueMap::new);
+    private static final ThreadLocal<RequestMaps> REQUEST_MAP_POOL =
+        ThreadLocal.withInitial(RequestMaps::new);
+
+    private static final class RequestMaps {
+        final RequestValueMap params = new RequestValueMap();
+        final RequestValueMap headers = new RequestValueMap();
+        RequestValueMap query;
+        boolean inUse;
+
+        static RequestMaps borrow() {
+            RequestMaps maps = REQUEST_MAP_POOL.get();
+            // Validation/deserialization can dispatch another route on this same thread.
+            // Nested maps are not retained, so the pool cannot grow with recursion depth.
+            if (maps.inUse) maps = new RequestMaps();
+            maps.inUse = true;
+            return maps;
+        }
+
+        RequestValueMap queryFor(MethodMetadata metadata) {
+            if (!metadata.needsPathParams || !metadata.needsQueryParams) return params;
+            if (query == null) query = new RequestValueMap();
+            return query;
+        }
+
+        void release() {
+            params.clear();
+            if (query != null) query.clear();
+            headers.clear();
+            inUse = false;
+        }
+    }
 
     // Lazy logger - only logs when DEBUG is true
     private static final boolean DEBUG = Boolean.getBoolean("handler.debug") || FrameworkLogger.isDebugEnabled();
@@ -334,7 +376,13 @@ public class HandlerRegistry {
         }
 
         private static boolean isDirectResponseWriterApplicable(Method method, Class<?> responseType) {
-            if (responseType == null || responseType == Void.class || responseType == Object.class) {
+            if (responseType == null || responseType == Void.class || responseType == Object.class
+                    || responseType == ResponseEntity.class
+                    || FileResponse.class.isAssignableFrom(responseType)
+                    || RawResponse.class.isAssignableFrom(responseType)
+                    || DirectJsonResponse.class.isAssignableFrom(responseType)
+                    || JsonProducerResponse.class.isAssignableFrom(responseType)
+                    || JsonBodyProducer.class.isAssignableFrom(responseType)) {
                 return false;
             }
             Class<?> declaredReturnType = method.getReturnType();
@@ -399,6 +447,7 @@ public class HandlerRegistry {
 
         int nativeId() { return nativeId; }
         int nativeStatus() { return nativeStatus; }
+        boolean isDirect() { return buffer != null && buffer.isDirect(); }
 
         public ByteBuffer buffer() {
             if (buffer == null) return ByteBuffer.wrap(toByteArray());
@@ -419,9 +468,8 @@ public class HandlerRegistry {
                         .putInt(0).putInt(nativeId);
                 return encoded.array();
             }
-            ByteBuffer duplicate = buffer();
             byte[] response = new byte[length];
-            duplicate.get(response, 0, length);
+            buffer.get(0, response, 0, length);
             return response;
         }
     }
@@ -607,6 +655,11 @@ public class HandlerRegistry {
         return descriptor != null && descriptor.guard != null;
     }
 
+    boolean usesScopedDtoDecode(int handlerId) {
+        HandlerDescriptor descriptor = descriptor(handlerId);
+        return descriptor != null && descriptor.metadata.scopedNativeDecode;
+    }
+
     private static void enterGuard(
             HandlerDescriptor descriptor,
             String pathParams,
@@ -635,9 +688,6 @@ public class HandlerRegistry {
 
         try {
             requireMutable();
-            MethodHandle mh = MethodHandles.privateLookupIn(method.getDeclaringClass(), MethodHandles.lookup())
-                    .unreflect(method)
-                    .bindTo(bean);
 
             // Check if method returns ResponseEntity
             boolean returnsResponseEntity = ParameterResolver.returnsResponseEntity(method);
@@ -696,9 +746,10 @@ public class HandlerRegistry {
                                 + ". Use a request DTO instead of many scalar parameters."
                 );
             }
+            GeneratedRouteInvoker generatedInvoker = GeneratedRouteInvokers.find(method);
             if ((usesAnnotatedParams && PropertiesLoader.getBoolean("reactor.codegen.route-invoker.required", false)
                     || method.isAnnotationPresent(com.reactor.rust.annotations.KeyAdmission.class))
-                    && GeneratedRouteInvokers.find(method) == null) {
+                    && generatedInvoker == null) {
                 throw new IllegalStateException(
                         "Generated route invoker is required but missing for " + method);
             }
@@ -730,6 +781,10 @@ public class HandlerRegistry {
             }
             byte[] defaultContentTypeHeader = defaultContentTypeHeader(method);
 
+            // Generated annotated routes never invoke a bound MethodHandle.
+            MethodHandle mh = usesAnnotatedParams && generatedInvoker != null ? null
+                    : MethodHandles.privateLookupIn(method.getDeclaringClass(), MethodHandles.lookup())
+                            .unreflect(method).bindTo(bean);
             int id = idGenerator.getAndIncrement();
             HandlerDescriptor descriptor = new HandlerDescriptor(
                 bean, method, requestType, responseType, mh,
@@ -927,6 +982,9 @@ public class HandlerRegistry {
             String headers
     ) throws Throwable {
         if (desc.usesAnnotatedParams) {
+            if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
+                return invokeAnnotatedNoArgs(desc, out, offset);
+            }
             return invokeAnnotatedFast(desc, out, offset, inBytes, pathParams, queryString, headers);
         }
         if (desc.usesDirectBodyBuffer) {
@@ -1009,6 +1067,9 @@ public class HandlerRegistry {
             String headers
     ) throws Throwable {
         if (desc.usesAnnotatedParams) {
+            if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
+                return invokeAnnotatedNoArgs(desc, out, offset);
+            }
             return invokeAnnotatedFastDirect(
                     desc, out, offset, inBuffer, inLength, pathParams, queryString, headers);
         }
@@ -1197,6 +1258,9 @@ public class HandlerRegistry {
         if (desc == null) {
             return writeError(out, offset, "Unknown handlerId");
         }
+        if (desc.guard != null) {
+            return writeError(out, offset, "Guarded handler requires request metadata");
+        }
         if (!desc.usesDirectBodylessOutput) {
             return writeError(out, offset, "Handler does not support direct bodyless output");
         }
@@ -1228,7 +1292,9 @@ public class HandlerRegistry {
     }
 
     /**
-     * Direct body-buffer handler. The input buffer is valid only during this call.
+     * Direct body-buffer handler. Input is read-only and borrowed; output is
+     * writable and borrowed. Neither buffer may escape synchronous dispatch.
+     * Async output-buffer handlers are rejected at registration.
      */
     private int invokeV5Direct(
             HandlerDescriptor desc,
@@ -1291,7 +1357,7 @@ public class HandlerRegistry {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
         }
         if (result instanceof RawResponse rawResponse) {
-            return writeRawResponse(rawResponse, 200, EMPTY_BYTES, out, offset);
+            return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
         }
         if (result instanceof DirectJsonResponse<?> directJsonResponse) {
             return writeDirectJsonResponse(
@@ -1331,9 +1397,13 @@ public class HandlerRegistry {
         return writeError(out, offset, "Unexpected return type: " + result.getClass().getName());
     }
 
-    /**
-     * Fast annotated invocation using RequestValueMap for O(1) parameter lookup.
-     */
+    // Keep bodyless invocation independent of parameter binding and its cleanup graph.
+    private int invokeAnnotatedNoArgs(HandlerDescriptor desc, ByteBuffer out, int offset) throws Throwable {
+        Object result = desc.compiledInvoker.invokeNoArgs();
+        return writeAnnotatedResult(desc, result, out, offset);
+    }
+
+    /** Fast annotated invocation using RequestValueMap for O(1) parameter lookup. */
     private int invokeAnnotatedFast(
             HandlerDescriptor desc,
             ByteBuffer out,
@@ -1344,40 +1414,33 @@ public class HandlerRegistry {
             String headers
     ) throws Throwable {
 
-        if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
-            Object result = desc.compiledInvoker.invoke(EMPTY_BYTES, null, null);
-            return writeAnnotatedResult(desc, result, out, offset);
-        }
-
         Object singleValueResult = tryInvokeSingleRawValue(desc, pathParams, queryString, headers);
         if (singleValueResult != SINGLE_VALUE_FAST_PATH_MISS) {
             return writeAnnotatedResult(desc, singleValueResult, out, offset);
         }
 
-        RequestValueMap paramMap = PARAM_MAP_POOL.get();
-        RequestValueMap headerMap = HEADER_MAP_POOL.get();
+        RequestMaps maps = RequestMaps.borrow();
+        RequestValueMap paramMap = maps.params;
+        RequestValueMap queryMap = maps.queryFor(desc.metadata);
+        RequestValueMap headerMap = maps.headers;
 
         try {
-            paramMap.clear();
-            headerMap.clear();
-
             // Parse only what the method actually consumes.
             if (desc.metadata.needsPathParams) {
                 parseParamsFast(paramMap, pathParams, false, desc.metadata.pathParamNames);
             }
             if (desc.metadata.needsQueryParams) {
-                parseParamsFast(paramMap, queryString, true, desc.metadata.queryParamNames);
+                parseParamsFast(queryMap, queryString, true, desc.metadata.queryParamNames);
             }
             if (desc.metadata.needsHeaders) {
                 parseHeadersFast(headerMap, headers, desc.metadata.headerNames);
             }
 
-            Object result = invokeAnnotatedHandle(desc, inBytes, paramMap, headerMap);
+            Object result = invokeAnnotatedHandle(desc, inBytes, paramMap, queryMap, headerMap);
             return writeAnnotatedResult(desc, result, out, offset);
 
         } finally {
-            paramMap.clear();
-            headerMap.clear();
+            maps.release();
         }
     }
 
@@ -1392,39 +1455,32 @@ public class HandlerRegistry {
             String headers
     ) throws Throwable {
 
-        if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
-            Object result = desc.compiledInvoker.invokeDirect(null, 0, null, null);
-            return writeAnnotatedResult(desc, result, out, offset);
-        }
-
         Object singleValueResult = tryInvokeSingleRawValue(desc, pathParams, queryString, headers);
         if (singleValueResult != SINGLE_VALUE_FAST_PATH_MISS) {
             return writeAnnotatedResult(desc, singleValueResult, out, offset);
         }
 
-        RequestValueMap paramMap = PARAM_MAP_POOL.get();
-        RequestValueMap headerMap = HEADER_MAP_POOL.get();
+        RequestMaps maps = RequestMaps.borrow();
+        RequestValueMap paramMap = maps.params;
+        RequestValueMap queryMap = maps.queryFor(desc.metadata);
+        RequestValueMap headerMap = maps.headers;
 
         try {
-            paramMap.clear();
-            headerMap.clear();
-
             if (desc.metadata.needsPathParams) {
                 parseParamsFast(paramMap, pathParams, false, desc.metadata.pathParamNames);
             }
             if (desc.metadata.needsQueryParams) {
-                parseParamsFast(paramMap, queryString, true, desc.metadata.queryParamNames);
+                parseParamsFast(queryMap, queryString, true, desc.metadata.queryParamNames);
             }
             if (desc.metadata.needsHeaders) {
                 parseHeadersFast(headerMap, headers, desc.metadata.headerNames);
             }
 
-            Object result = invokeAnnotatedHandleDirect(desc, inBuffer, inLength, paramMap, headerMap);
+            Object result = invokeAnnotatedHandleDirect(desc, inBuffer, inLength, paramMap, queryMap, headerMap);
             return writeAnnotatedResult(desc, result, out, offset);
 
         } finally {
-            paramMap.clear();
-            headerMap.clear();
+            maps.release();
         }
     }
 
@@ -1435,7 +1491,21 @@ public class HandlerRegistry {
             int offset
     ) {
         try {
-            return retainBufferedResult(writeAnnotatedResultOnce(desc, result, out, offset), desc, result, 1);
+            int written;
+            // Raw bodies already contain encoded bytes. Keep both Java and native
+            // bodies independent of the generic DTO/producer serializer graph.
+            if (result instanceof RawResponse raw) {
+                written = writeRawResponse(raw, defaultRawResponseStatus(raw), EMPTY_BYTES, out, offset);
+            } else if (result instanceof ResponseEntity<?> entity
+                    && entity.getBody() instanceof RawResponse raw && raw.getNativeId() > 0) {
+                int status = entity.getStatus() != null ? entity.getStatus().getCode() : 200;
+                written = writeStaticResponseFrame(raw.getNativeId(), raw.nativeStatus(status),
+                        encodeHeaders(entity.readOnlyHeaders()), raw.getEncodedHeaders(), out, offset);
+            } else {
+                written = writeAnnotatedResultOnce(desc, result, out, offset);
+            }
+            if (written >= 0) return written;
+            return retainBufferedResult(written, desc, result, 1);
         } catch (RuntimeException | Error failure) {
             closeManagedBody(result);
             throw failure;
@@ -1457,7 +1527,7 @@ public class HandlerRegistry {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
         }
         if (result instanceof RawResponse rawResponse) {
-            return writeRawResponse(rawResponse, 200, EMPTY_BYTES, out, offset);
+            return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
         }
         if (result instanceof DirectJsonResponse<?> directJsonResponse) {
             return writeDirectJsonResponse(
@@ -1510,28 +1580,19 @@ public class HandlerRegistry {
         if (params == null || params.isEmpty()) return;
 
         int start = 0;
-        int eqIdx = -1;
         int len = params.length();
-
-        for (int i = 0; i <= len; i++) {
-            char ch = i < len ? params.charAt(i) : '&';
-            if (i < len && ch == '=' && eqIdx < 0) {
-                eqIdx = i;
-                continue;
-            }
-            if (i == len || ch == '&') {
-                if (i > start) {
-                    if (eqIdx > start && eqIdx < i) {
-                        String key = matchWantedParamName(params, start, eqIdx, plusAsSpace, wantedNames);
-                        if (key != null) {
-                            String value = UrlCodec.decodeComponent(params.substring(eqIdx + 1, i), plusAsSpace);
-                            map.put(key, value);
-                        }
-                    }
+        while (start < len) {
+            int end = params.indexOf('&', start);
+            if (end < 0) end = len;
+            int eqIdx = params.indexOf('=', start, end);
+            if (eqIdx > start) {
+                String key = matchWantedParamName(params, start, eqIdx, plusAsSpace, wantedNames);
+                if (key != null) {
+                    String value = UrlCodec.decodeComponent(params.substring(eqIdx + 1, end), plusAsSpace);
+                    map.put(key, value);
                 }
-                start = i + 1;
-                eqIdx = -1;
             }
+            start = end + 1;
         }
     }
 
@@ -1542,32 +1603,23 @@ public class HandlerRegistry {
         if (headers == null || headers.isEmpty()) return;
 
         int start = 0;
-        int colonIdx = -1;
         int len = headers.length();
-
-        for (int i = 0; i <= len; i++) {
-            char ch = i < len ? headers.charAt(i) : '\n';
-            if (i < len && ch == ':' && colonIdx < 0) {
-                colonIdx = i;
-                continue;
-            }
-            if (i == len || ch == '\n') {
-                if (i > start) {
-                    if (colonIdx > start && colonIdx < i) {
-                        int keyStart = trimLeft(headers, start, colonIdx);
-                        int keyEnd = trimRight(headers, keyStart, colonIdx);
-                        String key = matchWantedHeaderName(headers, keyStart, keyEnd, wantedNames);
-                        if (key != null) {
-                            int valueStart = trimLeft(headers, colonIdx + 1, i);
-                            int valueEnd = trimRight(headers, valueStart, i);
-                            String value = headers.substring(valueStart, valueEnd);
-                            map.put(key, value);
-                        }
-                    }
+        while (start < len) {
+            int end = headers.indexOf('\n', start);
+            if (end < 0) end = len;
+            int colonIdx = headers.indexOf(':', start, end);
+            if (colonIdx > start) {
+                int keyStart = trimLeft(headers, start, colonIdx);
+                int keyEnd = trimRight(headers, keyStart, colonIdx);
+                String key = matchWantedHeaderName(headers, keyStart, keyEnd, wantedNames);
+                if (key != null) {
+                    int valueStart = trimLeft(headers, colonIdx + 1, end);
+                    int valueEnd = trimRight(headers, valueStart, end);
+                    String value = headers.substring(valueStart, valueEnd);
+                    map.put(key, value);
                 }
-                start = i + 1;
-                colonIdx = -1;
             }
+            start = end + 1;
         }
     }
 
@@ -1816,9 +1868,10 @@ public class HandlerRegistry {
             HandlerDescriptor desc,
             byte[] body,
             RequestValueMap params,
+            RequestValueMap queryParams,
             RequestValueMap headers
     ) throws Throwable {
-        return desc.compiledInvoker.invoke(body, params, headers);
+        return desc.compiledInvoker.invoke(body, params, queryParams, headers);
     }
 
     private Object invokeAnnotatedHandleDirect(
@@ -1826,27 +1879,18 @@ public class HandlerRegistry {
             ByteBuffer body,
             int bodyLen,
             RequestValueMap params,
+            RequestValueMap queryParams,
             RequestValueMap headers
     ) throws Throwable {
-        return desc.compiledInvoker.invokeDirect(body, bodyLen, params, headers);
+        return desc.compiledInvoker.invokeDirect(body, bodyLen, params, queryParams, headers);
     }
 
     private int safeBodyLength(ByteBuffer body, int length) {
-        if (body == null || length <= 0) {
-            return 0;
-        }
-        return Math.min(length, body.capacity());
+        return RequestBodyBinding.checkedLength(body, length);
     }
 
     private ByteBuffer duplicateBody(ByteBuffer body, int length) {
-        if (body == null || length <= 0) {
-            return null;
-        }
-
-        ByteBuffer duplicate = body.duplicate();
-        duplicate.position(0);
-        duplicate.limit(safeBodyLength(body, length));
-        return duplicate;
+        return safeBodyLength(body, length) == 0 ? null : RequestBodyBinding.readOnlyView(body, length);
     }
 
     private byte[] toByteArray(ByteBuffer body, int length) {
@@ -2070,7 +2114,7 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset) {
         if (directWriter != null && expectedBodyType == body.getClass()) {
-            return directWriter.write(body, out, offset);
+            return directWriter.writeScoped(body, out, offset);
         }
         if (expectedBodyType != null && expectedBodyType != Object.class) {
             return DslJsonService.writeToBufferWithoutDirectWriter(body, out, offset);
@@ -2163,7 +2207,7 @@ public class HandlerRegistry {
                 : headerBytes;
         int frameAndHeadersSize = RESPONSE_FRAME_HEADER_SIZE + safeHeaderBytes.length;
         int bodyOffset = offset + frameAndHeadersSize;
-        int bodyLen = producer.write(out, bodyOffset);
+        int bodyLen = producer.writeScoped(out, bodyOffset);
         if (bodyLen < 0) {
             return -(frameAndHeadersSize + -bodyLen);
         }
@@ -2198,6 +2242,11 @@ public class HandlerRegistry {
         return totalSize;
     }
 
+    private static int defaultRawResponseStatus(RawResponse response) {
+        // Zero preserves a transient body's native status; static/Java responses keep default 200.
+        return response.getNativeId() > 0 && response.ownsNativeResponse() ? 0 : 200;
+    }
+
     private int writeRawResponse(
             RawResponse rawResponse,
             int statusCode,
@@ -2208,7 +2257,7 @@ public class HandlerRegistry {
         if (rawResponse.getNativeId() > 0) {
             return writeStaticResponseFrame(
                     rawResponse.getNativeId(),
-                    statusCode,
+                    rawResponse.nativeStatus(statusCode),
                     entityHeaderBytes,
                     rawResponse.getEncodedHeaders(),
                     out,
@@ -2419,39 +2468,61 @@ public class HandlerRegistry {
             String queryString,
             String headers
     ) {
+        return invokeAsyncFrame(handlerId, inBytes, pathParams, queryString, headers, 0, null);
+    }
+
+    void dispatchAsyncFrame(int handlerId, long requestId, byte[] inBytes,
+            String pathParams, String queryString, String headers,
+            AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        java.util.Objects.requireNonNull(completions, "completions");
+        invokeAsyncFrame(handlerId, inBytes, pathParams, queryString, headers, requestId, completions);
+    }
+
+    private CompletableFuture<AsyncResponseFrame> invokeAsyncFrame(
+            int handlerId, byte[] inBytes, String pathParams, String queryString, String headers,
+            long requestId, AsyncResponseCompletions<AsyncResponseFrame> completions) {
         HandlerDescriptor desc = descriptor(handlerId);
 
         if (desc == null) {
-            return CompletableFuture.completedFuture(
-                    encodeAsyncErrorFrame(new IllegalArgumentException("Unknown handlerId"))
-            );
+            return completeAsyncFrame(requestId,
+                    encodeAsyncErrorFrame(new IllegalArgumentException("Unknown handlerId")), completions);
         }
         desc.recordInvocation();
 
         if (desc.isAsync) {
             try {
-                enterGuard(desc, pathParams, queryString, headers, inBytes);
-                boolean transferred = false;
-                try {
-                    Object raw = invokeAsyncRaw(desc, inBytes, pathParams, queryString, headers);
-                    if (raw instanceof CompletionStage<?> stage) {
-                        raw = exitGuardAsync(desc, stage);
-                        transferred = true;
-                    } else {
-                        exitGuard(desc, null);
-                        transferred = true;
-                    }
-                    return encodeAsyncRawResult(desc, raw);
-                } catch (Throwable failure) {
-                    if (!transferred) exitGuard(desc, failure);
-                    throw failure;
-                }
+                Object raw = desc.guard == null
+                        ? invokeAsyncRaw(desc, inBytes, pathParams, queryString, headers)
+                        : invokeGuardedAsyncRaw(desc, inBytes, pathParams, queryString, headers);
+                return encodeAsyncRawResult(desc, raw, requestId, completions);
             } catch (Throwable e) {
-                return CompletableFuture.completedFuture(encodeAsyncErrorFrame(e));
+                return completeAsyncFrame(requestId, encodeAsyncErrorFrame(e), completions);
             }
         }
 
-        return asyncExecutor().submit(() -> {
+        return invokeSyncAsAsyncFrame(desc, inBytes, pathParams, queryString, headers, requestId, completions);
+    }
+
+    private Object invokeGuardedAsyncRaw(HandlerDescriptor desc, byte[] inBytes,
+            String pathParams, String queryString, String headers) throws Throwable {
+        enterGuard(desc, pathParams, queryString, headers, inBytes);
+        boolean transferred = false;
+        try {
+            Object raw = invokeAsyncRaw(desc, inBytes, pathParams, queryString, headers);
+            if (raw instanceof CompletionStage<?> stage) raw = exitGuardAsync(desc, stage);
+            else exitGuard(desc, null);
+            transferred = true;
+            return raw;
+        } catch (Throwable failure) {
+            if (!transferred) exitGuard(desc, failure);
+            throw failure;
+        }
+    }
+
+    private CompletableFuture<AsyncResponseFrame> invokeSyncAsAsyncFrame(HandlerDescriptor desc, byte[] inBytes,
+            String pathParams, String queryString, String headers, long requestId,
+            AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        return observeAsyncFrame(requestId, asyncExecutor().submit(() -> {
             ByteBuffer buffer = asyncFramePool.acquire(initialAsyncFrameBytes);
             try {
                 enterGuard(desc, pathParams, queryString, headers, inBytes);
@@ -2478,42 +2549,135 @@ public class HandlerRegistry {
                 asyncFramePool.release(buffer);
                 return encodeAsyncErrorFrame(e);
             }
-        });
+        }), completions);
+    }
+
+    public CompletableFuture<AsyncResponseFrame> invokeAsyncFrameScopedDto(
+            int handlerId, ByteBuffer body, int length,
+            String pathParams, String queryString, String headers) {
+        return invokeAsyncFrameScopedDto(handlerId, body, length, pathParams, queryString, headers, 0, null);
+    }
+
+    void dispatchAsyncFrameScopedDto(int handlerId, long requestId, ByteBuffer body, int length,
+            String pathParams, String queryString, String headers,
+            AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        java.util.Objects.requireNonNull(completions, "completions");
+        invokeAsyncFrameScopedDto(handlerId, body, length, pathParams, queryString, headers, requestId, completions);
+    }
+
+    private CompletableFuture<AsyncResponseFrame> invokeAsyncFrameScopedDto(
+            int handlerId, ByteBuffer body, int length, String pathParams, String queryString, String headers,
+            long requestId, AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        HandlerDescriptor desc = descriptor(handlerId);
+        try {
+            if (desc == null || !desc.isAsync || !desc.usesAnnotatedParams || !desc.metadata.scopedNativeDecode) {
+                throw new IllegalStateException("Handler has no scoped DTO-decode opt-in");
+            }
+            RequestBodyBinding.checkedLength(body, length);
+            if (body != null && !body.isDirect()) {
+                throw new IllegalStateException("Scoped DTO-decode input must be native direct storage");
+            }
+            if (desc.guard != null) {
+                // Defensive fallback before decoding or invoking business code, never after it.
+                byte[] owned = length == 0 ? EMPTY_BYTES : (byte[]) RequestBodyBinding.resolveDirect(
+                        body, length, byte[].class, false, 0);
+                return invokeAsyncFrame(handlerId, owned, pathParams, queryString, headers, requestId, completions);
+            }
+            desc.recordInvocation();
+            return encodeAsyncRawResult(desc, invokeAsyncScopedDtoRaw(desc, body, length,
+                    pathParams, queryString, headers), requestId, completions);
+        } catch (Throwable failure) {
+            return completeAsyncFrame(requestId, encodeAsyncErrorFrame(failure), completions);
+        }
+    }
+
+    private Object invokeAsyncScopedDtoRaw(HandlerDescriptor desc, ByteBuffer body, int length,
+            String pathParams, String queryString, String headers) throws Throwable {
+        RequestMaps maps = RequestMaps.borrow();
+        RequestValueMap paramMap = maps.params;
+        RequestValueMap queryMap = maps.queryFor(desc.metadata);
+        RequestValueMap headerMap = maps.headers;
+        try {
+            if (desc.metadata.needsPathParams) {
+                parseParamsFast(paramMap, pathParams, false, desc.metadata.pathParamNames);
+            }
+            if (desc.metadata.needsQueryParams) {
+                parseParamsFast(queryMap, queryString, true, desc.metadata.queryParamNames);
+            }
+            if (desc.metadata.needsHeaders) {
+                parseHeadersFast(headerMap, headers, desc.metadata.headerNames);
+            }
+            // Every resolver (including DTO decoding/validation) finishes before invocation.
+            return invokeAnnotatedHandleDirect(desc, body, length, paramMap, queryMap, headerMap);
+        } finally {
+            maps.release();
+        }
     }
 
     public CompletableFuture<AsyncResponseFrame> invokeAsyncFrameQueryInt(
             int handlerId,
             int queryInt
     ) {
+        return invokeAsyncFrameQueryInt(handlerId, queryInt, 0, null);
+    }
+
+    void dispatchAsyncFrameQueryInt(int handlerId, long requestId, int queryInt,
+            AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        java.util.Objects.requireNonNull(completions, "completions");
+        invokeAsyncFrameQueryInt(handlerId, queryInt, requestId, completions);
+    }
+
+    private CompletableFuture<AsyncResponseFrame> invokeAsyncFrameQueryInt(int handlerId, int queryInt,
+            long requestId, AsyncResponseCompletions<AsyncResponseFrame> completions) {
         HandlerDescriptor desc = descriptor(handlerId);
 
         if (desc == null) {
-            return CompletableFuture.completedFuture(
-                    encodeAsyncErrorFrame(new IllegalArgumentException("Unknown handlerId"))
-            );
+            return completeAsyncFrame(requestId,
+                    encodeAsyncErrorFrame(new IllegalArgumentException("Unknown handlerId")), completions);
         }
         if (!desc.isAsync || !desc.usesDirectQueryInt || !desc.usesDirectScalarInt) {
-            return CompletableFuture.completedFuture(
-                    encodeAsyncErrorFrame(new IllegalArgumentException("Handler does not support async direct query int"))
-            );
+            return completeAsyncFrame(requestId,
+                    encodeAsyncErrorFrame(new IllegalArgumentException("Handler does not support async direct query int")), completions);
         }
         desc.recordInvocation();
 
         try {
             Object raw = desc.handle.invoke(queryInt);
-            return encodeAsyncRawResult(desc, raw);
+            return encodeAsyncRawResult(desc, raw, requestId, completions);
         } catch (Throwable e) {
-            return CompletableFuture.completedFuture(encodeAsyncErrorFrame(e));
+            return completeAsyncFrame(requestId, encodeAsyncErrorFrame(e), completions);
         }
     }
 
-    private CompletableFuture<AsyncResponseFrame> encodeAsyncRawResult(HandlerDescriptor desc, Object raw) {
+    private CompletableFuture<AsyncResponseFrame> encodeAsyncRawResult(HandlerDescriptor desc, Object raw,
+            long requestId, AsyncResponseCompletions<AsyncResponseFrame> completions) {
         if (raw instanceof CompletionStage<?> stage) {
+            if (completions != null) {
+                completions.observeMapped(requestId, stage, (result, error) -> error == null
+                        ? encodeAsyncResultFrame(desc, result) : encodeAsyncErrorFrame(error));
+                return null;
+            }
             return stage.toCompletableFuture().handle((result, error) -> error == null
                     ? encodeAsyncResultFrame(desc, result)
                     : encodeAsyncErrorFrame(error));
         }
-        return CompletableFuture.completedFuture(encodeAsyncResultFrame(desc, raw));
+        return completeAsyncFrame(requestId, encodeAsyncResultFrame(desc, raw), completions);
+    }
+
+    private static CompletableFuture<AsyncResponseFrame> completeAsyncFrame(long requestId,
+            AsyncResponseFrame frame, AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        if (completions == null) return CompletableFuture.completedFuture(frame);
+        completions.complete(requestId, frame);
+        return null;
+    }
+
+    private static CompletableFuture<AsyncResponseFrame> observeAsyncFrame(long requestId,
+            CompletableFuture<AsyncResponseFrame> frame,
+            AsyncResponseCompletions<AsyncResponseFrame> completions) {
+        if (completions == null) return frame;
+        // Internal JNI dispatch has a sink; the public API still returns its frame future.
+        completions.observe(requestId, frame);
+        return null;
     }
 
     private Object invokeAsyncRaw(
@@ -2525,30 +2689,29 @@ public class HandlerRegistry {
     ) throws Throwable {
         if (desc.usesAnnotatedParams) {
             if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
-                return desc.compiledInvoker.invoke(EMPTY_BYTES, null, null);
+                return desc.compiledInvoker.invokeNoArgs();
             }
             Object singleValueResult = tryInvokeSingleRawValue(desc, pathParams, queryString, headers);
             if (singleValueResult != SINGLE_VALUE_FAST_PATH_MISS) {
                 return singleValueResult;
             }
-            RequestValueMap paramMap = PARAM_MAP_POOL.get();
-            RequestValueMap headerMap = HEADER_MAP_POOL.get();
+            RequestMaps maps = RequestMaps.borrow();
+            RequestValueMap paramMap = maps.params;
+            RequestValueMap queryMap = maps.queryFor(desc.metadata);
+            RequestValueMap headerMap = maps.headers;
             try {
-                paramMap.clear();
-                headerMap.clear();
                 if (desc.metadata.needsPathParams) {
                     parseParamsFast(paramMap, pathParams, false, desc.metadata.pathParamNames);
                 }
                 if (desc.metadata.needsQueryParams) {
-                    parseParamsFast(paramMap, queryString, true, desc.metadata.queryParamNames);
+                    parseParamsFast(queryMap, queryString, true, desc.metadata.queryParamNames);
                 }
                 if (desc.metadata.needsHeaders) {
                     parseHeadersFast(headerMap, headers, desc.metadata.headerNames);
                 }
-                return invokeAnnotatedHandle(desc, inBytes, paramMap, headerMap);
+                return invokeAnnotatedHandle(desc, inBytes, paramMap, queryMap, headerMap);
             } finally {
-                paramMap.clear();
-                headerMap.clear();
+                maps.release();
             }
         }
 
@@ -2565,15 +2728,13 @@ public class HandlerRegistry {
                     && raw.getNativeId() > 0 && raw.getEncodedHeaders().length == 0
                     && entity.readOnlyHeaders().isEmpty()) {
                 return new AsyncResponseFrame(raw.getNativeId(),
-                        entity.getStatus() == null ? 200 : entity.getStatus().getCode());
+                        raw.nativeStatus(entity.getStatus() == null ? 200 : entity.getStatus().getCode()));
             }
             if (result instanceof RawResponse raw && raw.getNativeId() > 0
                     && raw.getEncodedHeaders().length == 0) {
-                // Match processAsyncResult: bare async RawResponse uses 200;
-                // explicit status remains the ResponseEntity contract.
-                return new AsyncResponseFrame(raw.getNativeId(), 200);
+                return new AsyncResponseFrame(raw.getNativeId(), defaultRawResponseStatus(raw));
             }
-            buffer = asyncFramePool.acquire(initialAsyncFrameBytes);
+            buffer = acquireAsyncFrame(result);
             if (result instanceof Integer written) {
                 if (written < 0) {
                     throw new IllegalStateException("async direct response returned required size without retry: " + -written);
@@ -2614,7 +2775,7 @@ public class HandlerRegistry {
             handled = exceptionHandlers.handleException(e);
             HttpErrorMapper.MappedError mapped = handled == null ? HttpErrorMapper.map(e) : null;
             byte[] body = mapped == null ? null : HttpErrorMapper.toJsonBytes(mapped);
-            buffer = asyncFramePool.acquire(initialAsyncFrameBytes);
+            buffer = acquireAsyncFrame(handled);
             for (int attempt = 0; attempt < 3; attempt++) {
                 buffer.clear();
                 int written = handled != null ? writeExceptionHandlerResultOnce(handled, buffer, 0)
@@ -2685,7 +2846,7 @@ public class HandlerRegistry {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
         }
         if (result instanceof RawResponse rawResponse) {
-            return writeRawResponse(rawResponse, 200, EMPTY_BYTES, out, offset);
+            return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
         }
         if (result instanceof DirectJsonResponse<?> directJsonResponse) {
             return writeDirectJsonResponse(

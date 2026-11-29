@@ -31,6 +31,7 @@ class NativeHttpTransportProcessTest {
     @EnabledIfSystemProperty(named = "reactor.http-client.featureless-test-library", matches = ".+")
     void packagedLibraryWithoutOutboundSymbolsFailsAtStartupWithoutFallback() throws Exception {
         String output = child("missing");
+        assertTrue(output.contains("FEATURELESS_ABI_PROOF abi=29"), output);
         assertTrue(output.contains("MISSING_SYMBOLS_PROOF jdkHttpThreads=0"), output);
         assertFalse(output.contains("jdk.internal.net.http.HttpClientImpl"), output);
     }
@@ -47,7 +48,18 @@ class NativeHttpTransportProcessTest {
     void freshNativeChildHasExactlyZeroJdkHttpThreadsAndNoHttpClientImplClass() throws Exception {
         String output = child("native");
         assertTrue(output.contains("NATIVE_PROOF requests=6 jdkHttpThreads=0 connections=1"), output);
-        assertTrue(output.contains("java.net.http.HttpRequest"), "Actual request type class loading must be captured\n" + output);
+        assertFalse(output.contains("jdk.internal.net.http.HttpRequestBuilderImpl"),
+                "Native requests must not construct JDK request builders\n" + output);
+        assertFalse(output.contains("jdk.internal.net.http.HttpClientImpl"), output);
+        assertFalse(output.contains("jdk.internal.net.http.HttpClientFacade"), output);
+        assertFalse(output.contains("SelectorManager"), output);
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "reactor.http-client.native-test-library", matches = ".+")
+    void freshSharedNativeChildKeepsNativeTransportAndConnectionReuse() throws Exception {
+        String output = child("native-shared");
+        assertTrue(output.contains("NATIVE_PROOF requests=6 jdkHttpThreads=0 connections=1"), output);
         assertFalse(output.contains("jdk.internal.net.http.HttpClientImpl"), output);
         assertFalse(output.contains("jdk.internal.net.http.HttpClientFacade"), output);
         assertFalse(output.contains("SelectorManager"), output);
@@ -61,6 +73,14 @@ class NativeHttpTransportProcessTest {
         assertFalse(output.contains("jdk.internal.net.http.HttpClientImpl"), output);
     }
 
+    @Test
+    @EnabledIfSystemProperty(named = "reactor.http-client.native-test-library", matches = ".+")
+    void freshSharedChildPreservesEightLiveClientLimit() throws Exception {
+        String output = child("clients-shared");
+        assertTrue(output.contains("MAX_CLIENTS_PROOF live=8 rejected=9 jdkHttpThreads=0"), output);
+        assertFalse(output.contains("jdk.internal.net.http.HttpClientImpl"), output);
+    }
+
     private static String child(String mode) throws Exception {
         String java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         var command = new ArrayList<String>();
@@ -69,7 +89,7 @@ class NativeHttpTransportProcessTest {
         command.add("-Xss512k");
         command.add("-XX:ActiveProcessorCount=2");
         command.add("-verbose:class");
-        if ("native".equals(mode) || "clients".equals(mode)) {
+        if ("native".equals(mode) || "clients".equals(mode) || mode.endsWith("-shared")) {
             command.add("-Drust.lib.path=" + System.getProperty("reactor.http-client.native-test-library"));
         }
         if ("missing".equals(mode)) {
@@ -81,7 +101,10 @@ class NativeHttpTransportProcessTest {
         command.add(mode);
         Path output = Path.of("target", "outbound-" + mode + "-child.log").toAbsolutePath();
         Files.createDirectories(output.getParent());
-        Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
+        ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile());
+        // The native switch is read once per process; do not inherit the test runner's mode.
+        builder.environment().put("REACTOR_OUTBOUND_SHARED_RUNTIME", Boolean.toString(mode.endsWith("-shared")));
+        Process process = builder.start();
         try {
             if (!process.waitFor(30, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
@@ -98,6 +121,7 @@ class NativeHttpTransportProcessTest {
     public static final class Child {
         public static void main(String[] args) throws Exception {
             String mode = args[0];
+            boolean nativeRequest = "native".equals(mode) || "native-shared".equals(mode) || "packaged".equals(mode);
             if (jdkThreads() != 0) throw new AssertionError("Child did not start with zero JDK HTTP threads");
             System.setProperty("reactor.http-client.threads", "1");
             System.setProperty("reactor.http-client.max-inflight", "2");
@@ -107,6 +131,10 @@ class NativeHttpTransportProcessTest {
             System.setProperty("reactor.http-client.request-timeout-ms", "3000");
             if (!"jdk".equals(mode)) System.setProperty("reactor.http-client.transport", "rust-native");
             if ("missing".equals(mode)) {
+                com.reactor.rust.bridge.NativeLibraryLoader.load();
+                int abi = com.reactor.rust.bridge.NativeBridge.nativeAbiVersion();
+                if (abi != 29) throw new AssertionError("Feature-less fixture must expose REST ABI 29: " + abi);
+                System.out.println("FEATURELESS_ABI_PROOF abi=" + abi);
                 try (var ignored = ReactorHttpClientRuntime.fromProperties()) {
                     throw new AssertionError("Feature-less packaged artifact unexpectedly started native outbound HTTP");
                 } catch (IllegalStateException expected) {
@@ -116,7 +144,7 @@ class NativeHttpTransportProcessTest {
                 System.out.println("MISSING_SYMBOLS_PROOF jdkHttpThreads=0");
                 return;
             }
-            if ("clients".equals(mode)) {
+            if ("clients".equals(mode) || "clients-shared".equals(mode)) {
                 var runtimes = new ArrayList<ReactorHttpClientRuntime>();
                 try {
                     for (int i = 0; i < 8; i++) runtimes.add(ReactorHttpClientRuntime.fromProperties());
@@ -149,13 +177,13 @@ class NativeHttpTransportProcessTest {
             System.setProperty("child.base-url", "http://127.0.0.1:" + server.getAddress().getPort());
             try (var runtime = ReactorHttpClientRuntime.fromProperties()) {
                 var client = runtime.client("child.base-url");
-                int requests = "native".equals(mode) || "packaged".equals(mode) ? 5 : 1;
+                int requests = nativeRequest ? 5 : 1;
                 for (int i = 0; i < requests; i++) {
                     String value = client.request("GET", "/", null, null, 3000, 0, true)
                             .execute(String.class).toCompletableFuture().get(5, TimeUnit.SECONDS);
                     if (!"ok".equals(value)) throw new AssertionError("Real HTTP GET failed");
                 }
-                if ("native".equals(mode) || "packaged".equals(mode)) {
+                if (nativeRequest) {
                     if (com.reactor.rust.bridge.NativeBridge.nativeAbiVersion() != 29) {
                         throw new AssertionError("Integrated artifact did not preserve REST ABI 29");
                     }
@@ -178,7 +206,7 @@ class NativeHttpTransportProcessTest {
             } finally {
                 server.stop(0); workers.shutdownNow(); workers.awaitTermination(2, TimeUnit.SECONDS);
             }
-            if ("native".equals(mode)) {
+            if ("native".equals(mode) || "native-shared".equals(mode)) {
                 if (jdkThreads() != 0) throw new AssertionError("JDK HTTP threads appeared during close");
                 long completionWorkers = Thread.getAllStackTraces().keySet().stream()
                         .filter(thread -> thread.getName().startsWith("reactor-http-native-completion-")).count();

@@ -94,12 +94,7 @@ Bu iyileştirme 4.8.2 ve sonraki sürümlerde bulunur.
 
 [Somut özellik/sample haritası ve okuma maliyetleri](docs/feature-examples.tr.md).
 
-
 Yeni kullanım rehberi: [Açık ve sınırlı işlemler](docs/explicit-operations.tr.md).
-
-Native uyumluluk: [Native platformlar ve başlangıç uyumluluğu](docs/native-availability.tr.md).
-4.8.0 koordineli yayımında Linux OpenJ9 işlev kanıtı ile diğer platformların
-derleme/kaynak kanıtı ayrıdır; bağlı rehberlerdeki eski snapshot'lar tarihseldir.
 
 İsteğe bağlı 4.8.0 özelliği: [Geçersiz HS256 token'ını Rust'ta reddetme; Java yetki kontrolünü koruma](NATIVE_JWT.tr.md).
 Açık anahtarla JWT ve sınırlı token önbelleği: [RS256, ES256 ve Ed25519 rehberi](platform/starter-security/README.tr.md).
@@ -113,7 +108,11 @@ Bu ayrı yayımlanan isteğe bağlı Java modülü varsayılan JNI okuyucusunu, 
 
 İsteğe bağlı özellik: [Native veri görünümü ve isteğe bağlı toplu JSON yazımı](docs/native-views.tr.md).
 İsteğe bağlı özellik: [Üretilmiş switch dispatch ve derleme uyumluluğu](docs/generated-dispatch.tr.md).
-Bu eklemeler 4.8.0 ile yayımlanmıştır. Native view ve SWAR açıkça seçilir.
+Seçici istek alanı aktarımı: [Yalnız metodun kullandığı istek alanlarını aktarma](docs/generated-dispatch.tr.md#yalnız-gereken-istek-alanlarını-aktarma).
+Guard ve ham handler için tam aktarım korunur. Java API'si ve native ABI değişmez.
+4.10.0 ile varsayılan olarak açıktır; kapatmak için `reactor.rust.request-metadata.selective-enabled=false` kullanın.
+Native view, SWAR ve üretilmiş dispatch 4.8.0 ile yayımlanmıştır.
+Native view ve SWAR açıkça seçilir.
 Üretilmiş dispatch derlemede varsayılan olarak `auto` kullanır; önceki adapter'lar
 için `legacy` seçin. HTTP sözleşmesi ve native ABI değişmez.
 
@@ -216,6 +215,7 @@ kütüphaneler gerektiriyorsa bu framework doğru başlangıç değildir.
 | Yalnız REST, Dubbo, cache, scheduler veya WebSocket bağımlılığını seçmek | [Platform ve starter rehberi](platform/README.tr.md) |
 | Record, direct writer, hazır JSON veya file streaming arasında karar vermek | [Response Yolunu Seçin](#response-yolunu-seçin) |
 | Pod belleği, eşzamanlılık ve endpoint limitlerini ayarlamak | [Production runtime rehberi](docs/production-runtime.md) |
+| JAR içindeki değişmeyen JS, CSS ve diğer dosyaları sunmak | [Paketli dosyaları sunma](docs/production-runtime.md#serving-assets-from-a-jar) |
 | Bir property'nin anlamını bulmak | [Konfigürasyon referansı](docs/configuration.tr.md) |
 | Startup, fallback, native yükleme veya `503` sorununu çözmek | [Sorun giderme](docs/troubleshooting.tr.md) |
 
@@ -536,6 +536,13 @@ ve file route'ları writer araması yapmaz.
 - `disabled`: Direct writer desteği konfigürasyon ile kapatıldı.
 - `not_applicable`: Primitive, producer, raw, native veya file route bu writer'a ihtiyaç duymaz.
 
+Henüz yayımlanmayan kaynakta bu kural, async sonucun gerçek tipi için de geçerlidir.
+Örneğin `CompletionStage<RawResponse>`, `miss` yerine `not_applicable` gösterir.
+Yanıt byte'ları hazırdır. DTO writer gerekmez. Aynı kural async file, direct JSON
+ve producer yanıtları için de geçerlidir. Handler imzanız ve yanıt içeriğiniz
+değişmez. Gereksiz writer araması önlenir. JVM'nin başlangıç RSS'inin düşeceği
+garanti edilmez.
+
 Production'da startup reflection istemiyorsanız diagnostics temizlendikten sonra şu gate'i açın:
 
 ```properties
@@ -705,15 +712,6 @@ JVM ölçümü veya tanılama içermeyen profile döndükten sonra `jvm_probe_re
 `jvm_probe_owned_global_refs=0` değerlerini doğrulayın. Bu iki alan, Rust'ın sahip olduğu JNI bean
 referanslarının bırakıldığını kanıtlar. Yalnız RSS değerinin düşmesi yeterli kanıt değildir.
 
-Collector, HTTP request kritik yolunda beklenmez. Bağlantı kesilirse sınırlı reconnect backoff
-çalışır. Süresi geçen rollup bellekte biriktirilmez; drop edilir ve sayaçta görünür. Uygulama servis
-vermeye devam eder. Kaynak kodla uygulanan agent-owned üst sınır `1 MiB` değeridir. Önceki
-`4.4.1` kanıtı shared-runtime yolunu ölçtü. Resident maksimum farkları `+1,742 MiB`, `+1,817 MiB`
-ve `+1,754 MiB` oldu; telemetri thread'i eklenmedi. `4.8.0`, export ve profil kaynak bırakma işini
-tek `256 KiB` Rust thread üzerinde izole eder. Hyper worker kullanmaz. Embedded REST başlangıç
-collector bağlantısını kapatır ve yalnız sınırlı export penceresinde yeniden bağlanır. Koordineli
-release gate'i, companion agent yayınlanmadan önce `+3 MiB`, RPS, p99 ve `503` sözleşmesini ölçer.
-
 Uygulamada metrics özelliğini yalnız ihtiyaç varsa açın:
 
 ```java
@@ -761,6 +759,7 @@ Property ve profil ayrıntıları:
 
 - [Konfigürasyon rehberi](docs/configuration.tr.md)
 - [Production runtime ve memory rehberi](docs/production-runtime.md)
+- [Response buffer sahipliği, trim ve havuz metrikleri](docs/response-pool-ownership.tr.md)
 - [OpenJ9 startup rehberi](docs/startup-tuning.md)
 
 ## Production Kontrol Listesi

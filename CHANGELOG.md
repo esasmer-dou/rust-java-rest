@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.10.0] - 2026-11-29
+
+- Flat native JSON plans and batched UTF-16 escaping for selected native JSON
+  (~8 KiB JSON at 64 connections: RPS +32% and a further +8.9%).
+- Async ready-frame and inline completion paths; JNI worker warm-up buffer hint;
+  response pool runtime configuration.
+- Selective request metadata is on by default
+  (`reactor.rust.request-metadata.selective-enabled=false` turns it off).
+- Default Cargo features match the published natives; `phase-diagnostics` stays opt-in.
+- Every change passed the concurrent paired gate (RPS >= 0.98x, p99 <= 1.10x,
+  memory <= +3 MiB). JNI and ABI contracts are unchanged.
+  [Release notes](docs/release-notes/v4.10.0.md).
+
 ## [4.9.0]
 
 - Scan multipart boundaries in Rust while preserving the Java upload contract and limits.

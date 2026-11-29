@@ -12,6 +12,7 @@ import org.apache.maven.project.MavenProject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import java.util.jar.JarFile;
@@ -39,22 +40,32 @@ public final class VerifyNativeAbiMojo extends AbstractMojo {
     @Override
     public void execute() throws MojoExecutionException {
         if ("pom".equals(project.getPackaging())) return;
-        Set<String> nativeArtifacts = Set.of("rust-java-rest", "java-rust-cache");
-        java.util.List<Artifact> runtimes = project.getArtifacts().stream()
-                .filter(artifact -> "com.reactor".equals(artifact.getGroupId()))
-                .filter(artifact -> nativeArtifacts.contains(artifact.getArtifactId()))
-                .filter(artifact -> artifact.getClassifier() == null)
-                .toList();
+        List<Artifact> runtimes = selectRuntimeArtifacts(project.getArtifacts());
         if (runtimes.isEmpty()) return;
         for (Artifact runtime : runtimes) {
-            verify(runtime);
+            verifyArtifact(runtime, expectedRestAbi, expectedDubboAbi, expectedRedisAbi, expectedGlowrootAbi);
         }
-        getLog().info("Native ABI verified for " + runtimes.size() + " runtime artifact(s): REST="
-                + expectedRestAbi + ", Dubbo=" + expectedDubboAbi + ", Redis=" + expectedRedisAbi
-                + ", Glowroot=" + expectedGlowrootAbi);
+        getLog().info("Native ABI and artifact variant verified for " + runtimes.size() + " runtime artifact(s)");
     }
 
-    private void verify(Artifact runtime) throws MojoExecutionException {
+    static List<Artifact> selectRuntimeArtifacts(Set<Artifact> artifacts) throws MojoExecutionException {
+        ReactorDoctorMojo.validateNativeVariants(artifacts);
+        return artifacts.stream()
+                .filter(artifact -> "com.reactor".equals(artifact.getGroupId()))
+                .filter(artifact -> !"test".equals(artifact.getScope()))
+                .filter(artifact -> "rust-java-rest".equals(artifact.getArtifactId())
+                        || "java-rust-cache".equals(artifact.getArtifactId()))
+                .filter(artifact -> isRuntimeClassifier(artifact.getClassifier()))
+                .toList();
+    }
+
+    private static boolean isRuntimeClassifier(String classifier) {
+        return classifier == null || classifier.isEmpty()
+                || "core-runtime".equals(classifier) || "rest-redis".equals(classifier);
+    }
+
+    static void verifyArtifact(Artifact runtime, int expectedRestAbi, int expectedDubboAbi,
+            int expectedRedisAbi, int expectedGlowrootAbi) throws MojoExecutionException {
         if (runtime.getFile() == null || !Files.isRegularFile(runtime.getFile().toPath())) {
             throw new MojoExecutionException("Resolved native artifact has no readable JAR: " + runtime.getFile());
         }
@@ -74,6 +85,7 @@ public final class VerifyNativeAbiMojo extends AbstractMojo {
 
         verifyProvenance(
                 runtime.getArtifactId(),
+                runtime.getClassifier(),
                 provenance,
                 expectedRestAbi,
                 expectedDubboAbi,
@@ -88,7 +100,42 @@ public final class VerifyNativeAbiMojo extends AbstractMojo {
             int expectedDubboAbi,
             int expectedRedisAbi,
             int expectedGlowrootAbi) throws MojoExecutionException {
+        verifyProvenance(artifactId, null, provenance, expectedRestAbi, expectedDubboAbi,
+                expectedRedisAbi, expectedGlowrootAbi);
+    }
+
+    static void verifyProvenance(
+            String artifactId,
+            String classifier,
+            Properties provenance,
+            int expectedRestAbi,
+            int expectedDubboAbi,
+            int expectedRedisAbi,
+            int expectedGlowrootAbi) throws MojoExecutionException {
+        if (!isRuntimeClassifier(classifier)) {
+            throw new MojoExecutionException("Unsupported native runtime classifier: " + classifier);
+        }
+        String variant = provenance.getProperty("artifact.variant", "full").trim();
+        String expectedVariant = "rest-redis".equals(classifier) ? "rest-redis" : "full";
+        if (!expectedVariant.equals(variant)) {
+            throw new MojoExecutionException("Native artifact variant mismatch: classifier=" + classifier
+                    + ", expected=" + expectedVariant + ", packaged=" + variant);
+        }
+        if ("rest-redis".equals(variant)) {
+            if (!"redis".equals(provenance.getProperty("features"))) {
+                throw new MojoExecutionException("REST+Redis artifact must contain exactly features=redis");
+            }
+            assertAbi(provenance, "rest.abi", expectedRestAbi);
+            assertAbi(provenance, "dubbo.abi", 0);
+            assertAbi(provenance, "redis.abi", expectedRedisAbi);
+            assertAbi(provenance, "glowroot.abi", 0);
+            return;
+        }
         if ("java-rust-cache".equals(artifactId)) {
+            if ("0".equals(provenance.getProperty("dubbo.abi", "").trim())
+                    || "0".equals(provenance.getProperty("glowroot.abi", "").trim())) {
+                throw new MojoExecutionException("Omitted native subsystem ABIs require artifact.variant=rest-redis");
+            }
             assertAbi(provenance, "redis.abi", expectedRedisAbi);
             return;
         }

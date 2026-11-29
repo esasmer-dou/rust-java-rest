@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: rust-wp-20261030
+resources:
+  - deployment.yaml
+  - service.yaml
+  - network-policy.yaml
+configMapGenerator:
+  - name: perf-jitserver-client
+    literals:
+      - JITSERVER_MODE=local
+      - JITSERVER_ADDRESS=perf-jitserver.rust-wp-20261030.svc.cluster.local
+      - JITSERVER_PORT=38400
+    files:
+      - run-java.sh
+generatorOptions:
+  disableNameSuffixHash: true
+  labels:
+    app.kubernetes.io/part-of: rust-java-performance
+    app.kubernetes.io/managed-by: rust-java-jitserver

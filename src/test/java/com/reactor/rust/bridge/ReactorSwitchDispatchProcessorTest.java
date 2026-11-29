@@ -6,18 +6,25 @@ import com.reactor.rust.exception.ExceptionHandlerRegistry;
 import com.reactor.rust.startup.ApplicationDescriptor;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.api.io.TempDir;
 
 import javax.tools.DiagnosticCollector;
 import javax.tools.JavaFileObject;
 import javax.tools.ToolProvider;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.invoke.MethodHandles;
+import java.net.URI;
 import java.net.URLClassLoader;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
@@ -488,6 +495,345 @@ class ReactorSwitchDispatchProcessorTest {
                 "@GetMapping(\"/\") public String call() { return \"ok\"; }")
                 .replace("@com.reactor.rust.di.annotation.Component ", "")), "switch", false);
         assertTrue(noOwner.diagnostics().contains("registered component/@Bean owner"));
+    }
+
+    @Test
+    void generatedBodyOwnershipSupportsRetainedSyncAndJavaOwnedAsyncInBothModes() throws Exception {
+        String source = controller("BodyOwnership", """
+                public java.util.concurrent.CompletableFuture<Void> gate = new java.util.concurrent.CompletableFuture<>();
+                public java.nio.ByteBuffer seen;
+                @PostMapping("/borrowed") public String borrowed(@RequestBody java.nio.ByteBuffer body) {
+                    seen = body; return "borrowed";
+                }
+                @PostMapping("/retained") public String retained(@RequestBody(maxRetainedBytes=8) java.nio.ByteBuffer body) {
+                    seen = body; return "retained";
+                }
+                @PostMapping("/async") public java.util.concurrent.CompletionStage<String> async(@RequestBody java.nio.ByteBuffer body) {
+                    seen = body;
+                    return gate.thenApply(ignored -> java.nio.charset.StandardCharsets.UTF_8.decode(body).toString());
+                }
+                @RustRoute(path="/direct", method="POST", requestType=Void.class, responseType=Void.class)
+                public int direct(java.nio.ByteBuffer out, int offset, java.nio.ByteBuffer in, int length,
+                                  String path, String query, String headers) {
+                    seen = in; out.put(offset, (byte) length); return 1;
+                }
+                """);
+        for (String mode : List.of("legacy", "switch")) {
+            Compilation output = compile("bodyOwnership" + mode,
+                    Map.of("dispatch/fixture/BodyOwnership.java", source), mode, true);
+            assertTrue(output.diagnostics().contains("Request body ownership"), output.diagnostics());
+            assertTrue(output.diagnostics().contains("copies for retention, max bytes=8"), output.diagnostics());
+            try (var fixture = fixture(output, "BodyOwnership")) {
+                ByteBuffer in = ByteBuffer.allocateDirect(16);
+                in.put("original".getBytes(StandardCharsets.UTF_8)).position(2).limit(12).mark();
+                ByteBuffer out = ByteBuffer.allocate(2048);
+                var seen = fixture.owner().getField("seen");
+                for (String name : List.of("borrowed", "retained", "direct")) {
+                    fixture.handlers().invokeBufferedDirect(fixture.ids().get(name), out, 0, in, 8, "", "", "");
+                    ByteBuffer body = (ByteBuffer) seen.get(fixture.bean());
+                    assertTrue(body.isReadOnly());
+                    assertEquals(8, body.capacity());
+                    assertEquals(!name.equals("retained"), body.isDirect());
+                    body.clear();
+                    assertEquals(8, body.limit());
+                    assertThrows(java.nio.ReadOnlyBufferException.class, () -> body.put(0, (byte) 1));
+                }
+                ByteBuffer retained = (ByteBuffer) RequestBodyBinding.resolveDirect(in, 8, ByteBuffer.class, true, 8);
+                in.putLong(0, 0L);
+                assertEquals("original", StandardCharsets.UTF_8.decode(retained).toString());
+                in.reset();
+                assertEquals(2, in.position());
+                assertEquals(12, in.limit());
+                fixture.handlers().invokeBufferedDirect(fixture.ids().get("retained"), out, 0, in, 9, "", "", "");
+                assertEquals(400, out.getShort(8));
+                byte[] owned = "late".getBytes(StandardCharsets.UTF_8);
+                var response = fixture.handlers().invokeAsync(fixture.ids().get("async"), owned, "", "", "");
+                assertFalse(response.isDone());
+                assertFalse(((ByteBuffer) seen.get(fixture.bean())).isDirect());
+                @SuppressWarnings("unchecked")
+                var gate = (java.util.concurrent.CompletableFuture<Void>) fixture.owner().getField("gate").get(fixture.bean());
+                gate.complete(null);
+                assertEquals("\"late\"", frameBody(ByteBuffer.wrap(response.join())));
+            }
+        }
+    }
+
+    @Test
+    void generatedInvalidRetentionOptionsFailInLegacyAndSwitchModes() throws Exception {
+        for (String mode : List.of("legacy", "switch")) {
+            for (var invalid : Map.of("negative", "@RequestBody(maxRetainedBytes=-1) java.nio.ByteBuffer body",
+                    "type", "@RequestBody(maxRetainedBytes=8) String body").entrySet()) {
+                String source = controller("InvalidBody", "@PostMapping(\"/\") public String body("
+                        + invalid.getValue() + ") { return \"unused\"; }");
+                Compilation output = compile("invalidBody" + mode + invalid.getKey(),
+                        Map.of("dispatch/fixture/InvalidBody.java", source), mode, false);
+                assertTrue(output.diagnostics().contains("maxRetainedBytes must be non-negative"), output.diagnostics());
+            }
+        }
+    }
+
+    @Test
+    void generatedScopedDtoOptInSurvivesLegacyAndSwitchStartupMetadata() throws Exception {
+        String source = controller("ScopedDto", """
+                public static final class Dto { public String name; }
+                @PostMapping("/scoped") public java.util.concurrent.CompletionStage<String> scoped(
+                        @RequestBody(scopedNativeDecode=true) Dto value) {
+                    return java.util.concurrent.CompletableFuture.completedFuture(value.name);
+                }
+                @PostMapping("/legacy") public java.util.concurrent.CompletionStage<String> legacy(
+                        @RequestBody Dto value) {
+                    return java.util.concurrent.CompletableFuture.completedFuture(value.name);
+                }
+                """);
+        for (String mode : List.of("legacy", "switch")) {
+            Compilation output = compile("scopedDto" + mode,
+                    Map.of("dispatch/fixture/ScopedDto.java", source), mode, true);
+            try (var fixture = fixture(output, "ScopedDto")) {
+                assertTrue(fixture.handlers().usesScopedDtoDecode(fixture.ids().get("scoped")));
+                assertFalse(fixture.handlers().usesScopedDtoDecode(fixture.ids().get("legacy")));
+            }
+        }
+    }
+
+    @Test
+    void generatedScopedDtoRejectsRawSyncAndMultipleBodiesInBothModes() throws Exception {
+        var invalid = Map.of(
+                "array", "public java.util.concurrent.CompletionStage<String> run(@RequestBody(scopedNativeDecode=true) byte[] body)",
+                "buffer", "public java.util.concurrent.CompletionStage<String> run(@RequestBody(scopedNativeDecode=true) java.nio.ByteBuffer body)",
+                "stream", "public java.util.concurrent.CompletionStage<String> run(@RequestBody(scopedNativeDecode=true) java.io.InputStream body)",
+                "scalar", "public java.util.concurrent.CompletionStage<String> run(@RequestBody(scopedNativeDecode=true) String body)",
+                "sync", "public String run(@RequestBody(scopedNativeDecode=true) Dto body)",
+                "multiple", "public java.util.concurrent.CompletionStage<String> run(@RequestBody(scopedNativeDecode=true) Dto body, @RequestBody Dto other)");
+        for (String mode : List.of("legacy", "switch")) {
+            for (var entry : invalid.entrySet()) {
+                String source = controller("InvalidScopedDto", "public static final class Dto { public String name; } "
+                        + "@PostMapping(\"/\") " + entry.getValue() + " { return null; }");
+                Compilation output = compile("invalidScopedDto" + mode + entry.getKey(),
+                        Map.of("dispatch/fixture/InvalidScopedDto.java", source), mode, false);
+                assertTrue(output.diagnostics().contains("scopedNativeDecode requires"), output.diagnostics());
+            }
+        }
+    }
+
+    @Test
+    void optionalPrimitiveValidationCoversMultiParameterAndAsyncRoutesInBothModes() throws Exception {
+        for (String mode : List.of("legacy", "switch")) {
+            for (String annotation : List.of("RequestParam", "HeaderParam", "CookieValue")) {
+                String binding = "@" + annotation + "(value=\"n\", required=false) ";
+                String source = controller("InvalidOptional", """
+                        @GetMapping("/multi") public String multi(%s int n, @RequestParam("tag") String tag) {
+                            return tag;
+                        }
+                        @GetMapping("/async") public java.util.concurrent.CompletionStage<String> async(%s boolean n) {
+                            return java.util.concurrent.CompletableFuture.completedFuture("value");
+                        }
+                        """.formatted(binding, binding));
+                Compilation output = compile("optional" + mode + annotation,
+                        Map.of("dispatch/fixture/InvalidOptional.java", source), mode, false);
+                assertTrue(output.diagnostics().contains("Optional primitive @" + annotation
+                        + " requires a defaultValue or a boxed parameter type"), output.diagnostics());
+                assertEquals(2, output.diagnostics().split("Optional primitive @" + annotation, -1).length - 1,
+                        output.diagnostics());
+            }
+        }
+    }
+
+    @Test
+    void scalarDefaultsAreValidatedForBoxedMultiParameterAndAsyncBindings() throws Exception {
+        for (String mode : List.of("legacy", "switch")) {
+            StringBuilder methods = new StringBuilder();
+            int index = 0;
+            for (String annotation : List.of("RequestParam", "HeaderParam", "CookieValue")) {
+                for (var type : Map.of("Integer", "2147483648", "Long", "9223372036854775808",
+                        "Short", "32768", "Boolean", "yes", "Double", "NaN").entrySet()) {
+                    methods.append("@GetMapping(\"/r").append(index).append("\") public java.util.concurrent.CompletionStage<String> r")
+                            .append(index++).append("(@").append(annotation).append("(value=\"n\", defaultValue=\"")
+                            .append(type.getValue()).append("\") ").append(type.getKey())
+                            .append(" n, @RequestParam(\"tag\") String tag) { return null; }\n");
+                }
+            }
+            Compilation output = compile("defaults" + mode,
+                    Map.of("dispatch/fixture/InvalidDefaults.java", controller("InvalidDefaults", methods.toString())), mode, false);
+            for (String annotation : List.of("RequestParam", "HeaderParam", "CookieValue")) {
+                for (String type : List.of("integer", "long", "short", "boolean", "double")) {
+                    String kind = type.equals("integer") ? "int" : type;
+                    assertTrue(output.diagnostics().contains("Invalid " + kind + " @" + annotation + " defaultValue:"),
+                            output.diagnostics());
+                }
+            }
+        }
+    }
+
+    @Test
+    @EnabledIfSystemProperty(named = "reactor.test.native-http", matches = "true")
+    void generatedRecordBindingsOnHyper() throws Exception {
+        String source = controller("GeneratedPost", """
+                public volatile int calls;
+                @PostMapping("/generated/{id}") public com.reactor.rust.http.RawResponse post(
+                        @RequestBody com.reactor.rust.bridge.ParameterReentryRequest request,
+                        @PathVariable("id") long id, @RequestParam("limit") int limit,
+                        @HeaderParam(value="X-Tenant", required=true) short tenant,
+                        @CookieValue(value="session", required=true) boolean session) {
+                    calls++;
+                    return com.reactor.rust.http.RawResponse.text(
+                            id + "|" + limit + "|" + tenant + "|" + session + "|" + request.name(),
+                            "text/plain; charset=utf-8");
+                }
+                """);
+        var output = compile("nativePost", Map.of("dispatch/fixture/GeneratedPost.java", source), "switch", true);
+        var container = BeanContainer.create();
+        var errors = ExceptionHandlerRegistry.create();
+        var registry = HandlerRegistry.create(errors);
+        try (var loader = output.loader()) {
+            var descriptor = (ApplicationDescriptor) loader.loadClass("com.reactor.generated.ReactorApplicationDescriptor")
+                    .getConstructor().newInstance();
+            descriptor.registerComponents(container, "dispatch");
+            assertEquals(1, descriptor.registerHandlers(container, registry, "dispatch"));
+            HandlerRegistry.activate(registry);
+            ExceptionHandlerRegistry.activate(errors);
+            NativeBridge.configureRuntimeFromProperties();
+            assertEquals(29, NativeBridge.nativeAbiVersion());
+            RouteScanner.scanAndRegister();
+            assertEquals(1, registry.descriptorsSnapshot().size());
+            assertTrue(registry.usesGeneratedInvoker(1));
+            int port = NativeBridge.startHttpServerAndGetPort(0);
+            try (var client = HttpClient.newHttpClient()) {
+                String payload = "{\"name\":\"\u0130stanbul\"}";
+                var response = generatedPost(client, port, "unused=yes&%6Cimit=-2147483648", "32767", payload);
+                assertEquals(200, response.statusCode());
+                assertEquals("text/plain; charset=utf-8", response.headers().firstValue("content-type").orElseThrow());
+                assertEquals("9223372036854775807|-2147483648|32767|true|\u0130stanbul", response.body());
+                assertEquals(400, generatedPost(client, port, "limit=7", "32767", "{\"name\":").statusCode());
+                assertEquals(400, generatedPost(client, port, "unused=yes", "32767", payload).statusCode());
+                assertEquals(400, generatedPost(client, port, "limit=7", "32768", payload).statusCode());
+                assertEquals(200, generatedPost(client, port, "limit=7", "1", payload).statusCode());
+                Object bean = registry.getHandlers().getFirst();
+                assertEquals(2, bean.getClass().getField("calls").getInt(bean));
+            } finally {
+                assertTrue(NativeBridge.stopHttpServer());
+            }
+        } finally {
+            ExceptionHandlerRegistry.deactivate(errors);
+            HandlerRegistry.deactivate(registry);
+            container.shutdown();
+        }
+    }
+
+    private static HttpResponse<String> generatedPost(HttpClient client, int port, String query,
+                                                       String tenant, String payload) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/generated/9223372036854775807?" + query))
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
+                .header("X-Tenant", tenant)
+                .header("X-Unused", "discard")
+                .header("Cookie", "session=true")
+                .POST(HttpRequest.BodyPublishers.ofString(payload))
+                .build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    void actualGeneratedAndExactCompiledBindingsMatchAcrossSourcesAndBoundaries() throws Throwable {
+        String source = controller("Bindings", """
+                public enum State { ACTIVE, PAUSED }
+                public int calls;
+                @GetMapping("/mixed/{n}") public String mixed(
+                        @PathVariable("n") long path,
+                        @RequestParam(value="n", defaultValue="7") int query,
+                        @HeaderParam(value="n", defaultValue="2") short header,
+                        @CookieValue(value="n", defaultValue="false") boolean cookie,
+                        @RequestParam(value="ratio", defaultValue="1.5") double ratio,
+                        @RequestParam(value="state", defaultValue="ACTIVE") State state) {
+                    calls++; return path + "|" + query + "|" + header + "|" + cookie + "|" + ratio + "|" + state;
+                }
+                @GetMapping("/optional") public String optional(
+                        @RequestParam(value="n", required=false) Integer query,
+                        @HeaderParam("n") Long header, @CookieValue("n") Short cookie) {
+                    calls++; return query + "|" + header + "|" + cookie;
+                }
+                @GetMapping("/required") public String required(@HeaderParam(value="n", required=true) int header,
+                        @CookieValue(value="n", required=true) boolean cookie) { calls++; return header + "|" + cookie; }
+                @GetMapping("/async") public java.util.concurrent.CompletionStage<String> async(
+                        @RequestParam(value="n", defaultValue="17") int query,
+                        @HeaderParam(value="flag", defaultValue="true") boolean header,
+                        @CookieValue(value="step", defaultValue="3") short cookie) {
+                    calls++; return java.util.concurrent.CompletableFuture.completedFuture(query + "|" + header + "|" + cookie);
+                }
+                """);
+        for (String mode : List.of("legacy", "switch")) {
+            Compilation output = compile("bindings" + mode, Map.of("dispatch/fixture/Bindings.java", source), mode, true);
+            System.out.println("P07_BINDINGS_GENERATED " + mode + " " + fingerprints(output.generated()));
+            System.out.println("P07_BINDINGS_CLASSES " + mode + " " + fingerprints(output.classes()));
+            try (var fixture = fixture(output, "Bindings")) {
+                Class<?> state = fixture.loader().loadClass("dispatch.fixture.Bindings$State");
+                var method = fixture.owner().getMethod("mixed", long.class, int.class, short.class,
+                        boolean.class, double.class, state);
+                var metadata = MethodMetadata.getOrCreate(method, Void.class, String.class);
+                var handle = MethodHandles.lookup().unreflect(method).bindTo(fixture.bean());
+                var exact = CompiledRouteInvoker.compile(handle, metadata, fixture.bean(), null);
+                var generated = CompiledRouteInvoker.compile(handle, metadata, fixture.bean(), GeneratedRouteInvokers.find(method));
+                assertFalse(exact.usesGeneratedInvoker());
+                assertTrue(generated.usesGeneratedInvoker());
+                var path = new com.reactor.rust.util.RequestValueMap();
+                var query = new com.reactor.rust.util.RequestValueMap();
+                var headers = new com.reactor.rust.util.RequestValueMap();
+                path.put("n", Long.toString(Long.MAX_VALUE));
+                query.put("n", Integer.toString(Integer.MIN_VALUE));
+                query.put("state", "pAuSeD");
+                headers.put("n", Short.toString(Short.MIN_VALUE));
+                headers.put("cookie", "other=x; n=TrUe");
+                String expected = Long.MAX_VALUE + "|" + Integer.MIN_VALUE + "|" + Short.MIN_VALUE + "|true|1.5|PAUSED";
+                for (var plan : List.of(exact, generated)) {
+                    assertEquals(expected, plan.invoke(new byte[0], path, query, headers));
+                    assertEquals(expected, plan.invokeDirect(ByteBuffer.allocateDirect(0), 0, path, query, headers));
+                    query.put("n", "2147483648");
+                    assertThrows(com.reactor.rust.exception.BadRequestException.class,
+                            () -> plan.invoke(new byte[0], path, query, headers));
+                    query.put("n", Integer.toString(Integer.MIN_VALUE));
+                }
+                record Case(String method, String path, String query, String headers, int status, String result) {}
+                var cases = List.of(
+                        new Case("mixed", "n=9223372036854775807", "", "", 200,
+                                "9223372036854775807|7|2|false|1.5|ACTIVE"),
+                        new Case("mixed", "n=-9223372036854775808", "n=2147483647&ratio=-2.5&state=paused",
+                                "N: 32767\nCookie: n=TRUE", 200, "-9223372036854775808|2147483647|32767|true|-2.5|PAUSED"),
+                        new Case("optional", "", "", "", 200, "null|null|null"),
+                        new Case("optional", "", "n=42", "N: 9223372036854775807\nCookie: n=-32768", 200,
+                                "42|9223372036854775807|-32768"),
+                        new Case("required", "", "", "N: 4\nCookie: n=false", 200, "4|false"),
+                        new Case("mixed", "", "n=4", "", 400, null),
+                        new Case("mixed", "n=1", "n=", "", 400, null),
+                        new Case("mixed", "n=1", "n=2147483648", "", 400, null),
+                        new Case("mixed", "n=9223372036854775808", "", "", 400, null),
+                        new Case("mixed", "n=1", "", "N: 32768", 400, null),
+                        new Case("mixed", "n=1", "", "Cookie: n=yes", 400, null),
+                        new Case("mixed", "n=1", "ratio=wrong", "", 400, null),
+                        new Case("mixed", "n=1", "state=unknown", "", 400, null),
+                        new Case("required", "", "", "Cookie: n=true", 400, null),
+                        new Case("required", "", "", "N: 4", 400, null));
+                for (var item : cases) {
+                    int id = fixture.ids().get(item.method());
+                    assertTrue(fixture.handlers().usesGeneratedInvoker(id));
+                    for (boolean direct : new boolean[]{false, true}) {
+                        int before = fixture.owner().getField("calls").getInt(fixture.bean());
+                        ByteBuffer out = ByteBuffer.allocate(2048);
+                        if (direct) fixture.handlers().invokeBufferedDirect(id, out, 0, ByteBuffer.allocateDirect(0), 0,
+                                item.path(), item.query(), item.headers());
+                        else fixture.handlers().invokeBuffered(id, out, 0, new byte[0], item.path(), item.query(), item.headers());
+                        assertEquals(item.status(), out.getShort(8) & 0xffff, mode + " " + item);
+                        assertEquals(before + (item.status() == 200 ? 1 : 0), fixture.owner().getField("calls").getInt(fixture.bean()));
+                        if (item.result() != null) assertEquals('"' + item.result() + '"', frameBody(out));
+                    }
+                }
+                ByteBuffer async = ByteBuffer.wrap(fixture.handlers().invokeAsync(fixture.ids().get("async"),
+                        new byte[0], "", "", "").join());
+                assertEquals(200, async.getShort(8) & 0xffff);
+                assertEquals("\"17|true|3\"", frameBody(async));
+                ByteBuffer invalid = ByteBuffer.wrap(fixture.handlers().invokeAsync(fixture.ids().get("async"),
+                        new byte[0], "", "n=bad", "").join());
+                assertEquals(400, invalid.getShort(8) & 0xffff);
+            }
+        }
     }
 
     private static String controller(String name, String methods) {

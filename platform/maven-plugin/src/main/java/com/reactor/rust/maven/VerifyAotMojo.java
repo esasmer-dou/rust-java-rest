@@ -1,7 +1,6 @@
 package com.reactor.rust.maven;
 
 import org.apache.maven.plugin.AbstractMojo;
-import org.apache.maven.artifact.Artifact;
 import org.apache.maven.plugin.MojoExecutionException;
 import org.apache.maven.plugins.annotations.LifecyclePhase;
 import org.apache.maven.plugins.annotations.Mojo;
@@ -40,7 +39,8 @@ public final class VerifyAotMojo extends AbstractMojo {
 
     @Override
     public void execute() throws MojoExecutionException {
-        if (skip || "pom".equals(project.getPackaging()) || !hasRestRuntime()) return;
+        if (skip || "pom".equals(project.getPackaging())
+                || !ReactorDoctorMojo.hasRestRuntime(project.getArtifacts())) return;
         Path classes = outputDirectory.toPath();
         for (String resource : REQUIRED) {
             Path file = classes.resolve(resource);
@@ -53,15 +53,6 @@ public final class VerifyAotMojo extends AbstractMojo {
         if (requireRoutes) require(classes, "META-INF/reactor/routes.idx");
         if (requireOpenApi) require(classes, "META-INF/reactor/openapi.json");
         getLog().info("Rust-Java AOT metadata verified in " + classes);
-    }
-
-    private boolean hasRestRuntime() {
-        for (Artifact artifact : project.getArtifacts()) {
-            if ("com.reactor".equals(artifact.getGroupId())
-                    && "rust-java-rest".equals(artifact.getArtifactId())
-                    && artifact.getClassifier() == null) return true;
-        }
-        return false;
     }
 
     private static void require(Path classes, String resource) throws MojoExecutionException {

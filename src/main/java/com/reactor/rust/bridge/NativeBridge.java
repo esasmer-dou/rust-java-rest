@@ -262,13 +262,15 @@ public class NativeBridge {
     private static native void completeAsyncNativeHandle(long requestId, int nativeId, int status);
 
     private static final class NativeHandleCompletion {
-        static final boolean SUPPORTED = supported();
+        static final int VERSION = version();
+        static final boolean SUPPORTED = VERSION >= 1;
+        static final boolean PRESERVES_STATUS = VERSION >= 2;
 
-        private static boolean supported() {
+        private static int version() {
             try {
-                return nativeAsyncHandleCompletionVersion() == 1;
+                return nativeAsyncHandleCompletionVersion();
             } catch (UnsatisfiedLinkError olderAbi29) {
-                return false;
+                return 0;
             }
         }
     }
@@ -304,6 +306,16 @@ public class NativeBridge {
     );
 
     public static native int writeHeavyJsonRust(ByteBuffer outBuffer, int offset, int itemCount, long timestamp);
+
+    /** Optional flat JSON capability; additive to REST ABI 29. */
+    public static native int nativeJsonPlanVersion();
+
+    public static native int nativeRegisterJsonPlan(ByteBuffer schema, int length);
+
+    /** Borrowed buffers only. Negative result is the required body size, never an error code. */
+    public static native int nativeWriteJsonPlan(
+            int planId, ByteBuffer packet, int packetLength,
+            ByteBuffer output, int offset, int outputLimit);
 
     // ======================
     // WEBSOCKET NATIVE METHODS
@@ -441,6 +453,26 @@ public class NativeBridge {
     }
 
     public static native void registerRoutes(List<RouteDef> routes);
+
+    private static native int nativeScopedDtoDecodeVersion();
+
+    private static native void nativeRegisterScopedDtoDecode(int handlerId);
+
+    private static final class ScopedDtoDecodeSupport {
+        static final int VERSION = version();
+        private static int version() {
+            try { return nativeScopedDtoDecodeVersion(); }
+            catch (UnsatisfiedLinkError unavailable) { return 0; }
+        }
+    }
+
+    public static boolean supportsScopedDtoDecode() {
+        return ScopedDtoDecodeSupport.VERSION >= 1;
+    }
+
+    static void registerScopedDtoDecode(int handlerId) {
+        nativeRegisterScopedDtoDecode(handlerId);
+    }
 
     public static long staticFileInlineMaxBytes() {
         return Math.max(0L, PropertiesLoader.getLong(
@@ -999,6 +1031,21 @@ public class NativeBridge {
         return startAsyncQueryIntHandler(handlerId, requestId, queryInt);
     }
 
+    /** Native input is valid only through this initial synchronous callback, never through the future. */
+    public static boolean handleRustAsyncScopedDtoRequest(
+            int handlerId, long requestId, ByteBuffer body, int length,
+            String pathParams, String queryString, String headers) {
+        try {
+            HandlerRegistry.getInstance().dispatchAsyncFrameScopedDto(handlerId, requestId,
+                    body, length, pathParams, queryString, headers, AsyncCompletionHolder.COMPLETIONS);
+            return true;
+        } catch (Throwable failure) {
+            throwIfFatal(failure);
+            completeAsyncHandler(requestId, (HandlerRegistry.AsyncResponseFrame) null, failure);
+            return true;
+        }
+    }
+
     private static boolean startAsyncHandler(
             int handlerId,
             long requestId,
@@ -1008,8 +1055,8 @@ public class NativeBridge {
             String headers
     ) {
         try {
-            AsyncCompletionHolder.COMPLETIONS.observe(requestId, HandlerRegistry.getInstance()
-                    .invokeAsyncFrame(handlerId, inBytes, pathParams, queryString, headers));
+            HandlerRegistry.getInstance().dispatchAsyncFrame(handlerId, requestId,
+                    inBytes, pathParams, queryString, headers, AsyncCompletionHolder.COMPLETIONS);
             return true;
         } catch (Throwable e) {
             throwIfFatal(e);
@@ -1024,8 +1071,8 @@ public class NativeBridge {
             int queryInt
     ) {
         try {
-            AsyncCompletionHolder.COMPLETIONS.observe(requestId, HandlerRegistry.getInstance()
-                    .invokeAsyncFrameQueryInt(handlerId, queryInt));
+            HandlerRegistry.getInstance().dispatchAsyncFrameQueryInt(handlerId, requestId,
+                    queryInt, AsyncCompletionHolder.COMPLETIONS);
             return true;
         } catch (Throwable e) {
             throwIfFatal(e);
@@ -1049,13 +1096,13 @@ public class NativeBridge {
             return;
         }
         try {
-            if (frame.nativeId() > 0 && NativeHandleCompletion.SUPPORTED) {
+            if (frame.nativeId() > 0 && NativeHandleCompletion.SUPPORTED
+                    && (frame.nativeStatus() != 0 || NativeHandleCompletion.PRESERVES_STATUS)) {
                 completeAsyncNativeHandle(requestId, frame.nativeId(), frame.nativeStatus());
                 return;
             }
-            ByteBuffer responseFrame = frame.buffer();
-            if (responseFrame.isDirect()) {
-                completeAsyncResponseBuffer(requestId, responseFrame, frame.length());
+            if (frame.isDirect()) {
+                completeAsyncResponseBuffer(requestId, frame.buffer(), frame.length());
             } else {
                 completeAsyncResponse(requestId, frame.toByteArray());
             }

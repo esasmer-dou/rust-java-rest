@@ -24,6 +24,15 @@ generic olmayan sınıf; public, static olmayan, generic olmayan metotlar ve dı
 tipleri/generic argümanları dahil public erişilebilir parametre tipleri.
 Normal parametrelerde desteklenen istek binding'lerinden tam biri bulunmalıdır.
 
+Path, query ve header değerleri aynı adı kullansalar da birbirinden bağımsızdır.
+`/orders/7?id=9` isteğinde `@PathVariable("id")`, `7`; `@RequestParam("id")`, `9`
+değerini alır. Bu değerler eksik `@HeaderParam("id")` yerine geçmez. Zorunlu
+parametre eksikse hata döner. Query için tanımlanan varsayılanın yerine path
+değeri kullanılmaz. Header, `required = true` verilmedikçe isteğe bağlıdır.
+Varsayılanı olmayan eksik String header, `null` olur. Aynı kurallar async ve
+direct-buffer handler'larında da geçerlidir. Annotation veya handler imzasını
+değiştirmeniz gerekmez.
+
 `auto` modunda package-private sahipler, metotlar, parametre tipleri ve hata
 handler'ları mevcut paket-yerel generated factory'lerini korur. Package-private
 `@Bean` dönüş tipleri de buna dahildir. Kayıt, koşullar ve yaşam döngüsü taşınmaz;
@@ -44,6 +53,79 @@ metodunun içindedir; başka dispatcher'a yönlendiren bir ara metot yoktur.
 direct-buffer/scalar yolları değişmez; `@DirectQueryInt` / `@DirectPathInt`
 runtime-direct MethodHandle çağrıları da korunur. Adapter üretilmesi bu çağrıları
 başka yola taşımaz. Framework buffer'ını ödünç alan async handler'lar desteklenmez.
+
+## Eksik Değerler Ve Tipli Varsayılanlar
+
+Güncel kaynakta derleyici, query, header ve cookie varsayılanlarını çok
+parametreli ve async metotlarda da kontrol eder. Kontrol her HTTP isteğinde
+değil, derleme sırasında yapılır. İsteğe bağlı primitive parametre için bir
+varsayılan verin. Eksik değeri `null` olarak almak istiyorsanız boxed tip kullanın:
+
+```java
+@GetMapping("/orders")
+public String orders(
+        @RequestParam(value = "page", defaultValue = "1") int page,
+        @HeaderParam("X-Tenant-Id") Long tenant,
+        @CookieValue(value = "preview", defaultValue = "false") boolean preview) {
+    return "page=" + page + ", tenant=" + tenant + ", preview=" + preview;
+}
+```
+
+Hiç değer gönderilmezse örnek sırasıyla `1`, `null` ve `false` alır.
+Primitive `int` için `required=false` yazıp varsayılan vermemek derleme hatasıdır.
+Bu durumda `Integer` kullanın veya varsayılan ekleyin. Sayı sınırını aşan ya da
+sayıya çevrilemeyen varsayılanlar da derleme hatasıdır. Boolean varsayılanı
+`true` veya `false` olmalıdır. `double` varsayılanı sonlu sayı olmalıdır.
+Kurallar hem `legacy` hem `switch` üretiminde geçerlidir. İstekte açıkça boş
+veya hatalı sayı gönderilirse varsayılan kullanılmaz; metot çalışmadan 400 döner.
+
+## Yalnız Gereken İstek Alanlarını Aktarma
+
+Güncel kaynak, annotation'lı metodun kullandığı query ve header alanlarını JNI
+geçişinden önce Rust'ta seçebilir. Değerleri Java bağlar ve doğrular. İş kodunuz
+Java'da kalır. Yeni annotation, executor, istek önbelleği veya native ABI gerekmez.
+
+Seçici aktarım **varsayılan olarak açıktır** (28.11.2026 eşli ölçüm: 16 bağlantıda
+RPS +%2,3, 64 bağlantıda nötr, yanıtlar birebir aynı). Aynı kaynaktan derlenmiş Java ve
+native runtime gerekir. Tam aktarıma dönmek için kapatıp yeniden başlatın:
+
+```sh
+java -Dreactor.rust.request-metadata.selective-enabled=false -jar application.jar
+```
+
+Aynı anahtarı `rust-spring.properties` içinde de kullanabilirsiniz. Ayar yalnız rota
+kaydında okunur; her istekte property aranmaz.
+
+Yukarıdaki `/orders` örneği `page`, `X-Tenant-Id` ve `Cookie` başlığını kullanır.
+Metodun kullanmadığı düz query anahtarını veya başlığı Java String'ine kopyalamak
+gerekmez. Cookie başlığı bütün olarak korunur; cookie değerleri yeniden yazılmaz.
+Bu yol, istemcinin kullanılmayan büyük alanlar gönderdiği durumlar için uygundur.
+Java payload'ını, değer dönüşümünü veya primitive boxing maliyetini kaldırmaz.
+
+| Rota veya girdi | Davranış |
+| --- | --- |
+| Alanları belli annotation'lı metot | Tanımlanan query anahtarları ve başlıklar seçilir. |
+| Request guard, ham handler veya tüm alanları kullanan eski handler | Mevcut API'nin ihtiyaç duyduğu alanlar tam aktarılır. Guard, metotta tanımlanmamış query ve başlıkları da okuyabilir. |
+| Anahtarında yüzde kodlaması veya `+` olan query | Ham anahtar-değer çifti korunur. Çözümleme ve doğrulama Java'nın mevcut kurallarını kullanır. |
+| Tekrarlanan anahtar, boş değer veya eksik zorunlu değer | Son query değerini kullanma ve HTTP 400 doğrulaması dahil mevcut kurallar korunur. |
+| Eksik veya sınırı aşan başlangıç planı | İstek kırpılmaz; ilgili kaynağın alanları tam aktarılır. |
+
+Seçim planı, rota kaydedilirken bir kez oluşturulur. Her kaynak için en fazla
+64 alan adı ve toplam 8.192 byte alan adı tutulur. Bunlar HTTP istek boyutunu
+değil, başlangıç planını sınırlar. Eski native dosya yeni Java ipuçlarını kullanmaz.
+Yeni native dosya da eski rota tanımında ipucu yoksa tam aktarımı korur.
+Yeni yolu denemek için aynı kaynaktan derlenmiş runtime gerekir. Bu önizleme için
+paketlenmiş DLL/SO dosyaları ve yayımlanmış sürümler henüz güncellenmedi.
+
+Bu adım yeni bir çoklu primitive slot ABI'si getirmez. Her iş yükünde RPS veya RSS
+kazancı vaat etmez. Mevcut direct primitive yolları ve Java metot API'si korunur.
+
+Belleği karşılaştırırken başlangıcı ve ısınmayı da ölçün. Yalnız kararlı trafik
+değerine bakmayın. OpenJ9, sık çağrılan Java metodunu derlerken geçici native
+bellek kullanabilir. Java'ya daha az veri aktarmak, tepe RSS'in de düşeceğini
+garanti etmez. Tepe RSS ve p99'u birlikte kontrol edin. Kendi endpoint'inizde
+gerileme varsa önizlemeyi kapalı tutun. Bu özellik için JIT'i kapatmanız gerekmez;
+JIT'i kapatmak önerilmez.
 
 ## Maven Kullanımı
 

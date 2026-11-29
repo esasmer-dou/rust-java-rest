@@ -22,6 +22,9 @@ records. A large file should be `FileResponse`. A hot read-heavy JSON endpoint m
 
 ## Measurement Discipline
 
+For a new paired performance study, see [Performance Measurement](docs/performance-measurement.md)
+([Turkish](docs/performance-measurement.tr.md)) for the run plan, metric definitions, and decision rules.
+
 Before comparing latency or RSS, decide what you are measuring:
 
 | Question | Correct benchmark shape | Avoid |

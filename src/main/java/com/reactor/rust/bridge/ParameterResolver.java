@@ -4,7 +4,6 @@ import com.reactor.rust.annotations.*;
 import com.reactor.rust.exception.BadRequestException;
 import com.reactor.rust.exception.ValidationException;
 import com.reactor.rust.http.ResponseEntity;
-import com.reactor.rust.json.DslJsonService;
 import com.reactor.rust.util.FastMap;
 import com.reactor.rust.util.PooledMaps;
 import com.reactor.rust.validation.DTOValidator;
@@ -137,12 +136,11 @@ public final class ParameterResolver {
             String name = requestParam.value();
             String value = queryParams.get(name);
 
+            if (value == null && !requestParam.defaultValue().isEmpty()) {
+                value = requestParam.defaultValue();
+            }
             if (value == null && requestParam.required()) {
                 throw new BadRequestException("Query parameter '" + name + "' is required");
-            }
-
-            if (value == null) {
-                value = requestParam.defaultValue();
             }
 
             return convertType(value, param.getType());
@@ -155,12 +153,11 @@ public final class ParameterResolver {
             String name = headerParam.value().toLowerCase(java.util.Locale.ROOT);
             String value = headers.get(name);
 
+            if (value == null && !headerParam.defaultValue().isEmpty()) {
+                value = headerParam.defaultValue();
+            }
             if (value == null && headerParam.required()) {
                 throw new BadRequestException("Header '" + name + "' is required");
-            }
-
-            if (value == null) {
-                value = headerParam.defaultValue();
             }
 
             return convertType(value, param.getType());
@@ -169,14 +166,10 @@ public final class ParameterResolver {
         // @RequestBody
         RequestBody requestBody = param.getAnnotation(RequestBody.class);
         if (requestBody != null) {
-            if (body == null || body.length == 0) {
-                if (requestBody.required()) {
-                    throw new BadRequestException("Request body is required");
-                }
-                return null;
-            }
-
-            Object parsed = DslJsonService.parse(body, param.getType());
+            RequestBodyBinding.validateOptions(param.getType(), requestBody.maxRetainedBytes());
+            Object parsed = RequestBodyBinding.resolve(
+                    body, param.getType(), requestBody.required(), requestBody.maxRetainedBytes());
+            if (parsed == null) return null;
 
             // @Valid - trigger validation
             if (param.isAnnotationPresent(Valid.class)) {
@@ -195,12 +188,11 @@ public final class ParameterResolver {
             String name = cookieValue.value();
             String value = cookies.get(name);
 
+            if (value == null && !cookieValue.defaultValue().isEmpty()) {
+                value = cookieValue.defaultValue();
+            }
             if (value == null && cookieValue.required()) {
                 throw new BadRequestException("Cookie '" + name + "' is required");
-            }
-
-            if (value == null) {
-                value = cookieValue.defaultValue();
             }
 
             return convertType(value, param.getType());

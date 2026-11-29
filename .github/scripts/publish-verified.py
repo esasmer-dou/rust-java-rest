@@ -67,10 +67,26 @@ def verify_native_jars(root, checkout, manifest):
     names = [artifact['primary'], runtime[0]]
     if any(name not in manifest['files'] for name in names):
         raise ValueError('Native JAR without a recorded checksum')
+    candidates = [item['file'] for item in artifact.get('attached', []) if item['classifier'] == 'rest-redis']
+    if len(candidates) > 1:
+        raise ValueError('At most one REST rest-redis JAR may be attached')
+    if candidates:
+        candidate = candidates[0]
+        if candidate not in manifest['files']:
+            raise ValueError('REST rest-redis JAR without a recorded checksum')
+        downloads = artifact.get('downloads')
+        if not isinstance(downloads, list) or not any(
+                isinstance(item, dict) and item.get('file') == candidate for item in downloads):
+            raise ValueError('REST rest-redis JAR is missing from downloads')
+        candidate_jar = checked(root, candidate)
+        candidate_contract = checked(checkout, 'scripts/native-provenance-rest-redis.properties')
     source = checked(checkout, 'src/main/java/com/reactor/rust/codegen/PackagedNativeProvenanceVerifier.java')
     contract = checked(checkout, 'scripts/native-provenance-gate.properties')
     subprocess.run(['java', str(source), str(contract), *(str(checked(root, name)) for name in names)],
                    cwd=checkout, check=True)
+    if candidates:
+        subprocess.run(['java', str(source), str(candidate_contract), str(candidate_jar)],
+                       cwd=checkout, check=True, timeout=120)
 
 
 def download(url, actor, token):

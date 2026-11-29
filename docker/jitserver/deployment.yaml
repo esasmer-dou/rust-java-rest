@@ -1,0 +1,87 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perf-jitserver
+  labels:
+    app.kubernetes.io/name: perf-jitserver
+    app.kubernetes.io/part-of: rust-java-performance
+    app.kubernetes.io/managed-by: rust-java-jitserver
+spec:
+  replicas: 0
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: perf-jitserver
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: perf-jitserver
+        app.kubernetes.io/part-of: rust-java-performance
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      nodeSelector:
+        kubernetes.io/hostname: ema-k8s-worker-02
+      imagePullSecrets:
+        - name: perf-registry-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: jitserver
+          # Clients must use this exact image digest too, not only Java 21.
+          image: 10.21.21.119/rust-java-perf-20261023/phase65-tests@sha256:8f260bb402bb46ee665654d36caf52e326dbc74fc2df261ef716cb5c9ba7bcf0
+          command:
+            - /bin/bash
+            - -ec
+            - |
+              unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS
+              test -x "$JAVA_HOME/bin/jitserver"
+              "$JAVA_HOME/bin/java" -version
+              exec "$JAVA_HOME/bin/jitserver" -Xms16m -Xmx64m -XcompilationThreads2 \
+                -XX:ActiveProcessorCount=1 -XX:JITServerPort=38400 \
+                -XX:+JITServerLogConnections -XX:+JITServerMetrics \
+                -XX:JITServerMetricsPort=38401 -XX:-JITServerUseAOTCache \
+                -XX:+JITServerShareROMClasses \
+                -Xjit:oldAge=300000,oldAgeUnderLowMemory=60000
+          env:
+            - name: HOME
+              value: /tmp
+          ports:
+            - name: jit
+              containerPort: 38400
+            - name: metrics
+              containerPort: 38401
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 768Mi
+          startupProbe:
+            tcpSocket:
+              port: jit
+            periodSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket:
+              port: jit
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi

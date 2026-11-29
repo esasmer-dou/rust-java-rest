@@ -96,7 +96,7 @@ runtime dependencies.
 | `ReactorStartupProcessor` | Generates component factories, routes, conditions, config binding, clients, and indexes |
 | `DirectJsonWriterProcessor` | Generates direct writers for supported response records |
 | `reactor:doctor` | Detects common dependency and configuration mistakes |
-| `reactor:verify-aot` | Verifies the generated startup and route surface |
+| `reactor:verify-aot` | Checks generated startup metadata for the default REST runtime, `core-runtime`, and `rest-redis`. Set `reactor.aot.requireRoutes=true` to also require the route index. |
 | `reactor:verify-native-abi` | Verifies the Java/native contract before packaging |
 
 Generated files are build output. Do not commit or hand-edit them.

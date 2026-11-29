@@ -57,3 +57,25 @@ test-output/
 
 # Hosted compatibility artifacts
 /compatibility-evidence/
+
+# Local workspace output and maintainer-only tools
+/.tmp/
+/artifacts/
+/benchmarks/
+/scripts/*
+!/scripts/release-gate/
+/scripts/release-gate/*
+!/scripts/guard-release-version-rewrites.ps1
+!/scripts/review-release-version-claims.ps1
+!/scripts/native-provenance-gate.properties
+!/scripts/verify-linux-native-compatibility.sh
+!/scripts/new-reactor-project.ps1
+!/scripts/new-reactor-project.sh
+!/scripts/sync-native-artifacts.ps1
+!/scripts/write-native-provenance.ps1
+!/scripts/release-gate/Add-ConsumerCohorts.ps1
+!/scripts/release-gate/Assert-Comparison.ps1
+!/scripts/release-gate/Invoke-FrozenComparison.ps1
+!/scripts/release-gate/Test-Comparison.ps1
+!/scripts/release-gate/Test-ConsumerCohorts.ps1
+/platform/ffm-fast/packaging/README*.md

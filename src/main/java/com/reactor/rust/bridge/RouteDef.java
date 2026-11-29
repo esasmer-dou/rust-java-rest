@@ -54,6 +54,15 @@ public class RouteDef {
     public final int jniAdmissionMaxPending;
     public final int jniAdmissionQueueTimeoutMs;
 
+    // Startup-only hints. Null preserves full metadata for raw handlers and older callers.
+    private String[] selectedQueryNames;
+    private String[] selectedHeaderNames;
+
+    void selectRequestMetadata(MethodMetadata metadata, boolean fullQuery, boolean fullHeaders) {
+        selectedQueryNames = fullQuery || !metadata.needsQueryParams ? null : metadata.queryParamNames.clone();
+        selectedHeaderNames = fullHeaders || !metadata.needsHeaders ? null : metadata.headerNames.clone();
+    }
+
     public RouteDef(String httpMethod,
                     String path,
                     int handlerId,

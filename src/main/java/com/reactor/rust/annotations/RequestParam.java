@@ -26,13 +26,17 @@ public @interface RequestParam {
 
     /**
      * Whether the parameter is required.
-     * If true and parameter is missing, throws BadRequestException.
+     * If true and the parameter is missing without a non-empty default,
+     * throws BadRequestException.
+     * Optional primitive parameters need a non-empty defaultValue. Use a boxed
+     * type such as Integer to receive null when no value is supplied.
      */
     boolean required() default true;
 
     /**
      * Default value if parameter is not provided.
-     * Ignored if required is true.
+     * A non-empty default satisfies the required check. An explicitly empty
+     * request value is not replaced by the default.
      */
     String defaultValue() default "";
 }

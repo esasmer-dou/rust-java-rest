@@ -21,9 +21,22 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ReactorHttpClientRuntimeTest {
+    @Test
+    void byteArrayDecoderIsStatelessSharedAndPreservesPayloadIdentity() {
+        var decoder = ReactorHttpClientRuntime.Request.responseDecoder(byte[].class);
+        assertSame(decoder, ReactorHttpClientRuntime.Request.responseDecoder(byte[].class));
+        byte[] binary = {0, (byte) 0xff, 31};
+        byte[] empty = {};
+        assertSame(binary, decoder.decode(binary));
+        assertSame(empty, decoder.decode(empty));
+        assertEquals("plain", ReactorHttpClientRuntime.Request.responseDecoder(String.class)
+                .decode("plain".getBytes(StandardCharsets.UTF_8)));
+    }
+
     private static final List<String> KEYS = List.of(
             "test.http.base-url",
             "reactor.http-client.threads",

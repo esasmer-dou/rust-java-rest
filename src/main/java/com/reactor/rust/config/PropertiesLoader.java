@@ -274,6 +274,11 @@ public final class PropertiesLoader {
         return System.getProperty(key) != null || System.getenv(toEnvKey(key)) != null;
     }
 
+    /** User-supplied value, excluding bundled defaults and runtime profile presets. */
+    public static boolean hasExplicitValue(String key) {
+        return hasExternalOverride(key) || explicitPropertyKeys.contains(key);
+    }
+
     public static void setProfileValue(String key, String value) {
         if (!hasExternalOverride(key) && !explicitPropertyKeys.contains(key)) {
             properties.setProperty(key, value);

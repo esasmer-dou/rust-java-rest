@@ -24,6 +24,14 @@ concrete, non-generic class with public, non-static, non-generic methods and
 publicly accessible parameter types, including enclosing types and generic
 arguments. Ordinary parameters need exactly one supported request binding.
 
+Path, query and header values stay independent, even when names match.
+For `/orders/7?id=9`, `@PathVariable("id")` reads `7` and `@RequestParam("id")`
+reads `9`. Neither can supply a missing `@HeaderParam("id")`. A missing required
+parameter remains an error; a query default does not use a path value instead.
+Headers remain optional unless `required = true` is set. An absent String header
+without a default binds to `null`. These rules also apply to async and direct-buffer
+handlers. No annotation or handler-signature change is required.
+
 In `auto`, package-private owners, methods, parameter types and exception handlers
 keep their existing package-local generated factories. This includes
 package-private `@Bean` return types. Registration, conditions and lifecycle stay
@@ -44,6 +52,79 @@ also contain their own switches. Existing binding and direct-buffer/scalar paths
 are unchanged, including `@DirectQueryInt` / `@DirectPathInt` runtime-direct
 MethodHandle invocation. Generating an adapter does not reroute those calls.
 Async handlers borrowing framework buffers remain unsupported.
+
+## Missing Values And Typed Defaults
+
+In the current source, the processor also checks query, header and cookie
+defaults in multi-parameter and async handlers. The checks run at build time,
+not for each HTTP request. Use a default when an optional primitive needs a
+value. Use its boxed type when absence should remain `null`:
+
+```java
+@GetMapping("/orders")
+public String orders(
+        @RequestParam(value = "page", defaultValue = "1") int page,
+        @HeaderParam("X-Tenant-Id") Long tenant,
+        @CookieValue(value = "preview", defaultValue = "false") boolean preview) {
+    return "page=" + page + ", tenant=" + tenant + ", preview=" + preview;
+}
+```
+
+With no values supplied, the example receives `1`, `null` and `false`.
+`required=false` with primitive `int` and no default is a compilation error;
+use `Integer` or declare a default. Numeric overflow, malformed numeric
+defaults and boolean defaults other than `true`/`false` are also compilation
+errors. Declared `double` defaults must be finite. These rules apply to both
+`legacy` and `switch` generation. A supplied empty or malformed number is not
+replaced by the default; the request returns 400 before the handler runs.
+
+## Selective Request Metadata
+
+The current source can transfer only the query and header fields declared by an
+annotated handler. Rust selects the raw fields before crossing JNI. Java still
+binds and validates the values and runs your business logic. No new annotation,
+executor, request cache or native ABI is required.
+
+Selective transfer is **on by default** (paired measurement 2026-11-28: +2.3% RPS
+at 16 connections, neutral at 64, identical responses). It needs a matching Java/native
+runtime. To keep full metadata transfer, disable it and restart:
+
+```sh
+java -Dreactor.rust.request-metadata.selective-enabled=false -jar application.jar
+```
+
+The same key can be set in `rust-spring.properties`. The setting is read only during
+route registration; there is no per-request property lookup.
+
+For the `/orders` example above, the route needs `page`, `X-Tenant-Id` and the
+`Cookie` header. An unrelated plain query key or header need not be copied into
+Java strings. The complete Cookie header is retained; cookies are not rewritten.
+This is most useful when clients send large metadata that the handler never uses.
+It does not remove the Java payload, value conversion or primitive boxing costs.
+
+| Route or input | Behavior |
+| --- | --- |
+| Annotated handler with known bindings | Select its declared query keys and headers. |
+| Request guard, raw handler or legacy full-metadata handler | Keep the complete metadata needed by the existing API. Guards can read undeclared query keys and headers. |
+| Percent-encoded or `+`-encoded query key | Keep the raw pair. Java retains its existing decoding and validation rules. |
+| Repeated key, empty value or missing required value | Keep the existing binding rules, including the last query value and HTTP 400 validation. |
+| Missing or oversized startup selection plan | Keep full metadata for that source rather than truncate the request. |
+
+Selection plans are created once when routes are registered. Each source is
+bounded to 64 names and 8,192 bytes of names. These are plan bounds, not HTTP
+request-size limits. An older native runtime ignores the new Java hints; a newer
+runtime keeps full metadata when an older route definition lacks those hints.
+Use a matching rebuilt runtime to exercise the new path. Packaged DLL/SO files
+and released versions have not been updated for this source preview.
+
+This step does not introduce a new multi-primitive slot ABI or promise a universal
+RPS/RSS gain. The existing direct primitive paths and Java handler API remain intact.
+
+When comparing memory, include startup and warmup as well as steady traffic.
+OpenJ9 can temporarily use native memory while compiling a hot Java handler;
+a smaller Java payload does not guarantee a lower peak RSS. Check the process
+peak and p99 together. Keep the preview disabled if your endpoint regresses;
+disabling JIT is not required or recommended for this feature.
 
 ## Maven Usage
 

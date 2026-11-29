@@ -7,6 +7,8 @@ param(
     [string]$SourceRevision,
     [Parameter(Mandatory = $true)]
     [string]$CrateVersion,
+    [ValidateSet("full", "rest-redis")]
+    [string]$ArtifactVariant = "full",
     [int]$RestAbi = 29,
     [int]$DubboAbi = 7,
     [int]$RedisAbi = 6,
@@ -37,8 +39,16 @@ $platforms = @("windows-x64", "linux-x64", "linux-arm64", "macos-arm64") |
 if ($platforms.Count -eq 0 -or $platforms.Count -ne $BinaryNames.Count) {
     throw "Supply at least one supported platform binary name"
 }
+if ($ArtifactVariant -eq "rest-redis") {
+    if ($RestAbi -ne 29 -or $RedisAbi -ne 6 -or $DubboAbi -notin @(0, 7) -or $GlowrootAbi -notin @(0, 6)) {
+        throw "REST+Redis requires REST29/Redis6 and omitted Dubbo/Glowroot ABIs"
+    }
+    $DubboAbi = 0
+    $GlowrootAbi = 0
+}
 if ([string]::IsNullOrWhiteSpace($CrateVersion) -or $CrateVersion -match '[\r\n]' -or
-        $RestAbi -le 0 -or $DubboAbi -le 0 -or $RedisAbi -le 0 -or $GlowrootAbi -le 0) {
+        $RestAbi -le 0 -or $RedisAbi -le 0 -or
+        ($ArtifactVariant -eq "full" -and ($DubboAbi -le 0 -or $GlowrootAbi -le 0))) {
     throw "Crate version and positive ABI values are required"
 }
 $hashes = @{}
@@ -71,6 +81,10 @@ foreach ($platform in $platforms) {
         throw "Native build features are missing, ambiguous, or differ across platforms: $platform"
     }
     $features = $found[0]
+    if (($ArtifactVariant -eq "rest-redis" -and $features -ne "redis") -or
+            ($ArtifactVariant -eq "full" -and $features -eq "redis")) {
+        throw "Embedded features do not match the requested native artifact variant: $platform"
+    }
     $hashes[$platform] = $hash
 }
 
@@ -86,6 +100,7 @@ $common = @(
     "distribution.scope=current-source-compile-verified"
     "runtime.verified=false"
 )
+if ($ArtifactVariant -eq "rest-redis") { $common += "artifact.variant=rest-redis" }
 $platformLines = @{}
 foreach ($platform in $platforms) {
     $lines = @("$platform.sha256=$($hashes[$platform])")

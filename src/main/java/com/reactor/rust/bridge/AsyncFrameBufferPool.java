@@ -1,7 +1,6 @@
 package com.reactor.rust.bridge;
 
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.atomic.LongAdder;
 
@@ -14,9 +13,6 @@ import java.util.concurrent.atomic.LongAdder;
 final class AsyncFrameBufferPool {
 
     private final AtomicReferenceArray<ByteBuffer> buffers;
-    private final AtomicInteger retainedCount = new AtomicInteger();
-    private final AtomicInteger takeCursor = new AtomicInteger();
-    private final AtomicInteger returnCursor = new AtomicInteger();
     private final int configuredCapacity;
     private final int initialBufferBytes;
     private final int retainMaxBytes;
@@ -49,23 +45,22 @@ final class AsyncFrameBufferPool {
     }
 
     ByteBuffer acquire(int requiredCapacity) {
+        return acquire(requiredCapacity, false);
+    }
+
+    ByteBuffer acquire(int requiredCapacity, boolean requiresDirect) {
         validateRequiredCapacity(requiredCapacity);
+        boolean wantDirect = direct || requiresDirect;
         if (configuredCapacity > 0) {
-            ByteBuffer candidate = poll();
+            ByteBuffer candidate = poll(wantDirect, requiredCapacity);
             if (candidate != null) {
-                if (candidate.capacity() >= requiredCapacity) {
-                    hits.increment();
-                    candidate.clear();
-                    return candidate;
-                }
-                // Keep the useful small buffer. A large request must not evict the normal async working set.
-                if (!offer(candidate)) {
-                    dropped.increment();
-                }
+                hits.increment();
+                candidate.clear();
+                return candidate;
             }
         }
         misses.increment();
-        return allocate(normalizedCapacity(requiredCapacity));
+        return allocate(normalizedCapacity(requiredCapacity), wantDirect);
     }
 
     ByteBuffer grow(ByteBuffer current, int requiredCapacity) {
@@ -73,7 +68,7 @@ final class AsyncFrameBufferPool {
         int doubled = current.capacity() > frameMaxBytes / 2
                 ? frameMaxBytes
                 : current.capacity() * 2;
-        ByteBuffer replacement = acquire(Math.max(requiredCapacity, doubled));
+        ByteBuffer replacement = acquire(Math.max(requiredCapacity, doubled), current.isDirect());
         release(current);
         return replacement;
     }
@@ -83,7 +78,8 @@ final class AsyncFrameBufferPool {
             return;
         }
         buffer.clear();
-        if (configuredCapacity == 0 || buffer.capacity() > retainMaxBytes || !offer(buffer)) {
+        if (configuredCapacity == 0 || buffer.capacity() > retainMaxBytes
+                || (!offer(buffer) && !replaceOtherKind(buffer))) {
             dropped.increment();
             return;
         }
@@ -93,7 +89,7 @@ final class AsyncFrameBufferPool {
     Snapshot snapshot() {
         return new Snapshot(
                 configuredCapacity,
-                retainedCount.get(),
+                retainedBuffers(),
                 initialBufferBytes,
                 retainMaxBytes,
                 direct,
@@ -115,7 +111,16 @@ final class AsyncFrameBufferPool {
         for (int index = 0; index < buffers.length(); index++) {
             buffers.getAndSet(index, null);
         }
-        retainedCount.set(0);
+    }
+
+    private int retainedBuffers() {
+        int count = 0;
+        for (int index = 0; index < configuredCapacity; index++) {
+            if (buffers.get(index) != null) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private int normalizedCapacity(int requiredCapacity) {
@@ -132,17 +137,17 @@ final class AsyncFrameBufferPool {
         }
     }
 
-    private ByteBuffer allocate(int capacity) {
-        return direct ? ByteBuffer.allocateDirect(capacity) : ByteBuffer.allocate(capacity);
+    private ByteBuffer allocate(int capacity, boolean wantDirect) {
+        return wantDirect ? ByteBuffer.allocateDirect(capacity) : ByteBuffer.allocate(capacity);
     }
 
-    private ByteBuffer poll() {
-        int start = Math.floorMod(takeCursor.getAndIncrement(), configuredCapacity);
-        for (int offset = 0; offset < configuredCapacity; offset++) {
-            int index = (start + offset) % configuredCapacity;
-            ByteBuffer candidate = buffers.getAndSet(index, null);
-            if (candidate != null) {
-                retainedCount.decrementAndGet();
+    private ByteBuffer poll(boolean wantDirect, int requiredCapacity) {
+        // Reuse the compact working set without a contended cursor on every completion.
+        for (int index = 0; index < configuredCapacity; index++) {
+            ByteBuffer candidate = buffers.get(index);
+            if (candidate != null && candidate.isDirect() == wantDirect
+                    && candidate.capacity() >= requiredCapacity
+                    && buffers.compareAndSet(index, candidate, null)) {
                 return candidate;
             }
         }
@@ -150,11 +155,21 @@ final class AsyncFrameBufferPool {
     }
 
     private boolean offer(ByteBuffer buffer) {
-        int start = Math.floorMod(returnCursor.getAndIncrement(), configuredCapacity);
-        for (int offset = 0; offset < configuredCapacity; offset++) {
-            int index = (start + offset) % configuredCapacity;
-            if (buffers.compareAndSet(index, null, buffer)) {
-                retainedCount.incrementAndGet();
+        for (int index = 0; index < configuredCapacity; index++) {
+            if (buffers.get(index) == null && buffers.compareAndSet(index, null, buffer)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A heap-only warm pool must not force a new direct allocation on every native response.
+    private boolean replaceOtherKind(ByteBuffer buffer) {
+        for (int index = 0; index < configuredCapacity; index++) {
+            ByteBuffer previous = buffers.get(index);
+            if (previous != null && previous.isDirect() != buffer.isDirect()
+                    && buffers.compareAndSet(index, previous, buffer)) {
+                dropped.increment();
                 return true;
             }
         }

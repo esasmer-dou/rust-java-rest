@@ -5,7 +5,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
+import zipfile
 
 spec = importlib.util.spec_from_file_location('publisher', Path(__file__).with_name('publish-verified.py'))
 publisher = importlib.util.module_from_spec(spec)
@@ -14,6 +15,89 @@ checked, digest, validate = publisher.checked, publisher.digest, publisher.valid
 
 
 class ReleaseValidationTest(unittest.TestCase):
+    def prepare_candidate_gate(self, directory):
+        root = Path(directory).resolve()
+        checkout = root / 'checkout'
+        source = checkout / 'src/main/java/com/reactor/rust/codegen/PackagedNativeProvenanceVerifier.java'
+        contract = checkout / 'scripts/native-provenance-gate.properties'
+        candidate_contract = checkout / 'scripts/native-provenance-rest-redis.properties'
+        for path in (source, contract, candidate_contract):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('fixture')
+        names = ('main.jar', 'runtime.jar', 'rest-redis.jar')
+        for name in names:
+            (root / name).write_text(name)
+        artifact = dict(id='rust-java-rest', primary='main.jar',
+                        attached=[dict(file='runtime.jar', classifier='core-runtime'),
+                                  dict(file='rest-redis.jar', classifier='rest-redis')],
+                        downloads=[dict(file=name, name=name) for name in names])
+        manifest = dict(artifacts=[artifact], files={name: digest(root / name) for name in names})
+        return root, checkout, source, contract, candidate_contract, manifest
+
+    def test_rest_redis_attachment_uses_candidate_contract_after_full_gate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, source, contract, candidate_contract, manifest = self.prepare_candidate_gate(directory)
+            with patch.object(publisher.subprocess, 'run') as run:
+                publisher.verify_native_jars(root, checkout, manifest)
+            self.assertEqual(run.call_args_list, [
+                call(['java', str(source), str(contract), str(root / 'main.jar'), str(root / 'runtime.jar')],
+                     cwd=checkout, check=True),
+                call(['java', str(source), str(candidate_contract), str(root / 'rest-redis.jar')],
+                     cwd=checkout, check=True, timeout=120)])
+
+    def test_rest_redis_attachment_rejects_incomplete_or_duplicate_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, _, _, _, manifest = self.prepare_candidate_gate(directory)
+            cases = []
+            missing_checksum = copy.deepcopy(manifest)
+            del missing_checksum['files']['rest-redis.jar']
+            cases.append((missing_checksum, 'recorded checksum'))
+            missing_download = copy.deepcopy(manifest)
+            missing_download['artifacts'][0]['downloads'] = [dict(file='main.jar')]
+            cases.append((missing_download, 'missing from downloads'))
+            duplicate = copy.deepcopy(manifest)
+            duplicate['artifacts'][0]['attached'].append(dict(file='rest-redis.jar', classifier='rest-redis'))
+            cases.append((duplicate, 'At most one'))
+            for candidate, message in cases:
+                with self.subTest(message=message), patch.object(publisher.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, message):
+                        publisher.verify_native_jars(root, checkout, candidate)
+                    run.assert_not_called()
+
+    def test_rest_redis_attachment_requires_jar_and_candidate_contract(self):
+        for missing in ('rest-redis.jar', 'checkout/scripts/native-provenance-rest-redis.properties'):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                root, checkout, _, _, _, manifest = self.prepare_candidate_gate(directory)
+                (root / missing).unlink()
+                with patch.object(publisher.subprocess, 'run') as run:
+                    with self.assertRaisesRegex(ValueError, 'Invalid release path'):
+                        publisher.verify_native_jars(root, checkout, manifest)
+                    run.assert_not_called()
+
+    def test_candidate_gate_failure_precedes_any_remote_publication_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root, checkout, _, _, _, manifest = self.prepare_candidate_gate(directory)
+            bundle = root / 'distribution.zip'
+            with zipfile.ZipFile(bundle, 'w') as archive:
+                for name in manifest['files']:
+                    archive.write(root / name, name)
+            environment = dict(GITHUB_REPOSITORY='owner/rust-java-rest', GITHUB_SHA='commit',
+                               RELEASE_VERSION='1.0.0', RELEASE_BUNDLE=str(bundle),
+                               RELEASE_BUNDLE_SHA256=digest(bundle))
+            failure = subprocess.CalledProcessError(1, 'java')
+            with patch.dict(publisher.os.environ, environment, clear=True), \
+                    patch.object(publisher.Path, 'cwd', return_value=checkout), \
+                    patch.object(publisher, 'validate', return_value=manifest), \
+                    patch.object(publisher, 'download') as download, \
+                    patch.object(publisher, 'deploy_args') as deploy, \
+                    patch.object(publisher.subprocess, 'run', side_effect=[None, failure]) as run:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    publisher.main()
+                download.assert_not_called()
+                deploy.assert_not_called()
+                self.assertEqual(2, run.call_count)
+                self.assertIn('native-provenance-rest-redis.properties', run.call_args.args[0][2])
+
     def test_native_gate_checks_both_jars_and_propagates_rejection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()

@@ -73,7 +73,22 @@ class NativePrimitiveHttpTest {
                 assertEquals("17", recovered.body());
             }
             assertEquals(400, get(client, port, "short", "32768").statusCode());
+            assertEquals("value=32768", Callbacks.lastRejectedQuery);
             assertEquals(400, get(client, port, "long", "not-a-number").statusCode());
+            assertEquals("value=not-a-number", Callbacks.lastRejectedQuery);
+
+            // A successful reply proves the primitive JNI callback ran, not the 400 fallback.
+            String assigned = "other+key=1&value=%FF&%76alue=%2B17&value";
+            var encoded = getWithQuery(client, port, "int", assigned);
+            assertEquals(200, encoded.statusCode(), encoded.body());
+            assertEquals("17", encoded.body());
+
+            for (String malformed : List.of("value=17&%FF=2", "value=17&%76alue=%FF")) {
+                var rejected = getWithQuery(client, port, "int", malformed);
+                assertEquals(400, rejected.statusCode(), rejected.body());
+                assertEquals(malformed, Callbacks.lastRejectedQuery);
+            }
+            assertEquals("18", get(client, port, "int", "18").body());
             var generic = client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
                             + "/sync/string?text=test")).timeout(Duration.ofSeconds(5)).GET().build(),
                     HttpResponse.BodyHandlers.ofString());
@@ -108,8 +123,13 @@ class NativePrimitiveHttpTest {
     }
 
     private static HttpResponse<String> get(HttpClient client, int port, String type, String value) throws Exception {
+        return getWithQuery(client, port, type, "value=" + value);
+    }
+
+    private static HttpResponse<String> getWithQuery(HttpClient client, int port, String type, String query)
+            throws Exception {
         return client.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port
-                        + "/primitive/" + type + "?value=" + value)).timeout(Duration.ofSeconds(5)).GET().build(),
+                        + "/primitive/" + type + "?" + query)).timeout(Duration.ofSeconds(5)).GET().build(),
                 HttpResponse.BodyHandlers.ofString());
     }
 
@@ -127,6 +147,7 @@ class NativePrimitiveHttpTest {
     }
 
     public static final class Callbacks {
+        private static volatile String lastRejectedQuery;
         private static final byte[] SPARSE_BYTES = SPARSE_JSON.getBytes(StandardCharsets.UTF_8);
         private static final byte[] ALTERNATE_BYTES = ALTERNATE_JSON.getBytes(StandardCharsets.UTF_8);
         private static final byte[] SPARSE_HEADERS =
@@ -134,6 +155,15 @@ class NativePrimitiveHttpTest {
 
         public static int handleRustBodylessRequestIntoBuffer(int id, ByteBuffer out, int offset,
                                                                int capacity, String path, String query, String headers) {
+            if (id == 1) {
+                // Invalid primitive input falls back to the Java application's error mapping.
+                lastRejectedQuery = query;
+                byte[] body = "{\"error\":\"invalid_primitive\"}".getBytes(StandardCharsets.UTF_8);
+                out.position(offset);
+                out.put("RJRSPV1!".getBytes(StandardCharsets.US_ASCII)).putShort((short) 400)
+                        .putInt(0).putInt(body.length).put(body);
+                return 18 + body.length;
+            }
             if (id == 17) {
                 byte[] body = "alternate=1".equals(query) ? ALTERNATE_BYTES : SPARSE_BYTES;
                 int frameLength = 18 + SPARSE_HEADERS.length + body.length;

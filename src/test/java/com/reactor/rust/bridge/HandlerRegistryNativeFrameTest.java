@@ -46,6 +46,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -88,6 +89,10 @@ class HandlerRegistryNativeFrameTest {
     }
 
     static class ModernHandler {
+        public ResponseEntity<RawResponse> syncNativeCreated() {
+            return ResponseEntity.created(RawResponse.nativeResponse(42)).header("X-Test", "kept");
+        }
+
         public CompletableFuture<ResponseEntity<RawResponse>> nativeCreated() {
             return CompletableFuture.completedFuture(ResponseEntity.created(RawResponse.nativeResponse(42)));
         }
@@ -119,6 +124,14 @@ class HandlerRegistryNativeFrameTest {
         public CompletableFuture<ResponseEntity<String>> pending() {
             return result;
         }
+    }
+
+    static final class AsyncFrameworkResponseHandler {
+        public CompletionStage<RawResponse> raw() { return new CompletableFuture<>(); }
+        public CompletionStage<FileResponse> file() { return new CompletableFuture<>(); }
+        public CompletionStage<DirectJsonResponse<DirectCity>> direct() { return new CompletableFuture<>(); }
+        public CompletionStage<JsonProducerResponse> producer() { return new CompletableFuture<>(); }
+        public CompletionStage<JsonBodyProducer> bodyProducer() { return new CompletableFuture<>(); }
     }
 
     static final class CompletionTrackingGuard implements RequestGuard {
@@ -453,6 +466,11 @@ class HandlerRegistryNativeFrameTest {
                     .header("X-Entity", "1");
         }
 
+        @ContentType("application/vnd.reactor+json")
+        public ResponseEntity<?> vendorBodyProducerCity() {
+            return entityBodyProducerCity();
+        }
+
         @DirectQueryInt(value = "items", defaultValue = 100, min = 1, max = 1000)
         public JsonBodyProducer directProducerItems(int items) {
             return (out, offset) -> JsonBufferWriter.reusable(out, offset)
@@ -653,6 +671,46 @@ class HandlerRegistryNativeFrameTest {
 
         assertTrue(encodedHeaders.contains("Content-Type: text/plain; charset=utf-8"));
         assertEquals("İstanbul şeker ölçü\n", encodedBody);
+    }
+
+    @Test
+    void generatedSyncAndAsyncRoutesNeedNoBoundMethodHandle() throws Exception {
+        class GeneratedHandlers {
+            public ResponseEntity<String> sync() { return ResponseEntity.created("generated"); }
+            public CompletionStage<ResponseEntity<String>> async() {
+                return CompletableFuture.completedFuture(sync());
+            }
+        }
+        var handler = new GeneratedHandlers();
+        var registry = HandlerRegistry.create(com.reactor.rust.exception.ExceptionHandlerRegistry.create());
+        for (String name : new String[]{"sync", "async"}) {
+            boolean async = name.equals("async");
+            GeneratedRouteInvokers.register(GeneratedHandlers.class, name, new Class<?>[0],
+                    new GeneratedRouteInvoker() {
+                        @Override public int arity() { return 0; }
+                        @Override public Object invoke0(Object bean) {
+                            var target = (GeneratedHandlers) bean;
+                            return async ? target.async() : target.sync();
+                        }
+                    });
+            int id = registry.registerHandler(handler, GeneratedHandlers.class.getDeclaredMethod(name),
+                    Void.class, ResponseEntity.class);
+            assertNull(registry.descriptorsSnapshot().get(id - 1).handle);
+            if (async) {
+                var frame = registry.invokeAsyncFrame(id, new byte[0], "", "", "").join();
+                try {
+                    assertEquals(201, frameStatus(frame.buffer()));
+                    assertEquals("\"generated\"", frameBody(frame.buffer(), frame.toByteArray().length));
+                } finally {
+                    registry.releaseAsyncResponseFrame(frame);
+                }
+            } else {
+                var out = ByteBuffer.allocate(1024);
+                int written = registry.invokeBuffered(id, out, 0, new byte[0], "", "", "");
+                assertEquals(201, frameStatus(out));
+                assertEquals("\"generated\"", frameBody(out, written));
+            }
+        }
     }
 
     @Test
@@ -1643,6 +1701,96 @@ class HandlerRegistryNativeFrameTest {
 
         assertFalse(registry.usesGeneratedResponseWriter(handlerId));
         assertEquals("miss", registry.generatedResponseWriterState(handlerId));
+    }
+
+    @Test
+    void responseEntityWithoutResolvedBodyTypeDoesNotLookUpWrapperWriter() throws Exception {
+        HandlerRegistry registry = HandlerRegistry.create(
+                com.reactor.rust.exception.ExceptionHandlerRegistry.create());
+        ModernHandler handler = new ModernHandler();
+        Method method = ModernHandler.class.getDeclaredMethod("created");
+        int handlerId = registry.registerHandler(handler, method, Void.class, ResponseEntity.class);
+
+        assertFalse(registry.usesGeneratedResponseWriter(handlerId));
+        assertEquals("not_applicable", registry.generatedResponseWriterState(handlerId));
+        ByteBuffer out = ByteBuffer.allocate(1024);
+        int written = registry.invokeBuffered(handlerId, out, 0, new byte[0], "", "", "");
+
+        assertEquals(201, frameStatus(out));
+        assertEquals("\"created\"", frameBody(out, written));
+    }
+
+    @Test
+    void asyncFrameworkResponseTypesDoNotLookUpDtoWriters() throws Exception {
+        HandlerRegistry registry = HandlerRegistry.create(
+                com.reactor.rust.exception.ExceptionHandlerRegistry.create());
+        AsyncFrameworkResponseHandler handler = new AsyncFrameworkResponseHandler();
+        String[] names = {"raw", "file", "direct", "producer", "bodyProducer"};
+        Class<?>[] bodies = {RawResponse.class, FileResponse.class, DirectJsonResponse.class,
+                JsonProducerResponse.class, JsonBodyProducer.class};
+        for (int i = 0; i < names.length; i++) {
+            int id = registry.registerHandler(handler,
+                    AsyncFrameworkResponseHandler.class.getDeclaredMethod(names[i]), Void.class, bodies[i]);
+            assertFalse(registry.usesGeneratedResponseWriter(id), names[i]);
+            assertEquals("not_applicable", registry.generatedResponseWriterState(id), names[i]);
+        }
+        int wrapped = registry.registerHandler(new ModernHandler(),
+                ModernHandler.class.getDeclaredMethod("nativeCreated"), Void.class, RawResponse.class);
+        assertEquals("not_applicable", registry.generatedResponseWriterState(wrapped));
+    }
+
+    @Test
+    void bodylessNativeResponsePreservesStatusHeadersAndOverflowAcrossBothEntryPoints() throws Exception {
+        HandlerRegistry registry = HandlerRegistry.create(
+                com.reactor.rust.exception.ExceptionHandlerRegistry.create());
+        int id = registry.registerHandler(new ModernHandler(),
+                ModernHandler.class.getDeclaredMethod("syncNativeCreated"), Void.class, ResponseEntity.class);
+
+        ByteBuffer small = ByteBuffer.allocate(1);
+        int required = -registry.invokeBuffered(id, small, 0, new byte[0], "", "", "");
+        assertTrue(required > 18);
+        ByteBuffer buffered = ByteBuffer.allocate(required);
+        assertEquals(required, registry.invokeBuffered(id, buffered, 0, new byte[0], "", "", ""));
+        ByteBuffer direct = ByteBuffer.allocateDirect(required + 7);
+        assertEquals(required, registry.invokeBufferedDirect(id, direct, 7, null, 0, "", "", ""));
+
+        byte[] expected = new byte[required];
+        byte[] actual = new byte[required];
+        buffered.position(0).get(expected);
+        direct.position(7).get(actual);
+        assertArrayEquals(expected, actual);
+        assertEquals(201, frameStatus(buffered));
+        assertEquals(42, ByteBuffer.wrap(expected).getInt(14));
+        assertTrue(new String(expected, 18, expected.length - 18, StandardCharsets.UTF_8).contains("X-Test: kept"));
+    }
+
+    @Test
+    void unresolvedProducerEntityPreservesVendorTypeStatusHeadersAndRetry() throws Exception {
+        HandlerRegistry registry = HandlerRegistry.create(
+                com.reactor.rust.exception.ExceptionHandlerRegistry.create());
+        int id = registry.registerHandler(new JsonProducerResponseHandler(),
+                JsonProducerResponseHandler.class.getDeclaredMethod("vendorBodyProducerCity"),
+                Void.class, ResponseEntity.class);
+
+        int required = -registry.invokeBuffered(id, ByteBuffer.allocate(1), 0, new byte[0], "", "", "");
+        assertTrue(required > 18);
+        ByteBuffer buffered = ByteBuffer.allocate(required);
+        int written = registry.invokeBuffered(id, buffered, 0, new byte[0], "", "", "");
+        assertEquals(required, written);
+        assertEquals(202, frameStatus(buffered));
+        assertEquals("{\"city\":\"Ankara\",\"plate\":6}", frameBody(buffered, written));
+        int headersLength = buffered.getInt(10);
+        String headers = new String(buffered.array(), 18, headersLength, StandardCharsets.UTF_8);
+        assertTrue(headers.contains("Content-Type: application/vnd.reactor+json; charset=utf-8"));
+        assertTrue(headers.contains("X-Entity: 1"));
+
+        assertEquals(-required, registry.invokeBufferedDirect(
+                id, ByteBuffer.allocateDirect(1), 0, null, 0, "", "", ""));
+        ByteBuffer direct = ByteBuffer.allocateDirect(required + 7);
+        assertEquals(required, registry.invokeBufferedDirect(id, direct, 7, null, 0, "", "", ""));
+        byte[] actual = new byte[required];
+        direct.position(7).get(actual);
+        assertArrayEquals(buffered.array(), actual);
     }
 
     @Test

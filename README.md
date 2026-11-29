@@ -94,12 +94,7 @@ Optional native edge policies, JWT security, W3C propagation, generated dispatch
 
 [Concrete feature/sample map and read costs](docs/feature-examples.md).
 
-
 New usage guide: [Explicit, bounded operations](docs/explicit-operations.md).
-
-Native package compatibility: [Native availability and startup compatibility](docs/native-availability.md).
-The coordinated 4.8.0 release distinguishes Linux OpenJ9 functional evidence from
-other-platform compile/provenance evidence; older snapshots in linked guides are historical.
 
 Optional 4.8.0 security: [Reject invalid HS256 tokens in Rust; keep Java authorization](NATIVE_JWT.md).
 Public-key JWT and an explicit bounded token cache: [RS256, ES256 and Ed25519 guide](platform/starter-security/README.md).
@@ -113,6 +108,9 @@ This separately published opt-in Java module leaves the default JNI reader, vers
 
 Optional integration: [Borrowed native views and optional prebaked JSON writes](docs/native-views.md).
 Optional integration: [Generated switch dispatch, compatibility and build-time rollback](docs/generated-dispatch.md).
+Selective request metadata: [transfer only the request fields an annotated handler uses](docs/generated-dispatch.md#selective-request-metadata).
+Guards and raw handlers keep full metadata. The Java API and native ABI are unchanged.
+It is on by default from 4.10.0; set `reactor.rust.request-metadata.selective-enabled=false` to turn it off.
 Native views and SWAR require explicit selection. Generated dispatch defaults to
 build-time `auto`; use `legacy` for the previous generated adapters. HTTP contracts
 and native ABI are unchanged.
@@ -1284,6 +1282,8 @@ public FileResponse staticExport() {
 
 Use `FileResponse` instead of returning a huge `byte[]` or `String`.
 
+If the file ships inside the application JAR, see [Serving assets from a JAR](docs/production-runtime.md#serving-assets-from-a-jar).
+
 ## Profile And RSS Decision Guide
 
 Profile selection is a production decision. Do not pick a profile by name only; pick it by workload.
@@ -1342,6 +1342,10 @@ prevent a genuinely idle pod from trimming.
 The manual `/diagnostics/native/trim` endpoint remains a full diagnostic trim. Automatic trimming
 is supported only through the idle-only `reactor.rust.native-trim.*` policy, so allocator work is not
 attached to a user request.
+
+The pool reuses memory; it does not cache response content. Pool byte estimates
+are not RSS. See [response buffer ownership and trim](docs/response-pool-ownership.md)
+for active bodies, trim races and metric definitions.
 
 `micro-rest` and `micro-dubbo` are memory-first profiles. They disable WebSocket registration and the
 annotation-based static-file scanner unless you explicitly enable them. If your service needs one of
@@ -1700,15 +1704,6 @@ After restoring a profile without JVM gauges or diagnostics, verify
 `jvm_probe_registered=false` and `jvm_probe_owned_global_refs=0`. This proves that the Rust-owned
 JNI bean references were released; a lower RSS value alone is not sufficient proof.
 
-The collector is never on the HTTP request critical path. Collector failure uses bounded reconnect
-backoff and drops an expired rollup instead of retaining data indefinitely. The application remains
-available. The source-enforced agent-owned ceiling is `1 MiB`. Earlier `4.4.1` evidence used the
-shared-runtime path and observed resident maxima of `+1.742 MiB`, `+1.817 MiB`, and `+1.754 MiB`
-with no telemetry thread. Version `4.8.0` isolates export and profile reclamation on one `256 KiB`
-Rust thread; it does not consume Hyper workers. Embedded REST closes the startup collector probe
-and reconnects only for a bounded export window. The coordinated release gate measures the
-disabled/enabled `+3 MiB`, RPS, p99, and `503` contract before publishing the companion agent.
-
 `GET /diagnostics/routes` is also the migration checklist for hot routes. For every route, check:
 
 - `strategy`: whether the route is direct, exact annotated, async, raw/static, or legacy.
@@ -1728,6 +1723,13 @@ disabled/enabled `+3 MiB`, RPS, p99, and `503` contract before publishing the co
   means direct writers are disabled by configuration. `not_applicable` is expected for primitive,
   producer, raw, native, and file routes. Check the root `direct_json_writer_enabled` and
   `direct_json_writer_providers` fields when a route reports `miss`.
+
+In the unreleased source, this rule also covers resolved asynchronous results.
+For example, `CompletionStage<RawResponse>` reports `not_applicable`, not `miss`.
+Its bytes are already prepared; it does not need a DTO writer. The same applies
+to asynchronous file, direct JSON and producer responses. Your handler signature
+and response body do not change. This avoids unnecessary writer discovery;
+it is not a guarantee about JVM startup RSS.
 
 If `heavy_json_object_graph=true`, do not fix it by only adding `@DirectQuery*` or `@DirectPath*`.
 Those annotations only optimize scalar parameter binding. Move the response to `JsonBodyProducer`,

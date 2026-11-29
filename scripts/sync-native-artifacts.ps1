@@ -22,6 +22,11 @@ param(
 
     [string]$CacheResourcesDirectory,
 
+    [ValidateSet("full", "rest-redis")]
+    [string]$ArtifactVariant = "full",
+
+    [string]$CandidateDirectory = (Join-Path $PSScriptRoot "..\..\artifacts\native-rest-redis"),
+
     [int]$RestAbi = 29,
 
     [int]$DubboAbi = 7,
@@ -121,9 +126,29 @@ $hasLinuxArm64 = Test-OptionalArtifactSet "Linux ARM64" `
     $LinuxArm64Binary $LinuxArm64Metadata $LinuxArm64Checksum
 $macosArm64Source = if ($hasMacosArm64) { Resolve-RequiredFile $MacosArm64Binary } else { $null }
 $linuxArm64Source = if ($hasLinuxArm64) { Resolve-RequiredFile $LinuxArm64Binary } else { $null }
+if ($ArtifactVariant -eq "rest-redis" -and (-not $hasMacosArm64 -or -not $hasLinuxArm64)) {
+    throw "The REST+Redis candidate requires all four supported platform artifact sets"
+}
 $sourceRepository = (Resolve-Path -LiteralPath $NativeSourceDirectory).Path
 $sourceRevision = Read-SourceRevision $sourceRepository
 $resourcesRoot = Join-Path $PSScriptRoot "..\src\main\resources\native"
+if ($ArtifactVariant -eq "rest-redis") {
+    if (-not [string]::IsNullOrWhiteSpace($CacheResourcesDirectory)) {
+        throw "Use CandidateDirectory for REST+Redis; full cache resource overrides are not permitted"
+    }
+    $resourcesRoot = Join-Path $CandidateDirectory "rest\native"
+    $CacheResourcesDirectory = Join-Path $CandidateDirectory "cache\native"
+    foreach ($destination in @($resourcesRoot, $CacheResourcesDirectory)) {
+        $fullDestination = [System.IO.Path]::GetFullPath($destination)
+        foreach ($fullResources in @(
+            (Join-Path $PSScriptRoot "..\src\main\resources\native"),
+            (Join-Path $PSScriptRoot "..\..\java-rust-cache\src\main\resources\native"))) {
+            if ($fullDestination -eq [System.IO.Path]::GetFullPath($fullResources)) {
+                throw "Candidate staging must not overwrite full native resources"
+            }
+        }
+    }
+}
 $resourceRoots = @($resourcesRoot)
 if (-not [string]::IsNullOrWhiteSpace($CacheResourcesDirectory)) {
     $resourceRoots += $CacheResourcesDirectory
@@ -151,6 +176,11 @@ if ($hasLinuxArm64) {
     $metadata += $linuxArm64Meta
 }
 foreach ($buildMetadata in $metadata) {
+    $builtVariant = if ($buildMetadata.ContainsKey('artifact.variant')) { $buildMetadata.'artifact.variant' } else { "full" }
+    if ($builtVariant -ne $ArtifactVariant -or
+            ($ArtifactVariant -eq "rest-redis" -and $buildMetadata.features -ne "redis")) {
+        throw "Native build metadata does not identify the requested $ArtifactVariant artifact"
+    }
     if ($buildMetadata.'source.revision' -ne $sourceRevisionFull) {
         throw "Native artifacts were not built from the checked-out revision $sourceRevisionFull"
     }
@@ -172,7 +202,8 @@ $verifiedMacosArm64Hash = if ($hasMacosArm64) {
 $verifiedLinuxArm64Hash = if ($hasLinuxArm64) {
     Assert-ArtifactChecksum $linuxArm64Source $LinuxArm64Checksum
 } else { $null }
-$resources = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..\src\main\resources\native")).Path
+New-Item -ItemType Directory -Force -Path $resourcesRoot | Out-Null
+$resources = (Resolve-Path -LiteralPath $resourcesRoot).Path
 $windowsDirectory = Join-Path $resources "windows-x64"
 $linuxDirectory = Join-Path $resources "linux-x64"
 $macosArm64Directory = Join-Path $resources "macos-arm64"
@@ -211,6 +242,7 @@ if ($hasLinuxArm64) {
     $expectedHashes["linux-arm64"] = $verifiedLinuxArm64Hash
 }
 $provenanceArguments = @{
+    ArtifactVariant = $ArtifactVariant
     SourceRevision = $sourceRevision
     CrateVersion = $crateVersion
     RestAbi = $RestAbi

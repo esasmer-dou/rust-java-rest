@@ -16,55 +16,50 @@ import java.util.Map;
 public final class RawResponse implements AutoCloseable {
 
     private static final byte[] EMPTY_BYTES = new byte[0];
-    private static final byte[] JSON_HEADERS = ("Content-Type: " + MediaType.APPLICATION_JSON_UTF8 + "\n")
-            .getBytes(StandardCharsets.UTF_8);
+    private static final String CONTENT_TYPE = "Content-Type";
+    private static final byte[] JSON_HEADERS = encodeContentType(MediaType.APPLICATION_JSON_UTF8);
+    private static final byte[] TEXT_HEADERS = encodeContentType(MediaType.TEXT_PLAIN_UTF8);
+    private static final byte[] BINARY_HEADERS = encodeContentType(MediaType.APPLICATION_OCTET_STREAM);
 
     private final byte[] body;
-    // Null denotes canonical JSON headers until a caller requests a mutable map.
+    // Common heap responses materialize the mutable map only when requested.
     private volatile HeaderMap headers;
     private final int nativeId;
+    private final String initialContentType;
     private boolean ownsNativeResponse;
+    private boolean preservesNativeStatus;
     private volatile byte[] encodedHeaders;
 
-    private RawResponse(byte[] body) {
+    private RawResponse(byte[] body, String contentType) {
         this.body = body != null ? body : EMPTY_BYTES;
         this.nativeId = 0;
-    }
-
-    private RawResponse(byte[] body, Map<String, String> headers) {
-        this(body, headers, 0);
+        this.initialContentType = contentType;
     }
 
     private RawResponse(byte[] body, Map<String, String> headers, int nativeId) {
         this.body = body != null ? body : EMPTY_BYTES;
-        this.headers = new HeaderMap(this);
         if (headers != null && !headers.isEmpty()) {
+            this.headers = new HeaderMap(this);
             this.headers.putAll(headers);
         }
         this.nativeId = nativeId;
+        this.initialContentType = null;
     }
 
     public static RawResponse text(String body, String contentType) {
-        RawResponse response = new RawResponse(
+        return new RawResponse(
                 body != null ? body.getBytes(StandardCharsets.UTF_8) : EMPTY_BYTES,
-                Map.of()
+                contentType == null ? MediaType.TEXT_PLAIN_UTF8 : normalizeTextualContentType(contentType)
         );
-        response.header("Content-Type", normalizeTextualContentType(
-                contentType != null ? contentType : MediaType.TEXT_PLAIN_UTF8
-        ));
-        return response;
     }
 
     public static RawResponse bytes(byte[] body, String contentType) {
-        RawResponse response = new RawResponse(body, Map.of());
-        response.header("Content-Type", normalizeTextualContentType(
-                contentType != null ? contentType : MediaType.APPLICATION_OCTET_STREAM
-        ));
-        return response;
+        return new RawResponse(body,
+                contentType == null ? MediaType.APPLICATION_OCTET_STREAM : normalizeTextualContentType(contentType));
     }
 
     public static RawResponse json(byte[] body) {
-        return new RawResponse(body);
+        return new RawResponse(body, MediaType.APPLICATION_JSON_UTF8);
     }
 
     /**
@@ -118,6 +113,17 @@ public final class RawResponse implements AutoCloseable {
         return response;
     }
 
+    /** Native producers choose hit/miss/error status after I/O completes. Explicit non-200 wrappers still override it. */
+    public static RawResponse deferredNativeResponse(int nativeId) {
+        RawResponse response = ownedNativeResponse(nativeId);
+        response.preservesNativeStatus = true;
+        return response;
+    }
+
+    public int nativeStatus(int outerStatus) {
+        return preservesNativeStatus && outerStatus == 200 ? 0 : outerStatus;
+    }
+
     /** Whether this response still owns a transient native body requiring abort cleanup. */
     public synchronized boolean ownsNativeResponse() {
         return ownsNativeResponse;
@@ -131,6 +137,11 @@ public final class RawResponse implements AutoCloseable {
         NativeBridge.discardNativeResponse(nativeId);
     }
 
+    /**
+     * Returns the Java-resident body, not the bytes owned by a native response.
+     * Native-backed responses return an empty array here; Rust sends their body
+     * using {@link #getNativeId()} without materializing it on the Java heap.
+     */
     public byte[] getBody() {
         return body;
     }
@@ -142,7 +153,7 @@ public final class RawResponse implements AutoCloseable {
                 current = headers;
                 if (current == null) {
                     current = new HeaderMap(this);
-                    current.putInitialJsonHeader();
+                    if (initialContentType != null) current.putInitialContentType(initialContentType);
                     headers = current;
                 }
             }
@@ -162,9 +173,22 @@ public final class RawResponse implements AutoCloseable {
             return cached;
         }
         HeaderMap current = headers;
-        byte[] encoded = current == null ? JSON_HEADERS.clone() : encodeHeaders(current);
+        byte[] encoded = current == null ? encodeInitialContentType() : encodeHeaders(current);
         encodedHeaders = encoded;
         return encoded;
+    }
+
+    private byte[] encodeInitialContentType() {
+        // Each response owns the byte array exposed to callers.
+        if (initialContentType == null) return EMPTY_BYTES;
+        if (MediaType.APPLICATION_JSON_UTF8.equals(initialContentType)) return JSON_HEADERS.clone();
+        if (MediaType.TEXT_PLAIN_UTF8.equals(initialContentType)) return TEXT_HEADERS.clone();
+        if (MediaType.APPLICATION_OCTET_STREAM.equals(initialContentType)) return BINARY_HEADERS.clone();
+        return encodeContentType(initialContentType);
+    }
+
+    private static byte[] encodeContentType(String value) {
+        return (CONTENT_TYPE + ": " + value + '\n').getBytes(StandardCharsets.UTF_8);
     }
 
     public int getNativeId() {
@@ -230,6 +254,10 @@ public final class RawResponse implements AutoCloseable {
     }
 
     private static String normalizeTextualContentType(String contentType) {
+        if (MediaType.TEXT_PLAIN.equals(contentType)) return MediaType.TEXT_PLAIN_UTF8;
+        if (MediaType.TEXT_PLAIN_UTF8.equals(contentType)
+                || MediaType.APPLICATION_JSON_UTF8.equals(contentType)
+                || MediaType.APPLICATION_OCTET_STREAM.equals(contentType)) return contentType;
         if (contentType == null || contentType.isBlank()) {
             return contentType;
         }
@@ -262,9 +290,9 @@ public final class RawResponse implements AutoCloseable {
             this.owner = owner;
         }
 
-        private void putInitialJsonHeader() {
+        private void putInitialContentType(String value) {
             // Reading the map must not invalidate already-exposed encoded bytes.
-            super.put("Content-Type", MediaType.APPLICATION_JSON_UTF8);
+            super.put(CONTENT_TYPE, value);
         }
 
         @Override

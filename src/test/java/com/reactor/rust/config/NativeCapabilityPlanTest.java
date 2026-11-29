@@ -12,6 +12,30 @@ class NativeCapabilityPlanTest {
     private static final String HISTORICAL_FEATURES = "default,dubbo,glowroot,redis,websocket";
 
     @Test
+    void restRedisArtifactAcceptsOnlyItsSelectedCapabilities() {
+        System.setProperty("reactor.native.capabilities", "http,redis");
+        System.setProperty("reactor.websocket.enabled", "true");
+        System.setProperty("reactor.dubbo.enabled", "true");
+        NativeCapabilityPlan plan = NativeCapabilityPlan.fromProperties(true);
+        plan.validateBuildFeatures("redis");
+        assertTrue(plan.enabled(NativeCapabilityPlan.Capability.REDIS));
+        assertFalse(plan.enabled(NativeCapabilityPlan.Capability.WEBSOCKET));
+        assertFalse(plan.enabled(NativeCapabilityPlan.Capability.DUBBO));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {
+            "websocket", "dubbo", "glowroot", "edge-cache", "edge-jwt", "outbound-http", "shared-slab", "ffm-fast"
+    })
+    void restRedisArtifactRejectsMissingFeatureWithoutFallback(String capability) {
+        System.setProperty("reactor.native.capabilities", "http,redis," + capability);
+        NativeCapabilityPlan plan = NativeCapabilityPlan.fromProperties(true);
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> plan.validateBuildFeatures("redis"));
+        assertTrue(failure.getMessage().contains("no fallback"));
+    }
+
+    @Test
     void stockHistoricalArmFeatureSetRemainsAccepted() {
         System.setProperty("reactor.native.capabilities", "http,websocket,dubbo,redis,glowroot");
         NativeCapabilityPlan.fromProperties(true).validateBuildFeatures(HISTORICAL_FEATURES);
