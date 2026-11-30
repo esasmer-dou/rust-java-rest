@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.11.0] - 2026-11-29
+
+- Zero-allocation REST hot-path improvements (`RawResponse`, `JsonBufferWriter`, `DslJsonService` `ClassValue` codec cache, `Metrics` atomic hot path, `AsyncFrameBufferPool`, `LongKeyAdmission`) and OpenJ9 JIT IR reduction (`faz2-rest-c16`: RPS +3.57%, p99 -6.42%, steady RSS -0.96 MiB, warmup peak -12.32 MiB).
+- Startup-bound `ResponseKind` monomorphic dispatch in `HandlerRegistry` (compact hot path + out-of-line `writeSecondaryResponseKind`) and optional ABI-29 reusable worker-local 16 KiB JNI output buffer handshake (`faz4-sync-c16` with `rust-spring` `38dbc92`: RPS +3.52% / median +4.14%, app CPU/req -3.93%, p99 -0.88% / median -3.95%, steady RSS -0.05 MiB, lifetime peak -0.98 MiB).
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `38dbc92`; aligned platform BOM/parent with `java-rust-cache` `0.11.0` and `java-rust-dubbo` `0.11.0`. JNI ABI contracts (`29/7/6/6`) are unchanged.
+  [Release notes](docs/release-notes/v4.11.0.md).
+
 ## [4.10.1] - 2026-11-29
 
 - 4.10.0 was tagged but never published: its release run stopped on an order-dependent test (`GeneratedRouteInvokersTest`), fixed in this version. 4.10.1 contains everything listed for 4.10.0.
