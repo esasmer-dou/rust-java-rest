@@ -5,8 +5,10 @@ import javax.annotation.processing.ProcessingEnvironment;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedSourceVersion;
 import javax.lang.model.SourceVersion;
+import javax.lang.model.element.AnnotationMirror;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
+import javax.lang.model.element.Modifier;
 import javax.lang.model.element.RecordComponentElement;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.ArrayType;
@@ -36,6 +38,10 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
 
     private static final String ANNOTATION =
             "com.reactor.rust.annotations.GenerateDirectJsonWriter";
+    private static final String COMPILED_JSON =
+            "com.dslplatform.json.CompiledJson";
+    private static final String JSON_ATTRIBUTE =
+            "com.dslplatform.json.JsonAttribute";
     private static final String PROVIDER_PREFIX = "ReactorDirectJsonWriterProvider_";
     private static final String SERVICE =
             "META-INF/services/com.reactor.rust.json.DirectJsonWriterProvider";
@@ -66,7 +72,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
 
     @Override
     public Set<String> getSupportedAnnotationTypes() {
-        return Set.of(ANNOTATION);
+        return Set.of(ANNOTATION, COMPILED_JSON);
     }
 
     @Override
@@ -81,25 +87,128 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 generateWriter(record, true);
             }
         }
+        TypeElement compiledJson = processingEnv.getElementUtils().getTypeElement(COMPILED_JSON);
+        if (compiledJson != null) {
+            for (Element element : roundEnv.getElementsAnnotatedWith(compiledJson)) {
+                if (element instanceof TypeElement record && isAutoEligibleCompiledJsonRecord(record)) {
+                    generateWriter(record, false);
+                }
+            }
+        }
         if (roundEnv.processingOver() && !providerGenerated && !writers.isEmpty()) {
             providerGenerated = true;
             generateProvider();
         }
+        // Return false so DSL-JSON's own CompiledJson processor still runs for @RequestBody/parse readers.
+        return false;
+    }
+
+    private boolean isAutoEligibleCompiledJsonRecord(TypeElement record) {
+        if (record.getKind() != ElementKind.RECORD
+                || !record.getTypeParameters().isEmpty()
+                || !isAccessibleFromPackage(record)
+                || hasExplicitDirectWriterAnnotation(record)) {
+            return false;
+        }
+        if (!hasDefaultCompiledJsonAnnotation(record)) {
+            return false;
+        }
+        for (RecordComponentElement component : record.getRecordComponents()) {
+            if (hasJsonAttribute(record, component)) {
+                return false;
+            }
+        }
+        for (Element enclosed : record.getEnclosedElements()) {
+            if (hasAnnotation(enclosed, JSON_ATTRIBUTE)) {
+                return false;
+            }
+        }
         return true;
+    }
+
+    private static boolean hasJsonAttribute(TypeElement record, RecordComponentElement component) {
+        if (hasAnnotation(component, JSON_ATTRIBUTE)
+                || (component.getAccessor() != null && hasAnnotation(component.getAccessor(), JSON_ATTRIBUTE))) {
+            return true;
+        }
+        for (Element enclosed : record.getEnclosedElements()) {
+            if (enclosed.getSimpleName().equals(component.getSimpleName())
+                    && hasAnnotation(enclosed, JSON_ATTRIBUTE)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAccessibleFromPackage(TypeElement type) {
+        Element current = type;
+        while (current instanceof TypeElement enclosing) {
+            if (!enclosing.getModifiers().contains(Modifier.PUBLIC)) {
+                return false;
+            }
+            if (enclosing.getEnclosingElement() instanceof TypeElement
+                    && !enclosing.getModifiers().contains(Modifier.STATIC)) {
+                return false;
+            }
+            current = enclosing.getEnclosingElement();
+        }
+        return true;
+    }
+
+    private static boolean hasExplicitDirectWriterAnnotation(TypeElement type) {
+        return hasAnnotation(type, ANNOTATION);
+    }
+
+    private static boolean hasDefaultCompiledJsonAnnotation(TypeElement type) {
+        for (AnnotationMirror mirror : type.getAnnotationMirrors()) {
+            Element anno = mirror.getAnnotationType().asElement();
+            if (anno instanceof TypeElement te && te.getQualifiedName().contentEquals(COMPILED_JSON)) {
+                return mirror.getElementValues().isEmpty();
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasAnnotation(Element element, String qualifiedName) {
+        for (AnnotationMirror mirror : element.getAnnotationMirrors()) {
+            Element anno = mirror.getAnnotationType().asElement();
+            if (anno instanceof TypeElement te && te.getQualifiedName().contentEquals(qualifiedName)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String writerSimpleName(TypeElement record) {
+        if (!(record.getEnclosingElement() instanceof TypeElement)) {
+            return record.getSimpleName() + "DirectJsonWriter";
+        }
+        List<String> parts = new ArrayList<>();
+        Element current = record;
+        while (current instanceof TypeElement te) {
+            parts.add(te.getSimpleName().toString());
+            current = te.getEnclosingElement();
+        }
+        StringBuilder name = new StringBuilder();
+        for (int i = parts.size() - 1; i >= 0; i--) {
+            if (name.length() > 0) name.append('_');
+            name.append(parts.get(i));
+        }
+        return name.append("DirectJsonWriter").toString();
     }
 
     private void generateWriter(TypeElement record, boolean explicit) {
         String packageName = processingEnv.getElementUtils().getPackageOf(record)
                 .getQualifiedName().toString();
-        String simpleName = record.getSimpleName() + "DirectJsonWriter";
-        String generatedName = packageName + "." + simpleName;
+        String simpleName = writerSimpleName(record);
+        String generatedName = packageName.isEmpty() ? simpleName : packageName + "." + simpleName;
         if (!generated.add(generatedName)) {
             return;
         }
 
         LinkedHashSet<String> visiting = new LinkedHashSet<>();
         visiting.add(record.getQualifiedName().toString());
-        List<ComponentModel> components = components(record, visiting);
+        List<ComponentModel> components = components(record, visiting, explicit);
         if (components == null) {
             if (explicit) {
                 error(record, "Direct JSON generation found an unsupported or recursive component. "
@@ -113,7 +222,9 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             FieldTable fieldTable = fieldTable(components, swarEnabled);
             JavaFileObject source = processingEnv.getFiler().createSourceFile(generatedName, record);
             try (Writer writer = source.openWriter()) {
-                writer.write("package " + packageName + ";\n\n");
+                if (!packageName.isEmpty()) {
+                    writer.write("package " + packageName + ";\n\n");
+                }
                 writer.write("public final class " + simpleName
                         + " implements com.reactor.rust.json.DirectJsonWriter<"
                         + record.getQualifiedName() + "> {\n");
@@ -125,7 +236,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 writer.write("    @Override\n");
                 writer.write("    public int write(" + record.getQualifiedName()
                         + " value, java.nio.ByteBuffer out, int offset) {\n");
-                writer.write("        var json = com.reactor.rust.json.JsonBufferWriter.reusable(out, offset);\n");
+                writer.write("        var json = com.reactor.rust.json.JsonBufferWriter.reusableStaged(out, offset);\n");
                 writer.write("        if (value == null) {\n");
                 writer.write("            return json.nullValue().result();\n");
                 writer.write("        }\n");
@@ -142,10 +253,13 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         }
     }
 
-    private List<ComponentModel> components(TypeElement record, LinkedHashSet<String> visiting) {
+    private List<ComponentModel> components(TypeElement record, LinkedHashSet<String> visiting, boolean explicit) {
         List<ComponentModel> components = new ArrayList<>();
         for (RecordComponentElement component : record.getRecordComponents()) {
-            ValueModel value = valueModel(component.asType(), visiting);
+            if (!explicit && hasJsonAttribute(record, component)) {
+                return null;
+            }
+            ValueModel value = valueModel(component.asType(), visiting, explicit);
             if (value == null) {
                 return null;
             }
@@ -154,7 +268,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         return components;
     }
 
-    private ValueModel valueModel(TypeMirror type, LinkedHashSet<String> visiting) {
+    private ValueModel valueModel(TypeMirror type, LinkedHashSet<String> visiting, boolean explicit) {
         TypeKind kind = type.getKind();
         if (kind == TypeKind.BYTE || kind == TypeKind.SHORT || kind == TypeKind.INT) {
             return ValueModel.scalar(ValueKind.INT);
@@ -162,13 +276,13 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (kind == TypeKind.LONG) {
             return ValueModel.scalar(ValueKind.LONG);
         }
-        if (kind == TypeKind.FLOAT || kind == TypeKind.DOUBLE) {
+        if (kind == TypeKind.DOUBLE || (explicit && kind == TypeKind.FLOAT)) {
             return ValueModel.scalar(ValueKind.DOUBLE);
         }
         if (kind == TypeKind.BOOLEAN) {
             return ValueModel.scalar(ValueKind.BOOLEAN);
         }
-        if (kind == TypeKind.CHAR) {
+        if (explicit && kind == TypeKind.CHAR) {
             return ValueModel.scalar(ValueKind.CHARACTER);
         }
         if (kind == TypeKind.ARRAY) {
@@ -176,7 +290,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             if (component.getKind() == TypeKind.BYTE || component.getKind() == TypeKind.CHAR) {
                 return null;
             }
-            ValueModel element = valueModel(component, visiting);
+            ValueModel element = valueModel(component, visiting, explicit);
             return element == null ? null : ValueModel.container(ValueKind.ARRAY, element);
         }
 
@@ -191,19 +305,19 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (name.equals("java.lang.Long")) {
             return ValueModel.scalar(ValueKind.BOXED_LONG);
         }
-        if (name.equals("java.lang.Float") || name.equals("java.lang.Double")) {
+        if (name.equals("java.lang.Double") || (explicit && name.equals("java.lang.Float"))) {
             return ValueModel.scalar(ValueKind.BOXED_DOUBLE);
         }
         if (name.equals("java.lang.Boolean")) {
             return ValueModel.scalar(ValueKind.BOXED_BOOLEAN);
         }
-        if (name.equals("java.lang.Character")) {
+        if (explicit && name.equals("java.lang.Character")) {
             return ValueModel.scalar(ValueKind.TO_STRING);
         }
         if (name.equals("java.math.BigDecimal") || name.equals("java.math.BigInteger")) {
             return ValueModel.scalar(ValueKind.DECIMAL);
         }
-        if (name.startsWith("java.time.") || name.equals("java.util.UUID")) {
+        if (name.equals("java.util.UUID") || (explicit && name.startsWith("java.time."))) {
             return ValueModel.scalar(ValueKind.TO_STRING);
         }
 
@@ -212,26 +326,30 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             return ValueModel.scalar(ValueKind.TO_STRING);
         }
         if (name.equals("java.util.Optional")) {
-            ValueModel elementValue = genericValue(type, visiting);
+            ValueModel elementValue = genericValue(type, visiting, explicit);
             return elementValue == null ? null : ValueModel.container(ValueKind.OPTIONAL, elementValue);
         }
         if (isIterable(type)) {
-            ValueModel elementValue = genericValue(type, visiting);
+            ValueModel elementValue = genericValue(type, visiting, explicit);
             return elementValue == null ? null : ValueModel.container(ValueKind.ITERABLE, elementValue);
         }
         if (element instanceof TypeElement nestedRecord && nestedRecord.getKind() == ElementKind.RECORD) {
+            if (!explicit && (!isAccessibleFromPackage(nestedRecord)
+                    || (hasAnnotation(nestedRecord, COMPILED_JSON) && !hasDefaultCompiledJsonAnnotation(nestedRecord)))) {
+                return null;
+            }
             String recordName = nestedRecord.getQualifiedName().toString();
             if (!visiting.add(recordName)) {
                 return null;
             }
-            List<ComponentModel> nestedComponents = components(nestedRecord, visiting);
+            List<ComponentModel> nestedComponents = components(nestedRecord, visiting, explicit);
             visiting.remove(recordName);
             return nestedComponents == null ? null : ValueModel.record(nestedComponents);
         }
         return null;
     }
 
-    private ValueModel genericValue(TypeMirror type, LinkedHashSet<String> visiting) {
+    private ValueModel genericValue(TypeMirror type, LinkedHashSet<String> visiting, boolean explicit) {
         if (!(type instanceof DeclaredType declared) || declared.getTypeArguments().size() != 1) {
             return null;
         }
@@ -239,7 +357,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (argument.getKind() == TypeKind.WILDCARD || argument.getKind() == TypeKind.TYPEVAR) {
             return null;
         }
-        return valueModel(argument, visiting);
+        return valueModel(argument, visiting, explicit);
     }
 
     private boolean isIterable(TypeMirror type) {

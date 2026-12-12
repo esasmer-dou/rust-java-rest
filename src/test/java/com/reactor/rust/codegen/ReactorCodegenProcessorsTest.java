@@ -612,6 +612,63 @@ class ReactorCodegenProcessorsTest {
     }
 
     @Test
+    void autoGeneratesDirectWriterForPlainCompiledJsonRecords() throws Exception {
+        Path source = source("generated/fixture/AutoCatalogItem.java", """
+                package generated.fixture;
+                import com.dslplatform.json.CompiledJson;
+                @CompiledJson
+                public record AutoCatalogItem(String sku, String title, double price, boolean active) {}
+                """);
+        Compilation output = compile(source, new DirectJsonWriterProcessor());
+
+        Path generatedWriter = output.generated().resolve(
+                "generated/fixture/AutoCatalogItemDirectJsonWriter.java");
+        assertTrue(Files.isRegularFile(generatedWriter));
+        try (URLClassLoader loader = new URLClassLoader(
+                new java.net.URL[] {output.classes().toUri().toURL()},
+                getClass().getClassLoader())) {
+            Class<?> itemType = loader.loadClass("generated.fixture.AutoCatalogItem");
+            Object item = itemType.getConstructor(String.class, String.class, double.class, boolean.class)
+                    .newInstance("SKU-1001", "Widget-\"eu\"", 149.95, true);
+            @SuppressWarnings("unchecked")
+            com.reactor.rust.json.DirectJsonWriter<Object> writer =
+                    (com.reactor.rust.json.DirectJsonWriter<Object>) loader
+                            .loadClass("generated.fixture.AutoCatalogItemDirectJsonWriter")
+                            .getField("INSTANCE")
+                            .get(null);
+            java.nio.ByteBuffer out = java.nio.ByteBuffer.allocate(256);
+            int written = writer.write(item, out, 0);
+            byte[] bytes = new byte[written];
+            out.position(0);
+            out.get(bytes);
+            assertEquals(
+                    "{\"sku\":\"SKU-1001\",\"title\":\"Widget-\\\"eu\\\"\",\"price\":149.95,\"active\":true}",
+                    new String(bytes, StandardCharsets.UTF_8));
+        }
+    }
+
+    @Test
+    void skipsImplicitDirectWriterWhenCompiledJsonHasCustomAttributeOrUnsupportedField() throws Exception {
+        Path customAttr = source("generated/fixture/RenamedDto.java", """
+                package generated.fixture;
+                import com.dslplatform.json.CompiledJson;
+                import com.dslplatform.json.JsonAttribute;
+                @CompiledJson
+                public record RenamedDto(@JsonAttribute(name = "user_name") String name) {}
+                """);
+        Path unsupported = source("generated/fixture/MapDto.java", """
+                package generated.fixture;
+                import com.dslplatform.json.CompiledJson;
+                import java.util.Map;
+                @CompiledJson
+                public record MapDto(String id, Map<String, String> meta) {}
+                """);
+        Compilation output = compile(List.of(customAttr, unsupported), new DirectJsonWriterProcessor());
+        assertFalse(Files.exists(output.generated().resolve("generated/fixture/RenamedDtoDirectJsonWriter.java")));
+        assertFalse(Files.exists(output.generated().resolve("generated/fixture/MapDtoDirectJsonWriter.java")));
+    }
+
+    @Test
     void generatesJdbcRecordMapper() throws Exception {
         Path source = source("generated/fixture/Customer.java", """
                 package generated.fixture;
