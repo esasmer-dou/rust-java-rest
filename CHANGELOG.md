@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.12.0] - 2026-12-12
+
+- Split `CompiledRouteInvoker` hot-path helpers, switched `DirectJsonWriterRegistry` to `ClassValue`, added 2 KiB L1-staged `JsonBufferWriter.reusableStaged(...)`, and enabled automatic `DirectJsonWriter` codegen for plain public `@CompiledJson` records (`N-04`; `n04-dto-c16`: RPS +0.59%, p99 -7.04%, steady RSS -1.61 MiB, measure peak -6.27 MiB, OpenJ9 JIT -89 methods / -55.7 KB).
+- Added Rust→Java binary request envelope and per-worker 8 KiB pinned input slab with zero-`NewStringUTF` / zero-`RequestValueMap` / direct `byte[]` ASCII primitive decoding in `CompiledRouteInvoker` (`N-01`; `n01-binary-c8`: **7/7 PASS**, RPS +9.45%, CPU/req -8.76%, p90 -2.30%, steady RSS -0.36 MiB, startup peak -1.66 MiB, OpenJ9 JIT -36 methods / -79.8 KB).
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `7e37900` (including `N-05` compact HTTP hot path & idle `malloc_trim(0)` and `N-03` zero-copy async `Bytes` & 4096-slot generational `PendingAsyncTable`); aligned platform BOM/parent with `java-rust-cache` `0.12.0` and `java-rust-dubbo` `0.12.0`. JNI ABI contracts (`29/7/6/6`) are unchanged.
+  [Release notes](docs/release-notes/v4.12.0.md).
+
 ## [4.11.0] - 2026-11-29
 
 - Zero-allocation REST hot-path improvements (`RawResponse`, `JsonBufferWriter`, `DslJsonService` `ClassValue` codec cache, `Metrics` atomic hot path, `AsyncFrameBufferPool`, `LongKeyAdmission`) and OpenJ9 JIT IR reduction (`faz2-rest-c16`: RPS +3.57%, p99 -6.42%, steady RSS -0.96 MiB, warmup peak -12.32 MiB).
