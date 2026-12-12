@@ -733,6 +733,16 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         @Override
+        public <T> CompletionStage<T> execute(Class<T> responseType) {
+            return transport.executeBody(this, responseDecoder(responseType));
+        }
+
+        @Override
+        public <T> CompletionStage<List<T>> executeList(Class<T> elementType) {
+            return transport.executeBody(this, bytes -> decodeList(bytes, elementType));
+        }
+
+        @Override
         <T> CompletableFuture<HttpClientResponse<T>> executeInternal(ResponseDecoder<T> decoder, boolean exposeErrors) {
             return transport.execute(this, decoder, exposeErrors);
         }
