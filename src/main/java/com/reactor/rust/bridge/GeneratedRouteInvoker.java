@@ -30,6 +30,12 @@ public interface GeneratedRouteInvoker {
     default Object invokeDouble(Object bean, double value) throws Throwable { return invoke1(bean, value); }
     default Object invokeShort(Object bean, short value) throws Throwable { return invoke1(bean, value); }
 
+    /** Returns true when {@link #invokeBinary(Object, BinaryArguments)} is implemented for unboxed binary dispatch. */
+    default boolean supportsBinaryArguments() { return false; }
+
+    /** Invokes the route directly from a thread-local binary envelope without boxing primitive parameters. */
+    default Object invokeBinary(Object bean, BinaryArguments args) throws Throwable { return unsupported(); }
+
     private static Object unsupported() {
         throw new IllegalStateException("Generated route invoker arity mismatch");
     }

@@ -427,6 +427,13 @@ final class SwitchDispatchEmitter {
                     writeSwitchRouteBody(writer, binding.kind(), adapter.getValue());
                     writer.write("        }\n");
                 }
+                if (admission == null && arity >= 1 && arity <= 8) {
+                    writer.write("        @Override public boolean supportsBinaryArguments() { return true; }\n");
+                    writer.write("        @Override public Object invokeBinary(Object bean, "
+                            + "com.reactor.rust.bridge.BinaryArguments args) throws Throwable {\n");
+                    writeSwitchBinaryRouteBody(writer, adapter.getValue());
+                    writer.write("        }\n");
+                }
                 writer.write("    }\n");
             }
             if (!switchExceptions.isEmpty()) {
@@ -459,6 +466,17 @@ final class SwitchDispatchEmitter {
             String call = "((" + route.owner() + ") bean)." + method.name() + "("
                     + (primitive == null ? routeArguments(method.parameters()) : "value") + ")";
             writeSwitchCase(writer, route.id(), routeInvocation(route.owner(), method, call, primitive != null), method.returnsVoid());
+        }
+        writer.write("                default: throw invalidRoute(routeId);\n            }\n");
+    }
+
+    void writeSwitchBinaryRouteBody(Writer writer, List<DispatchRouteModel> routes) throws IOException {
+        writer.write("            switch (routeId) {\n");
+        for (DispatchRouteModel route : routes) {
+            RouteMethodModel method = route.method();
+            String call = "((" + route.owner() + ") bean)." + method.name() + "("
+                    + routeBinaryArguments(method.parameters()) + ")";
+            writeSwitchCase(writer, route.id(), routeInvocation(route.owner(), method, call, false), method.returnsVoid());
         }
         writer.write("                default: throw invalidRoute(routeId);\n            }\n");
     }
@@ -531,6 +549,28 @@ final class SwitchDispatchEmitter {
                 ? "com.reactor.rust.dubbo.http.DubboResponses.replyAsync(" + invocation
                         + ", com.reactor.rust.dubbo.http.DubboResponses::reply)"
                 : "com.reactor.rust.dubbo.http.DubboResponses.reply(" + invocation + ")";
+    }
+
+    String routeBinaryArguments(List<RouteParameterModel> parameters) {
+        List<String> arguments = new ArrayList<>(parameters.size());
+        for (int index = 0; index < parameters.size(); index++) {
+            RouteParameterModel parameter = parameters.get(index);
+            String value = switch (parameter.kind()) {
+                case BOOLEAN -> "args.booleanArg(" + index + ")";
+                case BYTE -> "((Byte) args.objectArg(" + index + ")).byteValue()";
+                case SHORT -> "args.shortArg(" + index + ")";
+                case INT -> "args.intArg(" + index + ")";
+                case LONG -> "args.longArg(" + index + ")";
+                case CHAR -> "((Character) args.objectArg(" + index + ")).charValue()";
+                case FLOAT -> "((Float) args.objectArg(" + index + ")).floatValue()";
+                case DOUBLE -> "((Double) args.objectArg(" + index + ")).doubleValue()";
+                default -> "java.lang.String".equals(parameter.lookupType())
+                        ? "args.stringArg(" + index + ")"
+                        : "(" + parameter.declaredType() + ") args.objectArg(" + index + ")";
+            };
+            arguments.add(value);
+        }
+        return String.join(", ", arguments);
     }
 
     String routeArguments(List<RouteParameterModel> parameters) {

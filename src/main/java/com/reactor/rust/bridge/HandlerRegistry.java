@@ -27,6 +27,7 @@ import com.reactor.rust.json.DslJsonService;
 import com.reactor.rust.json.DirectJsonWriter;
 import com.reactor.rust.json.DirectJsonWriterRegistry;
 import com.reactor.rust.json.JsonBodyProducer;
+import com.reactor.rust.json.JsonBufferWriter;
 import com.reactor.rust.json.ManagedJsonBodyProducer;
 import com.reactor.rust.logging.FrameworkLogger;
 import com.reactor.rust.util.RequestValueMap;
@@ -34,6 +35,7 @@ import com.reactor.rust.util.UrlCodec;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
@@ -185,6 +187,8 @@ public class HandlerRegistry {
         final byte[] buf = new byte[MAX_BINARY_REQUEST_ENVELOPE_BYTES];
         final int[] valOff = new int[MAX_EXACT_ANNOTATED_PARAMS];
         final int[] valLen = new int[MAX_EXACT_ANNOTATED_PARAMS];
+        final BinaryArguments binaryArgs = new BinaryArguments();
+        byte[] bodyBuf;
         boolean inUse;
 
         static BinaryRequestScratch borrow() {
@@ -196,7 +200,17 @@ public class HandlerRegistry {
             return scratch;
         }
 
+        byte[] bodyScratch() {
+            byte[] b = bodyBuf;
+            if (b == null) {
+                b = new byte[MAX_BINARY_REQUEST_ENVELOPE_BYTES];
+                bodyBuf = b;
+            }
+            return b;
+        }
+
         void release() {
+            binaryArgs.clear();
             inUse = false;
         }
     }
@@ -331,6 +345,13 @@ public class HandlerRegistry {
         // Cached metadata for fast parameter resolution
         public final MethodMetadata metadata;
         public final CompiledRouteInvoker compiledInvoker;
+        final MethodHandle exactDirectQueryIntHandle;
+        final MethodHandle exactDirectQueryLongHandle;
+        final MethodHandle exactDirectQueryBooleanHandle;
+        final MethodHandle exactDirectQueryDoubleHandle;
+        final MethodHandle exactDirectQueryShortHandle;
+        final MethodHandle exactDirectBodylessIntHandle;
+        final MethodHandle exactScalarIntHandle;
 
         public HandlerDescriptor(Object bean,
                 Method method,
@@ -406,6 +427,44 @@ public class HandlerRegistry {
                     metadata,
                     bean,
                     GeneratedRouteInvokers.find(method));
+            boolean returnsPrimitiveInt = method != null && method.getReturnType() == int.class && !isAsync;
+            this.exactDirectQueryIntHandle = returnsPrimitiveInt && usesDirectQueryInt
+                    && !usesDirectScalarInt && this.generatedPrimitiveBinding == null
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class, int.class))
+                    : null;
+            this.exactDirectQueryLongHandle = returnsPrimitiveInt && usesDirectQueryLong
+                    && this.generatedPrimitiveBinding == null
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class, long.class))
+                    : null;
+            this.exactDirectQueryBooleanHandle = returnsPrimitiveInt && usesDirectQueryBoolean
+                    && this.generatedPrimitiveBinding == null
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class, boolean.class))
+                    : null;
+            this.exactDirectQueryDoubleHandle = returnsPrimitiveInt && usesDirectQueryDouble
+                    && this.generatedPrimitiveBinding == null
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class, double.class))
+                    : null;
+            this.exactDirectQueryShortHandle = returnsPrimitiveInt && usesDirectQueryShort
+                    && this.generatedPrimitiveBinding == null
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class, short.class))
+                    : null;
+            this.exactDirectBodylessIntHandle = returnsPrimitiveInt && usesDirectBodylessOutput
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(int.class, ByteBuffer.class, int.class))
+                    : null;
+            this.exactScalarIntHandle = usesDirectScalarInt
+                    ? adaptExactDirectHandle(handle, MethodType.methodType(Object.class, int.class))
+                    : null;
+        }
+
+        private static MethodHandle adaptExactDirectHandle(MethodHandle handle, MethodType targetType) {
+            if (handle == null) {
+                return null;
+            }
+            try {
+                return handle.asType(targetType);
+            } catch (RuntimeException ex) {
+                return null;
+            }
         }
 
         void recordInvocation() {
@@ -1215,8 +1274,9 @@ public class HandlerRegistry {
         BinaryRequestScratch scratch = BinaryRequestScratch.borrow();
         try {
             inBuffer.get(0, scratch.buf, 0, inLength);
+            byte[] bodyScratch = desc.compiledInvoker.hasBodySlot() ? scratch.bodyScratch() : null;
             Object result = desc.compiledInvoker.invokeBinary(
-                    scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen);
+                    scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen, bodyScratch, scratch.binaryArgs);
             return writeAnnotatedResult(desc, result, out, offset);
         } finally {
             scratch.release();
@@ -1436,13 +1496,21 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
+            if (desc.exactDirectQueryIntHandle != null) {
+                return (int) desc.exactDirectQueryIntHandle.invokeExact(out, offset, queryInt);
+            }
             if (desc.generatedPrimitiveBinding != null) {
                 Object result = desc.compiledInvoker.invokeInt(queryInt);
                 return writeAnnotatedResult(desc, result, out, offset);
             }
-            Object result = desc.usesDirectScalarInt
-                    ? desc.handle.invoke(queryInt)
-                    : desc.handle.invoke(out, offset, queryInt);
+            Object result;
+            if (desc.usesDirectScalarInt) {
+                result = desc.exactScalarIntHandle != null
+                        ? (Object) desc.exactScalarIntHandle.invokeExact(queryInt)
+                        : desc.handle.invoke(queryInt);
+            } else {
+                result = desc.handle.invoke(out, offset, queryInt);
+            }
             return processDirectResult(desc, result, out, offset);
         } catch (Throwable e) {
             return writeError(out, offset, e);
@@ -1466,6 +1534,9 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
+            if (desc.exactDirectQueryLongHandle != null) {
+                return (int) desc.exactDirectQueryLongHandle.invokeExact(out, offset, queryLong);
+            }
             if (desc.generatedPrimitiveBinding != null) {
                 Object result = desc.compiledInvoker.invokeLong(queryLong);
                 return writeAnnotatedResult(desc, result, out, offset);
@@ -1493,6 +1564,9 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
+            if (desc.exactDirectQueryBooleanHandle != null) {
+                return (int) desc.exactDirectQueryBooleanHandle.invokeExact(out, offset, queryBoolean);
+            }
             if (desc.generatedPrimitiveBinding != null) {
                 Object result = desc.compiledInvoker.invokeBoolean(queryBoolean);
                 return writeAnnotatedResult(desc, result, out, offset);
@@ -1520,6 +1594,9 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
+            if (desc.exactDirectQueryDoubleHandle != null) {
+                return (int) desc.exactDirectQueryDoubleHandle.invokeExact(out, offset, queryDouble);
+            }
             if (desc.generatedPrimitiveBinding != null) {
                 Object result = desc.compiledInvoker.invokeDouble(queryDouble);
                 return writeAnnotatedResult(desc, result, out, offset);
@@ -1547,6 +1624,9 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
+            if (desc.exactDirectQueryShortHandle != null) {
+                return (int) desc.exactDirectQueryShortHandle.invokeExact(out, offset, queryShort);
+            }
             if (desc.generatedPrimitiveBinding != null) {
                 Object result = desc.compiledInvoker.invokeShort(queryShort);
                 return writeAnnotatedResult(desc, result, out, offset);
@@ -1633,6 +1713,9 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) throws Throwable {
+        if (desc.exactDirectBodylessIntHandle != null) {
+            return (int) desc.exactDirectBodylessIntHandle.invokeExact(out, offset);
+        }
         Object result = desc.handle.invoke(out, offset);
         return processDirectResult(desc, result, out, offset);
     }
@@ -2380,6 +2463,11 @@ public class HandlerRegistry {
             return writeJsonBodyProducer(producer, statusCode, headerBytes, descDefaultContentType(defaultContentTypeHeader), out, offset);
         }
 
+        if (directWriter != null && expectedBodyType == body.getClass()) {
+            return JsonBufferWriter.writeDirectObjectFrame(
+                    directWriter, body, statusCode, headerBytes, out, offset);
+        }
+
         int bodyOffset = offset + frameAndHeadersSize;
         int bodyLen = writeResponseBody(body, directWriter, expectedBodyType, out, bodyOffset);
         if (bodyLen < 0) {
@@ -2483,6 +2571,10 @@ public class HandlerRegistry {
             int offset
     ) {
         byte[] safeHeaderBytes = headerBytes != null ? headerBytes : DEFAULT_JSON_CONTENT_TYPE_HEADER;
+        if (body != null && directWriter != null && expectedBodyType == body.getClass()) {
+            return JsonBufferWriter.writeDirectObjectFrame(
+                    directWriter, body, statusCode, safeHeaderBytes, out, offset);
+        }
         int bodyLen = 0;
         if (body != null) {
             bodyLen = writeResponseBody(
@@ -2749,14 +2841,7 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) {
-        out.position(offset);
-        out.put(RESPONSE_FRAME_MAGIC);
-        out.putShort((short) statusCode);
-        out.putInt(headerBytes.length);
-        out.putInt(bodyLen);
-        if (headerBytes.length > 0) {
-            out.put(headerBytes);
-        }
+        JsonBufferWriter.writeFrameHeader(statusCode, headerBytes, bodyLen, out, offset);
     }
 
     private byte[] encodeHeaders(Map<String, String> headers) {
@@ -3032,7 +3117,14 @@ public class HandlerRegistry {
         desc.recordInvocation();
 
         try {
-            Object raw = desc.handle.invoke(queryInt);
+            Object raw;
+            if (desc.generatedPrimitiveBinding != null) {
+                raw = desc.compiledInvoker.invokeInt(queryInt);
+            } else if (desc.exactScalarIntHandle != null) {
+                raw = (Object) desc.exactScalarIntHandle.invokeExact(queryInt);
+            } else {
+                raw = desc.handle.invoke(queryInt);
+            }
             return encodeAsyncRawResult(desc, raw, requestId, completions);
         } catch (Throwable e) {
             return completeAsyncFrame(requestId, encodeAsyncErrorFrame(e), completions);

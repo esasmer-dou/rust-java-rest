@@ -68,6 +68,7 @@ final class RequestBodyBinding {
             int bodyOffset,
             int length,
             ByteBuffer inBuffer,
+            byte[] bodyScratch,
             Class<?> type,
             boolean required,
             int maxRetainedBytes,
@@ -87,9 +88,18 @@ final class RequestBodyBinding {
             }
             return inBuffer.slice(bodyOffset, length).asReadOnlyBuffer();
         }
+        if (type == byte[].class) {
+            return java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length);
+        }
+        if (bodyOffset == 0) {
+            return DslJsonService.parseBytes(envelope, length, type);
+        }
+        if (bodyScratch != null && length <= bodyScratch.length) {
+            System.arraycopy(envelope, bodyOffset, bodyScratch, 0, length);
+            return DslJsonService.parseBytes(bodyScratch, length, type);
+        }
         byte[] bodyBytes = java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length);
-        if (type == byte[].class) return bodyBytes;
-        return DslJsonService.parse(bodyBytes, type);
+        return DslJsonService.parseBytes(bodyBytes, length, type);
     }
 
     static int checkedLength(ByteBuffer body, int length) {

@@ -38,7 +38,11 @@ public final class JsonBufferWriter {
     private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
     private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
     private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
+    private static final byte[] ZERO_DOUBLE_BYTES = {'0', '.', '0'};
+    private static final byte[] NEG_ZERO_DOUBLE_BYTES = {'-', '0', '.', '0'};
     private static final byte[] MIN_LONG_BYTES = "-9223372036854775808".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+    private static final byte[] RESPONSE_FRAME_MAGIC = {'R', 'J', 'R', 'S', 'P', 'V', '1', '!'};
+    private static final int RESPONSE_FRAME_HEADER_SIZE = 18;
 
     private final ThreadState threadState;
     private ByteBuffer out;
@@ -48,6 +52,13 @@ public final class JsonBufferWriter {
     private int limit;
     private int cursor;
     private int required;
+    private ByteBuffer framedOut;
+    private int framedOffset;
+    private int framedBodyOffset;
+    private int framedPrefixLen;
+    private boolean framedActive;
+    private boolean framedFlushed;
+    private boolean framedWritten;
 
     private JsonBufferWriter(ThreadState threadState) {
         this.threadState = threadState;
@@ -81,19 +92,169 @@ public final class JsonBufferWriter {
      */
     public static JsonBufferWriter reusableStaged(ByteBuffer out, int offset) {
         ThreadState state = THREAD_STATE.get();
+        JsonBufferWriter writer = state.writer;
+        if (out != null && writer.framedOut == out && offset == writer.framedBodyOffset) {
+            return writer.resetFramed(out, state.stageBuffer);
+        }
         byte[] staging = (out != null && !out.isReadOnly() && offset >= 0) ? state.stageBuffer : null;
-        return state.writer.reset(out, offset, staging);
+        return writer.reset(out, offset, staging);
     }
 
-    // End the framework write scope without pinning its heap/direct/native buffer on a worker.
-    static void releaseReusableBuffer(ByteBuffer buffer) {
-        JsonBufferWriter writer = THREAD_STATE.get().writer;
+    /**
+     * Writes an RJRSPV1 response frame and a {@link DirectJsonWriter} body in a single bulk
+     * {@code ByteBuffer.put} when the writer uses {@link #reusableStaged(ByteBuffer, int)} and the
+     * frame fits in the thread-local staging buffer.
+     *
+     * <p>Falls back transparently for custom {@link DirectJsonWriter} implementations that write
+     * directly to {@code out} or use {@link #reusable(ByteBuffer, int)} / {@link #wrap(ByteBuffer, int)},
+     * and releases the thread-local output reference without a second {@link ThreadLocal#get()}.</p>
+     */
+    public static int writeDirectObjectFrame(
+            DirectJsonWriter<Object> directWriter,
+            Object body,
+            int statusCode,
+            byte[] headerBytes,
+            ByteBuffer out,
+            int offset
+    ) {
+        int prefixLen = RESPONSE_FRAME_HEADER_SIZE + headerBytes.length;
+        ThreadState state = THREAD_STATE.get();
+        JsonBufferWriter writer = state.writer;
+        byte[] stageBuf = state.stageBuffer;
+        boolean canStageFrame = out != null
+                && !out.isReadOnly()
+                && offset >= 0
+                && out.order() == java.nio.ByteOrder.BIG_ENDIAN
+                && prefixLen <= stageBuf.length - 64;
+        if (!canStageFrame) {
+            int bodyLen;
+            try {
+                bodyLen = directWriter.write(body, out, offset + prefixLen);
+            } finally {
+                clearReusableWriter(writer, out);
+            }
+            if (bodyLen < 0) {
+                return -(prefixLen + -bodyLen);
+            }
+            writeFrameHeader(statusCode, headerBytes, bodyLen, out, offset);
+            return prefixLen + bodyLen;
+        }
+
+        encodeFramePrefix(stageBuf, statusCode, headerBytes, 0);
+        writer.framedOut = out;
+        writer.framedOffset = offset;
+        writer.framedBodyOffset = offset + prefixLen;
+        writer.framedPrefixLen = prefixLen;
+        writer.framedActive = false;
+        writer.framedFlushed = false;
+        writer.framedWritten = false;
+        int bodyLen;
+        boolean writtenWithFrame;
+        boolean stagePreserved;
+        try {
+            bodyLen = directWriter.write(body, out, offset + prefixLen);
+            writtenWithFrame = writer.framedWritten;
+            stagePreserved = writer.framedOut == out;
+        } finally {
+            writer.framedOut = null;
+            writer.framedActive = false;
+            writer.framedFlushed = false;
+            writer.framedWritten = false;
+            clearReusableWriter(writer, out);
+        }
+        if (bodyLen < 0) {
+            return -(prefixLen + -bodyLen);
+        }
+        int totalLen = prefixLen + bodyLen;
+        if (writtenWithFrame) {
+            return totalLen;
+        }
+        if (totalLen > out.limit() - offset) {
+            return -totalLen;
+        }
+        if (!stagePreserved) {
+            encodeFramePrefix(stageBuf, statusCode, headerBytes, bodyLen);
+        } else {
+            putIntBe(stageBuf, 14, bodyLen);
+        }
+        out.put(offset, stageBuf, 0, prefixLen);
+        return totalLen;
+    }
+
+    /**
+     * Writes an RJRSPV1 response frame header + header bytes using a single bulk {@code ByteBuffer.put}
+     * on the common big-endian path.
+     */
+    public static void writeFrameHeader(
+            int statusCode,
+            byte[] headerBytes,
+            int bodyLen,
+            ByteBuffer out,
+            int offset
+    ) {
+        int prefixLen = RESPONSE_FRAME_HEADER_SIZE + headerBytes.length;
+        ThreadState state = THREAD_STATE.get();
+        JsonBufferWriter writer = state.writer;
+        byte[] stageBuf = state.stageBuffer;
+        if (writer.stage == null
+                && out.order() == java.nio.ByteOrder.BIG_ENDIAN
+                && !out.isReadOnly()
+                && offset >= 0
+                && prefixLen <= stageBuf.length) {
+            encodeFramePrefix(stageBuf, statusCode, headerBytes, bodyLen);
+            out.put(offset, stageBuf, 0, prefixLen);
+            return;
+        }
+        writeFrameHeaderSlow(statusCode, headerBytes, bodyLen, out, offset);
+    }
+
+    private static void writeFrameHeaderSlow(
+            int statusCode,
+            byte[] headerBytes,
+            int bodyLen,
+            ByteBuffer out,
+            int offset
+    ) {
+        out.position(offset);
+        out.put(RESPONSE_FRAME_MAGIC);
+        out.putShort((short) statusCode);
+        out.putInt(headerBytes.length);
+        out.putInt(bodyLen);
+        if (headerBytes.length > 0) {
+            out.put(headerBytes);
+        }
+    }
+
+    private static void encodeFramePrefix(byte[] dst, int statusCode, byte[] headerBytes, int bodyLen) {
+        System.arraycopy(RESPONSE_FRAME_MAGIC, 0, dst, 0, RESPONSE_FRAME_MAGIC.length);
+        dst[8] = (byte) (statusCode >>> 8);
+        dst[9] = (byte) statusCode;
+        putIntBe(dst, 10, headerBytes.length);
+        putIntBe(dst, 14, bodyLen);
+        if (headerBytes.length > 0) {
+            System.arraycopy(headerBytes, 0, dst, RESPONSE_FRAME_HEADER_SIZE, headerBytes.length);
+        }
+    }
+
+    private static void putIntBe(byte[] dst, int off, int value) {
+        dst[off] = (byte) (value >>> 24);
+        dst[off + 1] = (byte) (value >>> 16);
+        dst[off + 2] = (byte) (value >>> 8);
+        dst[off + 3] = (byte) value;
+    }
+
+    private static void clearReusableWriter(JsonBufferWriter writer, ByteBuffer buffer) {
         if (writer.out == buffer) {
             writer.out = null;
             writer.stage = null;
             writer.stagePos = 0;
             writer.limit = 0;
         }
+    }
+
+    // End the framework write scope without pinning its heap/direct/native buffer on a worker.
+    static void releaseReusableBuffer(ByteBuffer buffer) {
+        clearReusableWriter(THREAD_STATE.get().writer, buffer);
     }
 
     private ThreadState scratchState() {
@@ -105,6 +266,12 @@ public final class JsonBufferWriter {
     }
 
     private JsonBufferWriter reset(ByteBuffer out, int offset, byte[] staging) {
+        if (staging != null && threadState != null && staging == threadState.stageBuffer) {
+            this.framedOut = null;
+        }
+        this.framedActive = false;
+        this.framedFlushed = false;
+        this.framedWritten = false;
         this.out = out;
         this.stage = staging;
         this.stagePos = 0;
@@ -115,7 +282,24 @@ public final class JsonBufferWriter {
         return this;
     }
 
+    private JsonBufferWriter resetFramed(ByteBuffer out, byte[] staging) {
+        this.out = out;
+        this.stage = staging;
+        this.stagePos = this.framedPrefixLen;
+        this.start = this.framedBodyOffset;
+        this.cursor = this.framedOffset;
+        this.required = this.framedBodyOffset;
+        this.limit = out.limit();
+        this.framedActive = true;
+        this.framedFlushed = false;
+        this.framedWritten = false;
+        return this;
+    }
+
     public int result() {
+        if (framedActive) {
+            return finishFramedResult();
+        }
         if (stagePos > 0) {
             flushStage();
         }
@@ -124,12 +308,44 @@ public final class JsonBufferWriter {
         return needed <= available ? needed : -needed;
     }
 
+    private int finishFramedResult() {
+        framedActive = false;
+        int bodyLen = required - start;
+        int totalLen = framedPrefixLen + bodyLen;
+        int available = Math.max(0, limit - framedOffset);
+        if (!framedFlushed) {
+            int count = stagePos;
+            stagePos = 0;
+            if (totalLen <= available && count == totalLen) {
+                byte[] buf = stage;
+                putIntBe(buf, 14, bodyLen);
+                out.put(framedOffset, buf, 0, totalLen);
+                cursor = framedOffset + totalLen;
+                framedWritten = true;
+                return bodyLen;
+            }
+            return bodyLen == 0 ? 0 : -bodyLen;
+        }
+        if (stagePos > 0) {
+            flushStage();
+        }
+        if (totalLen <= available) {
+            out.putInt(framedOffset + 14, bodyLen);
+            framedWritten = true;
+            return bodyLen;
+        }
+        return bodyLen == 0 ? 0 : -bodyLen;
+    }
+
     private void flushStage() {
         int count = stagePos;
         if (count == 0) {
             return;
         }
         stagePos = 0;
+        if (framedActive) {
+            framedFlushed = true;
+        }
         int writable = Math.min(count, Math.max(0, limit - cursor));
         if (writable > 0) {
             out.put(cursor, stage, 0, writable);
@@ -199,6 +415,11 @@ public final class JsonBufferWriter {
             required += Long.BYTES;
             return this;
         }
+        writePrebakedLongUnstaged(littleEndianWord);
+        return this;
+    }
+
+    private void writePrebakedLongUnstaged(long littleEndianWord) {
         int writable = Math.min(Long.BYTES, Math.max(0, limit - cursor));
         if (writable == Long.BYTES) {
             ByteBuffer target = out;
@@ -212,7 +433,6 @@ public final class JsonBufferWriter {
         }
         cursor += Long.BYTES;
         required += Long.BYTES;
-        return this;
     }
 
     /**
@@ -245,6 +465,11 @@ public final class JsonBufferWriter {
             required = nextRequired;
             return this;
         }
+        writePrebakedLiteralUnstaged(first, last, byteLength, nextRequired);
+        return this;
+    }
+
+    private void writePrebakedLiteralUnstaged(long first, long last, int byteLength, int nextRequired) {
         int nextCursor = Math.addExact(cursor, byteLength);
         int writable = Math.min(byteLength, Math.max(0, limit - cursor));
         if (writable == byteLength) {
@@ -266,7 +491,6 @@ public final class JsonBufferWriter {
         }
         cursor = nextCursor;
         required = nextRequired;
-        return this;
     }
 
     public JsonBufferWriter fieldString(String name, String value) {
@@ -341,13 +565,22 @@ public final class JsonBufferWriter {
                 required += written;
                 return this;
             }
-            int prefixWritten = p - stagePos;
-            stagePos = p;
-            required += prefixWritten;
-            writeStringContentFrom(value, i);
-            endString();
+            stringStagedEscapeTail(value, i, p);
             return this;
         }
+        stringSlow(value, len);
+        return this;
+    }
+
+    private void stringStagedEscapeTail(String value, int index, int newStagePos) {
+        int prefixWritten = newStagePos - stagePos;
+        stagePos = newStagePos;
+        required += prefixWritten;
+        writeStringContentFrom(value, index);
+        endString();
+    }
+
+    private void stringSlow(String value, int len) {
         if (len <= 128 && cursor >= 0 && (out == null || out.limit() == limit)
                 && (long) cursor + 6L * len + 2L <= Integer.MAX_VALUE) {
             StringScratch scratch = scratchState().stringScratch();
@@ -372,13 +605,12 @@ public final class JsonBufferWriter {
             }
             bytes[used++] = '"';
             writeBytes(bytes, 0, used);
-            return this;
+            return;
         }
 
         beginString();
         writeStringContent(value);
         endString();
-        return this;
     }
 
     private void writeStringContent(String value) {
@@ -536,8 +768,97 @@ public final class JsonBufferWriter {
             nullValue();
             return this;
         }
-        rawAscii(Double.toString(value));
+        if (value == 0.0) {
+            writeBytes(Double.doubleToRawLongBits(value) < 0 ? NEG_ZERO_DOUBLE_BYTES : ZERO_DOUBLE_BYTES);
+            return this;
+        }
+        boolean negative = value < 0.0;
+        double abs = negative ? -value : value;
+        if (abs >= 0.01 && abs < 1.0e7) {
+            int scaled = (int) (abs * 100.0 + 0.5);
+            if (scaled / 100.0 == abs) {
+                writeFixedScaled100(negative, scaled);
+                return this;
+            }
+        }
+        numberSlow(value);
         return this;
+    }
+
+    private void writeFixedScaled100(boolean negative, int scaled) {
+        int intPart = scaled / 100;
+        int frac = scaled - intPart * 100;
+        byte[] buf = stage;
+        if (buf != null && buf.length - stagePos >= 12) {
+            int p = stagePos;
+            if (negative) {
+                buf[p++] = '-';
+            }
+            p = writeNonNegativeIntDirect(buf, p, intPart);
+            buf[p++] = '.';
+            int tens = frac / 10;
+            int ones = frac - tens * 10;
+            buf[p++] = (byte) ('0' + tens);
+            if (ones != 0) {
+                buf[p++] = (byte) ('0' + ones);
+            }
+            int written = p - stagePos;
+            stagePos = p;
+            required += written;
+            return;
+        }
+        writeFixedScaled100Slow(negative, intPart, frac);
+    }
+
+    private void writeFixedScaled100Slow(boolean negative, int intPart, int frac) {
+        if (negative) {
+            writeByte('-');
+        }
+        writeLong(intPart);
+        writeByte('.');
+        int tens = frac / 10;
+        int ones = frac - tens * 10;
+        writeByte('0' + tens);
+        if (ones != 0) {
+            writeByte('0' + ones);
+        }
+    }
+
+    private static int writeNonNegativeIntDirect(byte[] buf, int pos, int value) {
+        if (value < 10) {
+            buf[pos] = (byte) ('0' + value);
+            return pos + 1;
+        }
+        if (value < 100) {
+            int tens = value / 10;
+            buf[pos] = (byte) ('0' + tens);
+            buf[pos + 1] = (byte) ('0' + (value - tens * 10));
+            return pos + 2;
+        }
+        int len;
+        if (value < 1_000) {
+            len = 3;
+        } else if (value < 10_000) {
+            len = 4;
+        } else if (value < 100_000) {
+            len = 5;
+        } else if (value < 1_000_000) {
+            len = 6;
+        } else {
+            len = 7;
+        }
+        int end = pos + len;
+        int cur = end;
+        while (value > 0) {
+            int next = value / 10;
+            buf[--cur] = (byte) ('0' + (value - next * 10));
+            value = next;
+        }
+        return end;
+    }
+
+    private void numberSlow(double value) {
+        rawAscii(Double.toString(value));
     }
 
     public JsonBufferWriter fixed2Cents(long cents) {
@@ -581,6 +902,11 @@ public final class JsonBufferWriter {
             required += len;
             return this;
         }
+        rawAsciiSlow(value, len);
+        return this;
+    }
+
+    private void rawAsciiSlow(String value, int len) {
         byte[] buf = scratchState().numberBuffer;
         if (len <= buf.length && cursor >= 0 && (out == null || out.limit() == limit)
                 && (long) cursor + len <= Integer.MAX_VALUE) {
@@ -588,12 +914,11 @@ public final class JsonBufferWriter {
                 buf[i] = (byte) value.charAt(i);
             }
             writeBytes(buf, 0, len);
-            return this;
+            return;
         }
         for (int i = 0; i < len; i++) {
             writeByte(value.charAt(i));
         }
-        return this;
     }
 
     public JsonBufferWriter rawAscii(byte[] value) {
@@ -602,6 +927,43 @@ public final class JsonBufferWriter {
     }
 
     private void writeLong(long value) {
+        byte[] buf = stage;
+        if (buf != null && buf.length - stagePos >= 20 && value != Long.MIN_VALUE) {
+            int p = stagePos;
+            if (value < 0) {
+                buf[p++] = '-';
+                value = -value;
+            }
+            if (value < 10) {
+                buf[p++] = (byte) ('0' + value);
+                required += p - stagePos;
+                stagePos = p;
+                return;
+            }
+            if (value < 10_000_000L) {
+                int end = writeNonNegativeIntDirect(buf, p, (int) value);
+                required += end - stagePos;
+                stagePos = end;
+                return;
+            }
+            byte[] digits = scratchState().numberBuffer;
+            int pos = digits.length;
+            do {
+                long next = value / 10;
+                digits[--pos] = (byte) ('0' + (value - next * 10));
+                value = next;
+            } while (value != 0);
+            int digitLen = digits.length - pos;
+            System.arraycopy(digits, pos, buf, p, digitLen);
+            p += digitLen;
+            required += p - stagePos;
+            stagePos = p;
+            return;
+        }
+        writeLongSlow(value);
+    }
+
+    private void writeLongSlow(long value) {
         if (value == Long.MIN_VALUE) {
             writeBytes(MIN_LONG_BYTES);
             return;

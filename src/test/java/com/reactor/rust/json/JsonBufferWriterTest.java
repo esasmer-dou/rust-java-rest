@@ -432,6 +432,126 @@ class JsonBufferWriterTest {
                 .endObject().result();
     }
 
+    @Test
+    void doubleFastPathMatchesDoubleToStringAcrossEdgesAndRandomValues() {
+        double[] edges = {
+                0.0, -0.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                Double.MIN_VALUE, -Double.MIN_VALUE, Double.MAX_VALUE, -Double.MAX_VALUE,
+                1e-4, 1e-3, 0.009, 0.0099, 0.01, -0.01, 0.05, 0.1, 0.10, 0.19, 0.99, 0.999,
+                1.0, -1.0, 1.05, 1.5, 9.99, 10.0, 19.99, -19.99, 19.995, 49.95, 100.0, 123.45,
+                999999.99, 9999999.0, 9999999.9, 9999999.99, -9999999.99, 9999999.999, 1e7, -1e7,
+                Math.PI, -Math.E, 1.0 / 3.0, 1e-20, 1e20
+        };
+        ByteBuffer direct = ByteBuffer.allocateDirect(64);
+        ByteBuffer heap = ByteBuffer.allocate(64);
+        for (double v : edges) {
+            assertDoubleParity(v, direct, true);
+            assertDoubleParity(v, heap, false);
+        }
+        java.util.SplittableRandom rng = new java.util.SplittableRandom(0x4D3034L);
+        for (int i = 0; i < 10_000; i++) {
+            int cents = rng.nextInt(1, 1_000_000_000);
+            double v = (rng.nextBoolean() ? -1.0 : 1.0) * (cents / 100.0);
+            assertDoubleParity(v, direct, true);
+        }
+        for (int i = 0; i < 10_000; i++) {
+            double v = (rng.nextBoolean() ? -1.0 : 1.0) * rng.nextDouble(0.0, 1.2e7);
+            assertDoubleParity(v, direct, true);
+            assertDoubleParity(v, heap, false);
+        }
+    }
+
+    private static void assertDoubleParity(double value, ByteBuffer out, boolean staged) {
+        String expected = Double.isFinite(value) ? Double.toString(value) : "null";
+        out.clear();
+        JsonBufferWriter writer = staged
+                ? JsonBufferWriter.reusableStaged(out, 0)
+                : JsonBufferWriter.wrap(out, 0);
+        int written = writer.number(value).result();
+        assertEquals(expected.length(), written, () -> "len mismatch for " + value);
+        byte[] actual = new byte[written];
+        out.get(0, actual);
+        assertEquals(expected, new String(actual, StandardCharsets.US_ASCII),
+                () -> "text mismatch for " + value + " (staged=" + staged + ")");
+    }
+
+    @Test
+    void writeDirectObjectFrameCoversSinglePutOverflowRetryFallbackAndReentrancy() {
+        byte[] headerBytes = "Content-Type: application/json; charset=utf-8\n".getBytes(StandardCharsets.UTF_8);
+        int prefixLen = 18 + headerBytes.length;
+
+        // 1. Small staged DTO (single out.put)
+        DirectJsonWriter<Object> smallWriter = (val, out, off) ->
+                JsonBufferWriter.reusableStaged(out, off)
+                        .beginObject().fieldLong("id", 42L).comma().fieldDouble("price", 19.99)
+                        .comma().fieldString("name", (String) val).endObject().result();
+        String expectedSmall = "{\"id\":42,\"price\":19.99,\"name\":\"alpha\"}";
+        for (int offset : new int[]{0, 8}) {
+            ByteBuffer out = ByteBuffer.allocateDirect(512);
+            int total = JsonBufferWriter.writeDirectObjectFrame(smallWriter, "alpha", 200, headerBytes, out, offset);
+            assertEquals(prefixLen + expectedSmall.length(), total);
+            assertFrame(out, offset, 200, headerBytes, expectedSmall);
+        }
+
+        // 2. Overflow > 2048B staged DTO (multi-chunk flush + bodyLen backfill)
+        String bigVal = "x".repeat(3100);
+        String expectedBig = "{\"id\":42,\"price\":19.99,\"name\":\"" + bigVal + "\"}";
+        ByteBuffer bigOut = ByteBuffer.allocateDirect(4096);
+        int bigTotal = JsonBufferWriter.writeDirectObjectFrame(smallWriter, bigVal, 201, headerBytes, bigOut, 4);
+        assertEquals(prefixLen + expectedBig.length(), bigTotal);
+        assertFrame(bigOut, 4, 201, headerBytes, expectedBig);
+
+        // 3. Output buffer too small (both smaller than prefix and smaller than total)
+        ByteBuffer tiny = ByteBuffer.allocateDirect(32);
+        assertEquals(-(prefixLen + expectedSmall.length()),
+                JsonBufferWriter.writeDirectObjectFrame(smallWriter, "alpha", 200, headerBytes, tiny, 0));
+        ByteBuffer almost = ByteBuffer.allocateDirect(prefixLen + expectedSmall.length() - 1);
+        assertEquals(-(prefixLen + expectedSmall.length()),
+                JsonBufferWriter.writeDirectObjectFrame(smallWriter, "alpha", 200, headerBytes, almost, 0));
+        DirectJsonWriter<Object> emptyWriter = (val, out, off) -> JsonBufferWriter.reusableStaged(out, off).result();
+        assertEquals(-prefixLen,
+                JsonBufferWriter.writeDirectObjectFrame(emptyWriter, "", 200, headerBytes, tiny, 0));
+
+        // 4. Custom non-staged DirectJsonWriter (reusable + raw ByteBuffer)
+        DirectJsonWriter<Object> unstagedWriter = (val, out, off) ->
+                JsonBufferWriter.reusable(out, off).beginObject().fieldString("v", (String) val).endObject().result();
+        ByteBuffer unstagedOut = ByteBuffer.allocateDirect(256);
+        int unstagedTotal = JsonBufferWriter.writeDirectObjectFrame(unstagedWriter, "ok", 202, headerBytes, unstagedOut, 0);
+        assertEquals(prefixLen + "{\"v\":\"ok\"}".length(), unstagedTotal);
+        assertFrame(unstagedOut, 0, 202, headerBytes, "{\"v\":\"ok\"}");
+
+        // 5. Reentrant nested reusableStaged inside custom writer
+        DirectJsonWriter<Object> reentrantWriter = (val, out, off) -> {
+            ByteBuffer side = ByteBuffer.allocate(64);
+            JsonBufferWriter.reusableStaged(side, 0).string("side").result();
+            byte[] bytes = "{\"reentrant\":true}".getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > out.limit() - off) return -bytes.length;
+            out.put(off, bytes, 0, bytes.length);
+            return bytes.length;
+        };
+        ByteBuffer reentrantOut = ByteBuffer.allocateDirect(256);
+        int reentrantTotal = JsonBufferWriter.writeDirectObjectFrame(reentrantWriter, "x", 200, headerBytes, reentrantOut, 0);
+        assertEquals(prefixLen + "{\"reentrant\":true}".length(), reentrantTotal);
+        assertFrame(reentrantOut, 0, 200, headerBytes, "{\"reentrant\":true}");
+    }
+
+    private static void assertFrame(
+            ByteBuffer out, int offset, int expectedStatus, byte[] expectedHeaders, String expectedBody) {
+        byte[] magic = new byte[8];
+        out.get(offset, magic);
+        assertArrayEquals("RJRSPV1!".getBytes(StandardCharsets.US_ASCII), magic);
+        assertEquals(expectedStatus, out.getShort(offset + 8) & 0xFFFF);
+        int hdrLen = out.getInt(offset + 10);
+        int bodyLen = out.getInt(offset + 14);
+        assertEquals(expectedHeaders.length, hdrLen);
+        byte[] hdrs = new byte[hdrLen];
+        out.get(offset + 18, hdrs);
+        assertArrayEquals(expectedHeaders, hdrs);
+        byte[] body = new byte[bodyLen];
+        out.get(offset + 18 + hdrLen, body);
+        assertEquals(expectedBody, new String(body, StandardCharsets.UTF_8));
+    }
+
     private static int writeScalarDocument(JsonBufferWriter json) {
         return json.beginObject().fieldString("city", "\u0130\ud83d\ude80\n\"\\").comma()
                 .fieldLong("id", Long.MIN_VALUE).endObject().result();
