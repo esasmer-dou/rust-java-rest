@@ -15,10 +15,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
  */
 public final class DirectJsonWriterRegistry {
 
+    private static final Object MISS = new Object();
     private static final CopyOnWriteArrayList<DirectJsonWriterProvider> PROVIDERS = new CopyOnWriteArrayList<>();
     private static final ConcurrentMap<Class<?>, DirectJsonWriter<?>> WRITERS = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Class<?>, DirectJsonWriter<?>> CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentMap<Class<?>, Boolean> MISSES = new ConcurrentHashMap<>();
+    private static volatile ClassValue<Object> RESOLVED_CACHE = newResolvedCache();
 
     static {
         ClassLoader classLoader = DirectJsonWriterRegistry.class.getClassLoader();
@@ -33,13 +33,31 @@ public final class DirectJsonWriterRegistry {
     private DirectJsonWriterRegistry() {
     }
 
+    private static ClassValue<Object> newResolvedCache() {
+        return new ClassValue<>() {
+            @Override
+            protected Object computeValue(Class<?> type) {
+                DirectJsonWriter<?> explicit = WRITERS.get(type);
+                if (explicit != null) {
+                    return explicit;
+                }
+                for (DirectJsonWriterProvider provider : PROVIDERS) {
+                    DirectJsonWriter<?> writer = provider.findWriter(type);
+                    if (writer != null) {
+                        return writer;
+                    }
+                }
+                return MISS;
+            }
+        };
+    }
+
     public static <T> void register(Class<T> type, DirectJsonWriter<? super T> writer) {
         if (type == null || writer == null) {
             throw new IllegalArgumentException("type and writer are required");
         }
         WRITERS.put(type, writer);
-        CACHE.remove(type);
-        MISSES.remove(type);
+        RESOLVED_CACHE.remove(type);
     }
 
     public static void registerProvider(DirectJsonWriterProvider provider) {
@@ -47,8 +65,7 @@ public final class DirectJsonWriterRegistry {
             throw new IllegalArgumentException("provider is required");
         }
         PROVIDERS.add(provider);
-        CACHE.clear();
-        MISSES.clear();
+        RESOLVED_CACHE = newResolvedCache();
     }
 
     public static int providerCount() {
@@ -60,34 +77,13 @@ public final class DirectJsonWriterRegistry {
         if (type == null) {
             return null;
         }
-        DirectJsonWriter<?> explicit = WRITERS.get(type);
-        if (explicit != null) {
-            return (DirectJsonWriter<T>) explicit;
-        }
-        DirectJsonWriter<?> cached = CACHE.get(type);
-        if (cached != null) {
-            return (DirectJsonWriter<T>) cached;
-        }
-        if (MISSES.containsKey(type)) {
-            return null;
-        }
-
-        for (DirectJsonWriterProvider provider : PROVIDERS) {
-            DirectJsonWriter<?> writer = provider.findWriter(type);
-            if (writer != null) {
-                DirectJsonWriter<?> previous = CACHE.putIfAbsent(type, writer);
-                return (DirectJsonWriter<T>) (previous != null ? previous : writer);
-            }
-        }
-
-        MISSES.put(type, Boolean.TRUE);
-        return null;
+        Object resolved = RESOLVED_CACHE.get(type);
+        return resolved == MISS ? null : (DirectJsonWriter<T>) resolved;
     }
 
     static void clearForTests() {
         WRITERS.clear();
-        CACHE.clear();
-        MISSES.clear();
         PROVIDERS.clear();
+        RESOLVED_CACHE = newResolvedCache();
     }
 }

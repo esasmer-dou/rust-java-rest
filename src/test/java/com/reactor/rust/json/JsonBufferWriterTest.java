@@ -394,6 +394,44 @@ class JsonBufferWriterTest {
         }
     }
 
+    @Test
+    void reusableStagedMatchesUnstagedAcrossBoundariesEscapesAndLargeSpills() {
+        String longAscii = "a".repeat(2500);
+        String mixed = "prefix-\u0130\"\\\n\ud83d\ude80-end";
+        for (boolean direct : new boolean[]{false, true}) {
+            ByteBuffer expectedBuf = ByteBuffer.allocate(4096);
+            int expectedLen = writeStagedSample(JsonBufferWriter.wrap(expectedBuf, 4), longAscii, mixed);
+            byte[] expected = new byte[expectedLen];
+            expectedBuf.get(4, expected);
+
+            for (int available : new int[]{0, 1, 7, 64, expectedLen - 1, expectedLen, expectedLen + 32}) {
+                ByteBuffer out = direct ? ByteBuffer.allocateDirect(4 + Math.max(available, 1) + 8)
+                        : ByteBuffer.allocate(4 + Math.max(available, 1) + 8);
+                for (int i = 0; i < out.capacity(); i++) out.put(i, (byte) '!');
+                out.limit(4 + available).position(2);
+                int actualLen = writeStagedSample(JsonBufferWriter.reusableStaged(out, 4), longAscii, mixed);
+                assertEquals(available >= expectedLen ? expectedLen : -expectedLen, actualLen);
+                int written = Math.min(available, expectedLen);
+                byte[] actual = new byte[written];
+                out.get(4, actual);
+                assertArrayEquals(Arrays.copyOf(expected, written), actual);
+                assertEquals(2, out.position());
+                assertEquals(4 + available, out.limit());
+            }
+        }
+    }
+
+    private static int writeStagedSample(JsonBufferWriter json, String longAscii, String mixed) {
+        return json.beginObject()
+                .fieldLong("id", 1001L).comma()
+                .fieldString("sku", "SKU-1001").comma()
+                .fieldString("mixed", mixed).comma()
+                .fieldString("big", longAscii).comma()
+                .fieldDouble("price", 49.95d).comma()
+                .fieldBoolean("active", true)
+                .endObject().result();
+    }
+
     private static int writeScalarDocument(JsonBufferWriter json) {
         return json.beginObject().fieldString("city", "\u0130\ud83d\ude80\n\"\\").comma()
                 .fieldLong("id", Long.MIN_VALUE).endObject().result();

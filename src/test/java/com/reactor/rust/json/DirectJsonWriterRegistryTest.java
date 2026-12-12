@@ -64,6 +64,21 @@ class DirectJsonWriterRegistryTest {
         assertEquals(1, provider.calls);
     }
 
+    @Test
+    void classValueCacheCachesMissesAndInvalidatesOnRegister() {
+        CountingProvider provider = new CountingProvider();
+        DirectJsonWriterRegistry.registerProvider(provider);
+
+        assertEquals(null, DirectJsonWriterRegistry.findWriter(String.class));
+        assertEquals(null, DirectJsonWriterRegistry.findWriter(String.class));
+        assertEquals(1, provider.calls);
+
+        DirectJsonWriter<String> custom = (value, out, offset) ->
+                JsonBufferWriter.reusable(out, offset).string(value).result();
+        DirectJsonWriterRegistry.register(String.class, custom);
+        assertEquals(custom, DirectJsonWriterRegistry.findWriter(String.class));
+    }
+
     private static final class CountingProvider implements DirectJsonWriterProvider {
         private int calls;
 
