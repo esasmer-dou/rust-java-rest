@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.13.0] - 2026-12-12
+
+- Optimized REST DTO serialization/decoding with single-put staged JSON frames, zero-alloc `double` encoding, ASCII `byte[]` string decoding, and unboxed binary request arguments (`M-04`; `m04-dto-c8`: RPS +2.96%, p99 -14.52%, CPU/req -5.44%, steady anon -12.04 MiB, post-idle anon -0.70 MiB PASS, measure peak -16.25 MiB).
+- Skipped `HttpHeaders` materialization on `NativeRequest` `execute`/`executeList` (`M-05`) and paired with `rust-spring` `M-05` (`GetStringLength` outbound HTTP, lock-free Redis `fast_clients()`, bulk async `GET`) and `java-rust-cache` `0.13.0` (`m05-cache-http-c8`: RPS +20.61% PASS, p90 -18.32%, CPU/req -16.89%, measure peak -13.14 MiB, OpenJ9 JIT -157.6 KB / -12.3%).
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `d72c2ae` (`Native Build #49013996494`, GLIBC `2.17` floor, SHA-256 verified), carrying `M-01` (zero-alloc borrowed routing, compact 24 B JNI work, single-alloc permitted JSON: **6/6 PASS**, RPS +11.18%, p99 -7.49%, CPU/req -10.15%) and `M-03` (Dubbo `tokio-demux` body-budget unlock, persistent daemon `JNIEnv`, wait-free slots, 4 KiB `BufReader`, zero-alloc `dubbo_json`: RPS +93.70% PASS, p99 -25.69% PASS, CPU/req -45.65%, steady RSS -0.32 MiB PASS); aligned platform BOM/parent with `java-rust-cache` `0.13.0`, `java-rust-dubbo` `0.13.0`, and `java-rust-dubbo-spring-boot` `0.12.0`. JNI ABI contracts (`29/7/3/6/6`, `K-001`) are unchanged.
+  [Release notes](docs/release-notes/v4.13.0.md).
+
 ## [4.12.0] - 2026-12-12
 
 - Split `CompiledRouteInvoker` hot-path helpers, switched `DirectJsonWriterRegistry` to `ClassValue`, added 2 KiB L1-staged `JsonBufferWriter.reusableStaged(...)`, and enabled automatic `DirectJsonWriter` codegen for plain public `@CompiledJson` records (`N-04`; `n04-dto-c16`: RPS +0.59%, p99 -7.04%, steady RSS -1.61 MiB, measure peak -6.27 MiB, OpenJ9 JIT -89 methods / -55.7 KB).
