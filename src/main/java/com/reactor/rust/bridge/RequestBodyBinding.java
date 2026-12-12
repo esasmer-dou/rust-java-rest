@@ -63,6 +63,35 @@ final class RequestBodyBinding {
         return DslJsonService.parse(body, length, type);
     }
 
+    static Object resolveBinarySlice(
+            byte[] envelope,
+            int bodyOffset,
+            int length,
+            ByteBuffer inBuffer,
+            Class<?> type,
+            boolean required,
+            int maxRetainedBytes,
+            boolean allowBorrow) {
+        checkBody(length, required, maxRetainedBytes);
+        if (length == 0) return null;
+        if (type == ByteBuffer.class) {
+            if (maxRetainedBytes > 0) {
+                return ByteBuffer.wrap(
+                        java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length)
+                ).asReadOnlyBuffer();
+            }
+            if (!allowBorrow) {
+                throw new IllegalStateException(
+                        "Async @RequestBody ByteBuffer requires Java-owned input or maxRetainedBytes > 0; "
+                                + "native borrowing is unsupported");
+            }
+            return inBuffer.slice(bodyOffset, length).asReadOnlyBuffer();
+        }
+        byte[] bodyBytes = java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length);
+        if (type == byte[].class) return bodyBytes;
+        return DslJsonService.parse(bodyBytes, type);
+    }
+
     static int checkedLength(ByteBuffer body, int length) {
         if (length < 0 || body == null && length != 0 || body != null && length > body.limit()) {
             throw new BadRequestException("Invalid request body length");

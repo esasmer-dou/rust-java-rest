@@ -14,6 +14,7 @@ import com.reactor.rust.annotations.DirectQueryLong;
 import com.reactor.rust.annotations.DirectQueryShort;
 import com.reactor.rust.async.AsyncHandlerExecutor;
 import com.reactor.rust.config.PropertiesLoader;
+import com.reactor.rust.exception.BadRequestException;
 import com.reactor.rust.exception.HttpErrorMapper;
 import com.reactor.rust.exception.ExceptionHandlerRegistry;
 import com.reactor.rust.http.DirectJsonResponse;
@@ -175,6 +176,30 @@ public class HandlerRegistry {
     }
 
     private static final int MAX_ASYNC_RESPONSE_FRAME_BYTES = 8 * 1024 * 1024 + 64 * 1024;
+    private static final int MAX_BINARY_REQUEST_ENVELOPE_BYTES = 8 * 1024;
+
+    private static final ThreadLocal<BinaryRequestScratch> BINARY_REQUEST_SCRATCH =
+            ThreadLocal.withInitial(BinaryRequestScratch::new);
+
+    private static final class BinaryRequestScratch {
+        final byte[] buf = new byte[MAX_BINARY_REQUEST_ENVELOPE_BYTES];
+        final int[] valOff = new int[MAX_EXACT_ANNOTATED_PARAMS];
+        final int[] valLen = new int[MAX_EXACT_ANNOTATED_PARAMS];
+        boolean inUse;
+
+        static BinaryRequestScratch borrow() {
+            BinaryRequestScratch scratch = BINARY_REQUEST_SCRATCH.get();
+            if (scratch.inUse) {
+                scratch = new BinaryRequestScratch();
+            }
+            scratch.inUse = true;
+            return scratch;
+        }
+
+        void release() {
+            inUse = false;
+        }
+    }
 
     private static final ThreadLocal<RequestMaps> REQUEST_MAP_POOL =
         ThreadLocal.withInitial(RequestMaps::new);
@@ -1142,6 +1167,202 @@ public class HandlerRegistry {
         }
         return invokeBufferedDirectGuarded(
                 desc, guard, out, offset, inBuffer, inLength, pathParams, queryString, headers);
+    }
+
+    /**
+     * Binary request envelope entry point from JNI.
+     * The input buffer is a worker-owned direct slab valid only for this synchronous call.
+     */
+    public int invokeBufferedBinary(
+            int handlerId,
+            ByteBuffer out,
+            int offset,
+            ByteBuffer inBuffer,
+            int inLength
+    ) {
+        HandlerDescriptor desc = descriptor(handlerId);
+        if (desc == null) {
+            return writeError(out, offset, "Unknown handlerId");
+        }
+        if (inBuffer == null || inLength < 10 || inLength > MAX_BINARY_REQUEST_ENVELOPE_BYTES
+                || inLength > inBuffer.capacity()) {
+            return writeError(out, offset, new BadRequestException("Invalid binary request envelope"));
+        }
+        desc.recordInvocation();
+
+        if (desc.guard == null && desc.usesAnnotatedParams && !desc.usesDirectBodyBuffer) {
+            try {
+                if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
+                    return invokeAnnotatedNoArgs(desc, out, offset);
+                }
+                if (desc.compiledInvoker.supportsBinaryFastPath()) {
+                    return invokeAnnotatedBinaryFast(desc, out, offset, inBuffer, inLength);
+                }
+            } catch (Throwable failure) {
+                return writeError(out, offset, failure);
+            }
+        }
+        return invokeBufferedBinaryFallback(desc, out, offset, inBuffer, inLength);
+    }
+
+    private int invokeAnnotatedBinaryFast(
+            HandlerDescriptor desc,
+            ByteBuffer out,
+            int offset,
+            ByteBuffer inBuffer,
+            int inLength
+    ) throws Throwable {
+        BinaryRequestScratch scratch = BinaryRequestScratch.borrow();
+        try {
+            inBuffer.get(0, scratch.buf, 0, inLength);
+            Object result = desc.compiledInvoker.invokeBinary(
+                    scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen);
+            return writeAnnotatedResult(desc, result, out, offset);
+        } finally {
+            scratch.release();
+        }
+    }
+
+    private int invokeBufferedBinaryFallback(
+            HandlerDescriptor desc,
+            ByteBuffer out,
+            int offset,
+            ByteBuffer inBuffer,
+            int inLength
+    ) {
+        String pathParams;
+        String queryString;
+        String headers;
+        int bodyOff;
+        int bodyLen;
+        byte[] bodyBytes = null;
+        BinaryRequestScratch scratch = BinaryRequestScratch.borrow();
+        try {
+            byte[] buf = scratch.buf;
+            inBuffer.get(0, buf, 0, inLength);
+            int pathCount = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
+            int queryCount = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+            int headerCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+            bodyLen = ((buf[6] & 0xFF) << 24) | ((buf[7] & 0xFF) << 16)
+                    | ((buf[8] & 0xFF) << 8) | (buf[9] & 0xFF);
+            int[] cursorBox = new int[] {10};
+            pathParams = decodeBinaryPairsAsQuery(buf, cursorBox, inLength, pathCount, false);
+            queryString = decodeBinaryPairsAsQuery(buf, cursorBox, inLength, queryCount, true);
+            headers = decodeBinaryHeaders(buf, cursorBox, inLength, headerCount);
+            bodyOff = cursorBox[0];
+            if (bodyLen < 0 || inLength - bodyOff < bodyLen) {
+                return writeError(out, offset, new BadRequestException("Invalid binary request body bounds"));
+            }
+            if (!desc.usesDirectBodyBuffer) {
+                bodyBytes = bodyLen == 0
+                        ? EMPTY_BYTES
+                        : java.util.Arrays.copyOfRange(buf, bodyOff, bodyOff + bodyLen);
+            }
+        } catch (Throwable failure) {
+            return writeError(out, offset, failure);
+        } finally {
+            scratch.release();
+        }
+
+        RequestGuard guard = desc.guard;
+        if (desc.usesDirectBodyBuffer) {
+            ByteBuffer bodyView = bodyLen == 0 ? null : inBuffer.slice(bodyOff, bodyLen);
+            if (guard == null) {
+                try {
+                    return invokeBufferedDirectCore(
+                            desc, out, offset, bodyView, bodyLen, pathParams, queryString, headers);
+                } catch (Throwable failure) {
+                    return writeError(out, offset, failure);
+                }
+            }
+            return invokeBufferedDirectGuarded(
+                    desc, guard, out, offset, bodyView, bodyLen, pathParams, queryString, headers);
+        }
+        if (guard == null) {
+            try {
+                return invokeBufferedCore(desc, out, offset, bodyBytes, pathParams, queryString, headers);
+            } catch (Throwable failure) {
+                return writeError(out, offset, failure);
+            }
+        }
+        return invokeBufferedGuarded(desc, guard, out, offset, bodyBytes, pathParams, queryString, headers);
+    }
+
+    private static String decodeBinaryPairsAsQuery(
+            byte[] buf, int[] cursorBox, int limit, int count, boolean escapePlus) {
+        if (count == 0) {
+            return "";
+        }
+        int cursor = cursorBox[0];
+        StringBuilder sb = new StringBuilder(count * 24);
+        for (int i = 0; i < count; i++) {
+            if (limit - cursor < 2) {
+                throw new BadRequestException("Truncated binary request key length");
+            }
+            int kLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < kLen + 2) {
+                throw new BadRequestException("Truncated binary request key");
+            }
+            String key = new String(buf, cursor, kLen, StandardCharsets.UTF_8);
+            cursor += kLen;
+            int vLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < vLen) {
+                throw new BadRequestException("Truncated binary request value");
+            }
+            String val = new String(buf, cursor, vLen, StandardCharsets.UTF_8);
+            cursor += vLen;
+            if (i > 0) {
+                sb.append('&');
+            }
+            appendEscapedParam(sb, key, escapePlus);
+            sb.append('=');
+            appendEscapedParam(sb, val, escapePlus);
+        }
+        cursorBox[0] = cursor;
+        return sb.toString();
+    }
+
+    private static void appendEscapedParam(StringBuilder sb, String s, boolean escapePlus) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '%') sb.append("%25");
+            else if (c == '&') sb.append("%26");
+            else if (c == '=') sb.append("%3D");
+            else if (escapePlus && c == '+') sb.append("%2B");
+            else sb.append(c);
+        }
+    }
+
+    private static String decodeBinaryHeaders(byte[] buf, int[] cursorBox, int limit, int count) {
+        if (count == 0) {
+            return "";
+        }
+        int cursor = cursorBox[0];
+        StringBuilder sb = new StringBuilder(count * 32);
+        for (int i = 0; i < count; i++) {
+            if (limit - cursor < 2) {
+                throw new BadRequestException("Truncated binary request header name length");
+            }
+            int kLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < kLen + 2) {
+                throw new BadRequestException("Truncated binary request header name");
+            }
+            String key = new String(buf, cursor, kLen, StandardCharsets.UTF_8);
+            cursor += kLen;
+            int vLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < vLen) {
+                throw new BadRequestException("Truncated binary request header value");
+            }
+            String val = new String(buf, cursor, vLen, StandardCharsets.UTF_8);
+            cursor += vLen;
+            sb.append(key).append(": ").append(val).append('\n');
+        }
+        cursorBox[0] = cursor;
+        return sb.toString();
     }
 
     private int invokeBufferedDirectCore(

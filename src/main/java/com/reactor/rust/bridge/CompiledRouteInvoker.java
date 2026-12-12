@@ -10,6 +10,8 @@ import com.reactor.rust.validation.ValidationResult;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Locale;
 
 /**
@@ -22,22 +24,59 @@ import java.util.Locale;
  */
 final class CompiledRouteInvoker {
 
+    private static final byte SECTION_PATH = 0;
+    private static final byte SECTION_QUERY = 1;
+    private static final byte SECTION_HEADER = 2;
+    private static final byte SECTION_BODY = 3;
+    private static final byte SECTION_OTHER = 4;
+
+    private static final byte PRIM_GENERIC = 0;
+    private static final byte PRIM_STRING = 1;
+    private static final byte PRIM_INT = 2;
+    private static final byte PRIM_LONG = 3;
+    private static final byte PRIM_SHORT = 4;
+    private static final byte PRIM_BOOLEAN = 5;
+
+    private static final byte[] COOKIE_HEADER_UTF8 = "cookie".getBytes(StandardCharsets.UTF_8);
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
     private final MethodHandle handle;
     private final MethodHandle exactHandle;
     private final Object bean;
     private final GeneratedRouteInvoker generatedInvoker;
     private final ArgumentResolver[] resolvers;
+    private final boolean binaryFastPath;
+    private final byte[][] binaryKeyUtf8;
+    private final byte[] binarySection;
+    private final byte[] binaryPrimKind;
+    private final boolean hasPathSlots;
+    private final boolean hasQuerySlots;
+    private final boolean hasHeaderSlots;
 
     private CompiledRouteInvoker(
             MethodHandle handle,
             Object bean,
             GeneratedRouteInvoker generatedInvoker,
-            ArgumentResolver[] resolvers) {
+            ArgumentResolver[] resolvers,
+            boolean binaryFastPath,
+            byte[][] binaryKeyUtf8,
+            byte[] binarySection,
+            byte[] binaryPrimKind,
+            boolean hasPathSlots,
+            boolean hasQuerySlots,
+            boolean hasHeaderSlots) {
         this.handle = handle;
         this.exactHandle = generatedInvoker == null ? adaptExactHandle(handle, resolvers.length) : null;
         this.bean = bean;
         this.generatedInvoker = generatedInvoker;
         this.resolvers = resolvers;
+        this.binaryFastPath = binaryFastPath;
+        this.binaryKeyUtf8 = binaryKeyUtf8;
+        this.binarySection = binarySection;
+        this.binaryPrimKind = binaryPrimKind;
+        this.hasPathSlots = hasPathSlots;
+        this.hasQuerySlots = hasQuerySlots;
+        this.hasHeaderSlots = hasHeaderSlots;
     }
 
     static CompiledRouteInvoker compile(
@@ -47,13 +86,84 @@ final class CompiledRouteInvoker {
             GeneratedRouteInvoker generatedInvoker) {
         MethodMetadata.ParamInfo[] infos = metadata.paramInfos;
         ArgumentResolver[] resolvers = new ArgumentResolver[infos.length];
+        byte[][] binaryKeyUtf8 = new byte[infos.length][];
+        byte[] binarySection = new byte[infos.length];
+        byte[] binaryPrimKind = new byte[infos.length];
+        boolean binaryFastPath = infos.length >= 1 && infos.length <= 8;
+        boolean hasPathSlots = false;
+        boolean hasQuerySlots = false;
+        boolean hasHeaderSlots = false;
         for (int i = 0; i < infos.length; i++) {
-            resolvers[i] = resolverFor(infos[i], metadata.isAsync);
+            MethodMetadata.ParamInfo info = infos[i];
+            resolvers[i] = resolverFor(info, metadata.isAsync);
+            switch (info.paramType) {
+                case PATH_VARIABLE -> {
+                    binarySection[i] = SECTION_PATH;
+                    binaryKeyUtf8[i] = info.name.getBytes(StandardCharsets.UTF_8);
+                    binaryPrimKind[i] = binaryPrimKindFor(info.type);
+                    hasPathSlots = true;
+                }
+                case REQUEST_PARAM -> {
+                    binarySection[i] = SECTION_QUERY;
+                    binaryKeyUtf8[i] = info.name.getBytes(StandardCharsets.UTF_8);
+                    binaryPrimKind[i] = binaryPrimKindFor(info.type);
+                    hasQuerySlots = true;
+                }
+                case HEADER_PARAM -> {
+                    binarySection[i] = SECTION_HEADER;
+                    binaryKeyUtf8[i] = info.name.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8);
+                    binaryPrimKind[i] = binaryPrimKindFor(info.type);
+                    hasHeaderSlots = true;
+                }
+                case COOKIE_VALUE -> {
+                    binarySection[i] = SECTION_HEADER;
+                    binaryKeyUtf8[i] = COOKIE_HEADER_UTF8;
+                    binaryPrimKind[i] = PRIM_GENERIC;
+                    hasHeaderSlots = true;
+                }
+                case REQUEST_BODY -> {
+                    binarySection[i] = SECTION_BODY;
+                    binaryPrimKind[i] = PRIM_GENERIC;
+                }
+                case LEGACY_BUFFER, LEGACY_INT -> {
+                    binarySection[i] = SECTION_OTHER;
+                    binaryPrimKind[i] = PRIM_GENERIC;
+                }
+                default -> {
+                    binarySection[i] = SECTION_OTHER;
+                    binaryPrimKind[i] = PRIM_GENERIC;
+                    binaryFastPath = false;
+                }
+            }
         }
         if (generatedInvoker != null && generatedInvoker.arity() != resolvers.length) {
             throw new IllegalStateException("Generated route invoker arity mismatch");
         }
-        return new CompiledRouteInvoker(handle, bean, generatedInvoker, resolvers);
+        return new CompiledRouteInvoker(
+                handle,
+                bean,
+                generatedInvoker,
+                resolvers,
+                binaryFastPath,
+                binaryKeyUtf8,
+                binarySection,
+                binaryPrimKind,
+                hasPathSlots,
+                hasQuerySlots,
+                hasHeaderSlots);
+    }
+
+    private static byte binaryPrimKindFor(Class<?> type) {
+        if (type == String.class) return PRIM_STRING;
+        if (type == int.class || type == Integer.class) return PRIM_INT;
+        if (type == long.class || type == Long.class) return PRIM_LONG;
+        if (type == short.class || type == Short.class) return PRIM_SHORT;
+        if (type == boolean.class || type == Boolean.class) return PRIM_BOOLEAN;
+        return PRIM_GENERIC;
+    }
+
+    boolean supportsBinaryFastPath() {
+        return binaryFastPath;
     }
 
     int arity() {
@@ -290,6 +400,302 @@ final class CompiledRouteInvoker {
                 resolvers[5].resolveDirect(body, bodyLen, params, queryParams, headers),
                 resolvers[6].resolveDirect(body, bodyLen, params, queryParams, headers),
                 resolvers[7].resolveDirect(body, bodyLen, params, queryParams, headers));
+    }
+
+    Object invokeBinary(byte[] buf, int inLength, ByteBuffer inBuffer, int[] valOff, int[] valLen) throws Throwable {
+        if (inLength < 10) {
+            throw new BadRequestException("Truncated binary request envelope");
+        }
+        int pathCount = ((buf[0] & 0xFF) << 8) | (buf[1] & 0xFF);
+        int queryCount = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+        int headerCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+        int bodyLen = ((buf[6] & 0xFF) << 24) | ((buf[7] & 0xFF) << 16)
+                | ((buf[8] & 0xFF) << 8) | (buf[9] & 0xFF);
+        int arity = resolvers.length;
+        for (int i = 0; i < arity; i++) {
+            valOff[i] = -1;
+        }
+        int cursor = 10;
+        if (pathCount > 0) {
+            cursor = scanBinarySection(buf, cursor, inLength, pathCount, SECTION_PATH, hasPathSlots, valOff, valLen);
+        }
+        if (queryCount > 0) {
+            cursor = scanBinarySection(buf, cursor, inLength, queryCount, SECTION_QUERY, hasQuerySlots, valOff, valLen);
+        }
+        if (headerCount > 0) {
+            cursor = scanBinarySection(buf, cursor, inLength, headerCount, SECTION_HEADER, hasHeaderSlots, valOff, valLen);
+        }
+        if (bodyLen < 0 || inLength - cursor < bodyLen) {
+            throw new BadRequestException("Invalid binary request body bounds");
+        }
+        return switch (arity) {
+            case 1 -> invokeBinary1(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 2 -> invokeBinary2(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 3 -> invokeBinary3(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 4 -> invokeBinary4(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 5 -> invokeBinary5(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 6 -> invokeBinary6(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 7 -> invokeBinary7(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            case 8 -> invokeBinary8(buf, inBuffer, cursor, bodyLen, valOff, valLen);
+            default -> throw new IllegalStateException("Unsupported binary annotated parameter count: " + arity);
+        };
+    }
+
+    private int scanBinarySection(
+            byte[] buf,
+            int cursor,
+            int limit,
+            int count,
+            byte section,
+            boolean matchSlots,
+            int[] valOff,
+            int[] valLen) {
+        int arity = resolvers.length;
+        for (int i = 0; i < count; i++) {
+            if (limit - cursor < 2) {
+                throw new BadRequestException("Truncated binary request key length");
+            }
+            int kLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < kLen + 2) {
+                throw new BadRequestException("Truncated binary request key");
+            }
+            int kOff = cursor;
+            cursor += kLen;
+            int vLen = ((buf[cursor] & 0xFF) << 8) | (buf[cursor + 1] & 0xFF);
+            cursor += 2;
+            if (limit - cursor < vLen) {
+                throw new BadRequestException("Truncated binary request value");
+            }
+            int vOff = cursor;
+            cursor += vLen;
+            if (matchSlots) {
+                for (int s = 0; s < arity; s++) {
+                    if (binarySection[s] == section) {
+                        byte[] expected = binaryKeyUtf8[s];
+                        if (expected.length == kLen
+                                && Arrays.equals(buf, kOff, kOff + kLen, expected, 0, kLen)) {
+                            valOff[s] = vOff;
+                            valLen[s] = vLen;
+                        }
+                    }
+                }
+            }
+        }
+        return cursor;
+    }
+
+    private Object invokeBinary1(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary2(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary3(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary4(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(3, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary5(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(3, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(4, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary6(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(3, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(4, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(5, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary7(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(3, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(4, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(5, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(6, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object invokeBinary8(byte[] buf, ByteBuffer inBuffer, int bodyOff, int bodyLen,
+            int[] valOff, int[] valLen) throws Throwable {
+        return invokeResolved(
+                resolveBinarySlot(0, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(1, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(2, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(3, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(4, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(5, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(6, buf, inBuffer, bodyOff, bodyLen, valOff, valLen),
+                resolveBinarySlot(7, buf, inBuffer, bodyOff, bodyLen, valOff, valLen));
+    }
+
+    private Object resolveBinarySlot(
+            int slot,
+            byte[] buf,
+            ByteBuffer inBuffer,
+            int bodyOff,
+            int bodyLen,
+            int[] valOff,
+            int[] valLen) {
+        byte section = binarySection[slot];
+        if (section == SECTION_BODY) {
+            return resolveBinaryBody(resolvers[slot], buf, bodyOff, bodyLen, inBuffer);
+        }
+        if (section == SECTION_OTHER) {
+            return resolvers[slot].resolve(EMPTY_BYTES, null, null, null);
+        }
+        int off = valOff[slot];
+        if (off < 0) {
+            return ((SingleValueResolver) resolvers[slot]).value(null);
+        }
+        int len = valLen[slot];
+        return switch (binaryPrimKind[slot]) {
+            case PRIM_STRING -> decodeUtf8Fast(buf, off, len);
+            case PRIM_LONG -> parseAsciiLongOrFallback(slot, buf, off, len);
+            case PRIM_INT -> parseAsciiIntOrFallback(slot, buf, off, len);
+            case PRIM_SHORT -> parseAsciiShortOrFallback(slot, buf, off, len);
+            case PRIM_BOOLEAN -> parseAsciiBooleanOrFallback(slot, buf, off, len);
+            default -> ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+        };
+    }
+
+    private static Object resolveBinaryBody(
+            ArgumentResolver resolver, byte[] buf, int bodyOff, int bodyLen, ByteBuffer inBuffer) {
+        if (resolver instanceof BodyResolver bodyResolver) {
+            return bodyResolver.resolveBinary(buf, bodyOff, bodyLen, inBuffer);
+        }
+        if (resolver instanceof ValidatingBodyResolver validating) {
+            return validating.resolveBinary(buf, bodyOff, bodyLen, inBuffer);
+        }
+        return resolver.resolve(
+                bodyLen == 0 ? EMPTY_BYTES : Arrays.copyOfRange(buf, bodyOff, bodyOff + bodyLen),
+                null, null, null);
+    }
+
+    private static String decodeUtf8Fast(byte[] buf, int off, int len) {
+        return len == 0 ? "" : new String(buf, off, len, StandardCharsets.UTF_8);
+    }
+
+    private Object parseAsciiLongOrFallback(int slot, byte[] buf, int off, int len) {
+        if (len > 0) {
+            int i = off;
+            int end = off + len;
+            boolean negative = buf[i] == '-';
+            if (negative) {
+                i++;
+            }
+            int digits = end - i;
+            if (digits > 0 && digits <= 18) {
+                long acc = 0L;
+                while (i < end) {
+                    int d = buf[i++] - '0';
+                    if (d < 0 || d > 9) {
+                        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+                    }
+                    acc = acc * 10L + d;
+                }
+                return negative ? -acc : acc;
+            }
+        }
+        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+    }
+
+    private Object parseAsciiIntOrFallback(int slot, byte[] buf, int off, int len) {
+        if (len > 0) {
+            int i = off;
+            int end = off + len;
+            boolean negative = buf[i] == '-';
+            if (negative) {
+                i++;
+            }
+            int digits = end - i;
+            if (digits > 0 && digits <= 9) {
+                int acc = 0;
+                while (i < end) {
+                    int d = buf[i++] - '0';
+                    if (d < 0 || d > 9) {
+                        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+                    }
+                    acc = acc * 10 + d;
+                }
+                return negative ? -acc : acc;
+            }
+        }
+        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+    }
+
+    private Object parseAsciiShortOrFallback(int slot, byte[] buf, int off, int len) {
+        if (len > 0) {
+            int i = off;
+            int end = off + len;
+            boolean negative = buf[i] == '-';
+            if (negative) {
+                i++;
+            }
+            int digits = end - i;
+            if (digits > 0 && digits <= 4) {
+                int acc = 0;
+                while (i < end) {
+                    int d = buf[i++] - '0';
+                    if (d < 0 || d > 9) {
+                        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+                    }
+                    acc = acc * 10 + d;
+                }
+                return (short) (negative ? -acc : acc);
+            }
+        }
+        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
+    }
+
+    private Object parseAsciiBooleanOrFallback(int slot, byte[] buf, int off, int len) {
+        if (len == 4
+                && (buf[off] | 0x20) == 't'
+                && (buf[off + 1] | 0x20) == 'r'
+                && (buf[off + 2] | 0x20) == 'u'
+                && (buf[off + 3] | 0x20) == 'e') {
+            return Boolean.TRUE;
+        }
+        if (len == 5
+                && (buf[off] | 0x20) == 'f'
+                && (buf[off + 1] | 0x20) == 'a'
+                && (buf[off + 2] | 0x20) == 'l'
+                && (buf[off + 3] | 0x20) == 's'
+                && (buf[off + 4] | 0x20) == 'e') {
+            return Boolean.FALSE;
+        }
+        return ((SingleValueResolver) resolvers[slot]).value(decodeUtf8Fast(buf, off, len));
     }
 
     Object invokeNoArgs() throws Throwable {
@@ -641,9 +1047,17 @@ final class CompiledRouteInvoker {
             return RequestBodyBinding.resolveDirect(
                     body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow);
         }
+
+        Object resolveBinary(byte[] envelope, int bodyOff, int bodyLen, ByteBuffer inBuffer) {
+            return RequestBodyBinding.resolveBinarySlice(
+                    envelope, bodyOff, bodyLen, inBuffer, targetType, required, maxRetainedBytes, allowBorrow);
+        }
     }
 
     private record ValidatingBodyResolver(BodyResolver delegate) implements ArgumentResolver {
+        Object resolveBinary(byte[] envelope, int bodyOff, int bodyLen, ByteBuffer inBuffer) {
+            return validate(delegate.resolveBinary(envelope, bodyOff, bodyLen, inBuffer));
+        }
         @Override
         public Object resolve(byte[] body, RequestValueMap params, RequestValueMap queryParams,
                 RequestValueMap headers) {
