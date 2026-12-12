@@ -187,7 +187,7 @@ class ReactorStartupProcessorSplitTest {
             Map.entry("resource/META-INF/services/com.reactor.rust.startup.ApplicationDescriptor",
                     "6ce3b34ceb68983c8594172afb53f2c7306699c731f18ba14d5f4f74c88722cb"),
             Map.entry("source/com/reactor/generated/ReactorApplicationDescriptor__Dispatch.java",
-                    "7ca8af9f9b0f68b513f5dc2db5e532d55c803b1f46e9fde66670a436017642b8"),
+                    "41effc40793f422a7a42e8db61e2a2ce6aaac60d4493058d33cf6ab89672ee11"),
             Map.entry("source/com/reactor/generated/ReactorApplicationDescriptor.java",
                     "a88e994d8d24a0ff9ad123fd85355e254f8737df39467bce01f6527a9438cadf"),
             Map.entry("source/generated/split/Catalog__ReactorHttpClient.java",

@@ -234,13 +234,28 @@ public final class DslJsonService {
      * @return Deserialized object
      */
     public static <T> T parse(byte[] bytes, Class<T> clazz) {
-        if (bytes == null || bytes.length == 0) return null;
+        return parseBytes(bytes, bytes == null ? 0 : bytes.length, clazz);
+    }
+
+    /**
+     * Deserialize prefix {@code bytes[0..length)} to object without copying into an exact-sized array.
+     *
+     * @param bytes JSON bytes buffer
+     * @param length number of valid bytes from index 0
+     * @param clazz Target class
+     * @return Deserialized object
+     */
+    public static <T> T parseBytes(byte[] bytes, int length, Class<T> clazz) {
+        if (bytes == null || length <= 0) return null;
+        if (length > bytes.length) {
+            throw new IllegalArgumentException("JSON byte length exceeds buffer length");
+        }
         try {
             JsonReader.ReadObject<T> readObject = cachedReader(clazz);
             if (readObject != null) {
                 JsonReader<Object> reader = THREAD_STATE.get().byteArrayReader();
                 try {
-                    reader.process(bytes, bytes.length);
+                    reader.process(bytes, length);
                     reader.getNextToken();
                     if (reader.wasNull()) return null;
                     return readObject.read(reader);
@@ -248,7 +263,7 @@ public final class DslJsonService {
                     reader.process(EMPTY_BYTES, 0);
                 }
             }
-            return DSL_JSON.deserialize(clazz, bytes, bytes.length);
+            return DSL_JSON.deserialize(clazz, bytes, length);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
         } catch (IOException e) {
