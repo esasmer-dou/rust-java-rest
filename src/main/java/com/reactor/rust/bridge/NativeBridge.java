@@ -360,6 +360,11 @@ public class NativeBridge {
         return protocol == 1;
     }
 
+    /** Optional ABI-29 capability: signals that NativeBridge decodes binary request envelopes from a reused worker input buffer. */
+    public static boolean enableRustBinaryRequestEnvelope(int protocol) {
+        return protocol == 1;
+    }
+
     /** Reserializes a pending result without repeating business logic or request guards. */
     public static int retryRustResponseIntoBuffer(int handlerId, ByteBuffer out, int offset, int capacity) {
         if (out != null && (offset < 0 || capacity != out.capacity() || offset > capacity)) {
@@ -947,6 +952,17 @@ public class NativeBridge {
         return invokeDirectHandler(handlerId, outBuffer, offset, capacity, inBuffer, inLength, pathParams, queryString, headers);
     }
 
+    public static int handleRustBinaryRequestIntoBuffer(
+            int handlerId,
+            ByteBuffer outBuffer,
+            int offset,
+            int capacity,
+            ByteBuffer inBuffer,
+            int inLength
+    ) {
+        return invokeBinaryHandler(handlerId, outBuffer, offset, capacity, inBuffer, inLength);
+    }
+
     public static int handleRustBodylessRequestIntoBuffer(
             int handlerId,
             ByteBuffer outBuffer,
@@ -1220,6 +1236,39 @@ public class NativeBridge {
                     pathParams,
                     queryString,
                     headers
+            );
+
+            if (written < 0) {
+                return written;
+            }
+            if (written > capacity) {
+                return -written;
+            }
+            return written;
+
+        } catch (Throwable e) {
+            return writeBridgeError(outBuffer, offset, capacity, e);
+        }
+    }
+
+    private static int invokeBinaryHandler(
+            int handlerId,
+            ByteBuffer outBuffer,
+            int offset,
+            int capacity,
+            ByteBuffer inBuffer,
+            int inLength
+    ) {
+        prepareOutputBuffer(outBuffer);
+        HandlerRegistry registry = HandlerRegistry.getInstance();
+
+        try {
+            int written = registry.invokeBufferedBinary(
+                    handlerId,
+                    outBuffer,
+                    offset,
+                    inBuffer,
+                    inLength
             );
 
             if (written < 0) {
