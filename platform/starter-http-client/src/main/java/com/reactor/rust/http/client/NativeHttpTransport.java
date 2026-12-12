@@ -163,6 +163,16 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         return executeAdmitted(request, new Call<>(decoder, exposeErrors, HttpClientResponse::new));
     }
 
+    <T> CompletableFuture<T> executeBody(ReactorHttpClientRuntime.Request request,
+            ReactorHttpClientRuntime.ResponseDecoder<T> decoder) {
+        if (!enter()) {
+            metric("reactor_http_client_rejected_total");
+            if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
+            return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
+        }
+        return executeAdmitted(request, new Call<>(decoder, false, (status, headers, body) -> body, false, false));
+    }
+
     CompletableFuture<RawResponse> executeNativeResponse(ReactorHttpClientRuntime.Request request) {
         if (!nativeResponses) return CompletableFuture.failedFuture(new IllegalStateException(
                 "Native HTTP response ownership requires a matching outbound-http native artifact"));
