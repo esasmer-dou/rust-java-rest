@@ -101,6 +101,106 @@ public final class JsonBufferWriter {
     }
 
     /**
+     * Pre-encodes an immutable RJRSPV1 frame prefix (magic + status + headerLen + zero bodyLen + headers)
+     * so route descriptors can copy it into the staging buffer with one arraycopy per request.
+     */
+    public static byte[] encodeImmutableFramePrefix(int statusCode, byte[] headerBytes) {
+        byte[] safeHeaders = headerBytes != null ? headerBytes : new byte[0];
+        byte[] prefix = new byte[RESPONSE_FRAME_HEADER_SIZE + safeHeaders.length];
+        encodeFramePrefix(prefix, statusCode, safeHeaders, 0);
+        return prefix;
+    }
+
+    /**
+     * Writes an RJRSPV1 response frame and a {@link DirectJsonWriter} body in a single bulk
+     * {@code ByteBuffer.put} using a route-preencoded frame prefix.
+     */
+    public static int writeDirectObjectFrame(
+            DirectJsonWriter<Object> directWriter,
+            Object body,
+            byte[] preencodedPrefix,
+            ByteBuffer out,
+            int offset
+    ) {
+        int prefixLen = preencodedPrefix.length;
+        ThreadState state = THREAD_STATE.get();
+        JsonBufferWriter writer = state.writer;
+        byte[] stageBuf = state.stageBuffer;
+        boolean canStageFrame = out != null
+                && !out.isReadOnly()
+                && offset >= 0
+                && out.order() == java.nio.ByteOrder.BIG_ENDIAN
+                && prefixLen <= stageBuf.length - 64;
+        if (!canStageFrame) {
+            return writeDirectObjectFrameUnstaged(directWriter, body, preencodedPrefix, out, offset, writer);
+        }
+
+        System.arraycopy(preencodedPrefix, 0, stageBuf, 0, prefixLen);
+        writer.framedOut = out;
+        writer.framedOffset = offset;
+        writer.framedBodyOffset = offset + prefixLen;
+        writer.framedPrefixLen = prefixLen;
+        writer.resetFramed(out, stageBuf);
+        int bodyLen;
+        boolean writtenWithFrame;
+        boolean stagePreserved;
+        try {
+            bodyLen = directWriter.writeFramed(body, writer, out, offset + prefixLen);
+            writtenWithFrame = writer.framedWritten;
+            stagePreserved = writer.framedOut == out;
+        } finally {
+            writer.framedOut = null;
+            writer.framedActive = false;
+            writer.framedFlushed = false;
+            writer.framedWritten = false;
+            clearReusableWriter(writer, out);
+        }
+        if (bodyLen < 0) {
+            return -(prefixLen + -bodyLen);
+        }
+        int totalLen = prefixLen + bodyLen;
+        if (writtenWithFrame) {
+            return totalLen;
+        }
+        if (totalLen > out.limit() - offset) {
+            return -totalLen;
+        }
+        if (!stagePreserved) {
+            System.arraycopy(preencodedPrefix, 0, stageBuf, 0, prefixLen);
+        }
+        putIntBe(stageBuf, 14, bodyLen);
+        out.put(offset, stageBuf, 0, prefixLen);
+        return totalLen;
+    }
+
+    private static int writeDirectObjectFrameUnstaged(
+            DirectJsonWriter<Object> directWriter,
+            Object body,
+            byte[] preencodedPrefix,
+            ByteBuffer out,
+            int offset,
+            JsonBufferWriter writer
+    ) {
+        int prefixLen = preencodedPrefix.length;
+        int bodyLen;
+        try {
+            bodyLen = directWriter.write(body, out, offset + prefixLen);
+        } finally {
+            clearReusableWriter(writer, out);
+        }
+        if (bodyLen < 0) {
+            return -(prefixLen + -bodyLen);
+        }
+        int statusCode = ((preencodedPrefix[8] & 0xFF) << 8) | (preencodedPrefix[9] & 0xFF);
+        int headerLen = prefixLen - RESPONSE_FRAME_HEADER_SIZE;
+        byte[] headerBytes = headerLen == 0
+                ? new byte[0]
+                : java.util.Arrays.copyOfRange(preencodedPrefix, RESPONSE_FRAME_HEADER_SIZE, prefixLen);
+        writeFrameHeader(statusCode, headerBytes, bodyLen, out, offset);
+        return prefixLen + bodyLen;
+    }
+
+    /**
      * Writes an RJRSPV1 response frame and a {@link DirectJsonWriter} body in a single bulk
      * {@code ByteBuffer.put} when the writer uses {@link #reusableStaged(ByteBuffer, int)} and the
      * frame fits in the thread-local staging buffer.
@@ -145,14 +245,12 @@ public final class JsonBufferWriter {
         writer.framedOffset = offset;
         writer.framedBodyOffset = offset + prefixLen;
         writer.framedPrefixLen = prefixLen;
-        writer.framedActive = false;
-        writer.framedFlushed = false;
-        writer.framedWritten = false;
+        writer.resetFramed(out, stageBuf);
         int bodyLen;
         boolean writtenWithFrame;
         boolean stagePreserved;
         try {
-            bodyLen = directWriter.write(body, out, offset + prefixLen);
+            bodyLen = directWriter.writeFramed(body, writer, out, offset + prefixLen);
             writtenWithFrame = writer.framedWritten;
             stagePreserved = writer.framedOut == out;
         } finally {
@@ -1008,10 +1106,20 @@ public final class JsonBufferWriter {
 
     private void writeByte(int value) {
         byte[] buf = stage;
+        int p = stagePos;
+        if (buf != null && p < buf.length) {
+            buf[p] = (byte) value;
+            stagePos = p + 1;
+            required++;
+            return;
+        }
+        writeByteSlow(value);
+    }
+
+    private void writeByteSlow(int value) {
+        byte[] buf = stage;
         if (buf != null) {
-            if (stagePos == buf.length) {
-                flushStage();
-            }
+            flushStage();
             buf[stagePos++] = (byte) value;
             required++;
             return;
@@ -1029,13 +1137,19 @@ public final class JsonBufferWriter {
 
     private void writeBytes(byte[] value, int offset, int length) {
         byte[] buf = stage;
+        int p = stagePos;
+        if (buf != null && length <= buf.length - p) {
+            System.arraycopy(value, offset, buf, p, length);
+            stagePos = p + length;
+            required += length;
+            return;
+        }
+        writeBytesSlow(value, offset, length);
+    }
+
+    private void writeBytesSlow(byte[] value, int offset, int length) {
+        byte[] buf = stage;
         if (buf != null) {
-            if (length <= buf.length - stagePos) {
-                System.arraycopy(value, offset, buf, stagePos, length);
-                stagePos += length;
-                required += length;
-                return;
-            }
             flushStage();
             if (length <= buf.length) {
                 System.arraycopy(value, offset, buf, 0, length);

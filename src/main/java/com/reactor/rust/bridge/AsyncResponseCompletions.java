@@ -5,6 +5,7 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 
 /** Forwards every completion, including late owned frames, to the native request owner. */
@@ -127,6 +128,91 @@ final class AsyncResponseCompletions<T> {
         }
         // Do not retry a failed sink: it may already have transferred ownership.
         completion.accept(requestId, frame, null);
+    }
+
+    <C, R> void observeMapped(long requestId, CompletionStage<R> source, C context,
+            ContextEncoder<C, R, T> encoder) {
+        Objects.requireNonNull(source, "source");
+        Objects.requireNonNull(encoder, "encoder");
+        if (observeReadyMappedContext(requestId, source, context, encoder)) return;
+        if (source.getClass() == CompletableFuture.class
+                && ((CompletableFuture<?>) source).isCompletedExceptionally()) {
+            source.handle((result, error) -> {
+                completeMappedContext(requestId, result, error, context, encoder);
+                return null;
+            });
+        } else if (source.getClass() == CompletableFuture.class) {
+            source.whenComplete(new ContextObserver<>(this, requestId, context, encoder, true));
+        } else {
+            source.whenComplete(new ContextObserver<>(this, requestId, context, encoder, false));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private <C, R> boolean observeReadyMappedContext(long requestId, CompletionStage<R> source, C context,
+            ContextEncoder<C, R, T> encoder) {
+        if (source.getClass() != CompletableFuture.class) return false;
+        if (((CompletableFuture<?>) source).isCompletedExceptionally()) return false;
+        Object result;
+        try {
+            result = ((CompletableFuture<Object>) source).getNow(INCOMPLETE);
+        } catch (CompletionException | CancellationException failure) {
+            return false;
+        }
+        if (result == INCOMPLETE) return false;
+        try {
+            completeMappedContext(requestId, (R) result, null, context, encoder);
+        } catch (Throwable sinkFailure) {
+            // Never re-enter dispatch's error handler after ownership was transferred.
+        }
+        return true;
+    }
+
+    private <C, R> void completeMappedContext(long requestId, R result, Throwable error, C context,
+            ContextEncoder<C, R, T> encoder) {
+        T frame;
+        try {
+            frame = encoder.apply(context, result, error);
+        } catch (Throwable failure) {
+            completion.accept(requestId, null, failure);
+            return;
+        }
+        completion.accept(requestId, frame, null);
+    }
+
+    private static final class ContextObserver<C, R, T> implements BiConsumer<R, Throwable> {
+        private final AsyncResponseCompletions<T> owner;
+        private final long requestId;
+        private final C context;
+        private final ContextEncoder<C, R, T> encoder;
+        private final boolean swallowSinkFailure;
+
+        private ContextObserver(AsyncResponseCompletions<T> owner, long requestId, C context,
+                ContextEncoder<C, R, T> encoder, boolean swallowSinkFailure) {
+            this.owner = owner;
+            this.requestId = requestId;
+            this.context = context;
+            this.encoder = encoder;
+            this.swallowSinkFailure = swallowSinkFailure;
+        }
+
+        @Override
+        public void accept(R result, Throwable error) {
+            if (swallowSinkFailure) {
+                try {
+                    owner.completeMappedContext(requestId, result, error, context, encoder);
+                } catch (Throwable sinkFailure) {
+                    // A discarded observer must not mutate the business failure.
+                }
+            } else {
+                owner.completeMappedContext(requestId, result, error, context, encoder);
+            }
+        }
+    }
+
+    @FunctionalInterface
+    interface ContextEncoder<C, R, T> {
+        T apply(C context, R result, Throwable error);
     }
 
     @FunctionalInterface

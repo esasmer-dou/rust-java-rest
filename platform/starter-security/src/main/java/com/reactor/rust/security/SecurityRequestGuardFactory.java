@@ -64,6 +64,11 @@ public final class SecurityRequestGuardFactory implements RequestGuardFactory {
         }
 
         @Override
+        public boolean acceptsScopedContext() {
+            return true;
+        }
+
+        @Override
         public void before(com.reactor.rust.bridge.RequestGuardContext request) {
             String authorization = request.header("authorization");
             if (authorization == null || authorization.length() < 8
