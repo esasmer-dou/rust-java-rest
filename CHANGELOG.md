@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.14.2] - 2026-12-13
+
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `v4.14.2` (`ac5bf95`, GLIBC `2.17` floor, SHA-256 verified), limiting Glowroot allocator trimming to startup handshake (eliminating mid-load glibc arena contention) and inlining hot-path scalar HTTP counters.
+- Aligned platform BOM, parent, and starters with `java-rust-cache` `0.14.2`, `java-rust-dubbo` `0.14.2`, `java-rust-dubbo-spring-boot` `0.13.0`, and `java-rust-glowroot-agent` `0.8.0`. JNI ABI contracts (`29/7/3/6/6`) are unchanged.
+
 ## [4.14.1] - 2026-12-13
 
 - Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `v4.14.1` (`25145a5`, GLIBC `2.17` floor, SHA-256 verified), carrying periodic allocator page reclamation (`malloc_trim(0)`) after Glowroot collector handshake/export cycles and cold-section placement for non-micro diagnostic paths.
