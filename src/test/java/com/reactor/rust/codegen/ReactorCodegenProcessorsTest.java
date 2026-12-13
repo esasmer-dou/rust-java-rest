@@ -487,7 +487,9 @@ class ReactorCodegenProcessorsTest {
         String writer = Files.readString(output.generated().resolve(
                 "generated/fixture/ResponseDirectJsonWriter.java"));
         assertTrue(writer.contains("private static final byte[] FIELD_PREFIXES"));
-        assertTrue(writer.contains("json.fieldPrefix(FIELD_PREFIXES, 0, 5)"));
+        assertTrue(writer.contains("json.fieldPrefix(FIELD_PREFIXES, 0, 6)"));
+        assertTrue(!writer.contains("json.beginObject()"));
+        assertTrue(!writer.contains("json.comma()"));
         assertTrue(writer.contains("json.number(value.id())"));
         assertTrue(writer.contains("json.string(value.name())"));
         assertTrue(!writer.contains("json.fieldLong(\"id\""));

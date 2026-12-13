@@ -236,11 +236,21 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 writer.write("    @Override\n");
                 writer.write("    public int write(" + record.getQualifiedName()
                         + " value, java.nio.ByteBuffer out, int offset) {\n");
-                writer.write("        var json = com.reactor.rust.json.JsonBufferWriter.reusableStaged(out, offset);\n");
+                writer.write("        return writeInto(value, com.reactor.rust.json.JsonBufferWriter.reusableStaged(out, offset));\n");
+                writer.write("    }\n\n");
+                writer.write("    @Override\n");
+                writer.write("    public int writeFramed(" + record.getQualifiedName()
+                        + " value, com.reactor.rust.json.JsonBufferWriter json, java.nio.ByteBuffer out, int offset) {\n");
+                writer.write("        return writeInto(value, json);\n");
+                writer.write("    }\n\n");
+                writer.write("    private static int writeInto(" + record.getQualifiedName()
+                        + " value, com.reactor.rust.json.JsonBufferWriter json) {\n");
                 writer.write("        if (value == null) {\n");
                 writer.write("            return json.nullValue().result();\n");
                 writer.write("        }\n");
-                writer.write("        json.beginObject();\n");
+                if (swarEnabled || components.isEmpty()) {
+                    writer.write("        json.beginObject();\n");
+                }
                 int[] sequence = {0};
                 writeComponents(writer, components, "value", "        ", sequence, fieldTable);
                 writer.write("        return json.endObject().result();\n");
@@ -376,11 +386,14 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             FieldTable fieldTable) throws IOException {
         for (int index = 0; index < components.size(); index++) {
             ComponentModel component = components.get(index);
-            if (index > 0) {
+            if (swarEnabled && index > 0) {
                 writer.write(indent + "json.comma();\n");
             }
             String accessor = owner + "." + component.name() + "()";
-            FieldSlice field = fieldTable.fields().get(component.name());
+            String fieldKey = swarEnabled
+                    ? component.name()
+                    : (index == 0 ? "{" : ",") + component.name();
+            FieldSlice field = fieldTable.fields().get(fieldKey);
             writeFieldPrefix(writer, field, indent);
             writeValue(writer, component.value(), accessor, indent, sequence, fieldTable);
         }
@@ -441,7 +454,9 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         writer.write(indent + "if (" + local + " == null) {\n");
         writer.write(indent + "    json.nullValue();\n");
         writer.write(indent + "} else {\n");
-        writer.write(indent + "    json.beginObject();\n");
+        if (swarEnabled || model.components().isEmpty()) {
+            writer.write(indent + "    json.beginObject();\n");
+        }
         writeComponents(writer, model.components(), local, indent + "    ", sequence, fieldTable);
         writer.write(indent + "    json.endObject();\n");
         writer.write(indent + "}\n");
@@ -517,14 +532,20 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
     }
 
     private static FieldTable fieldTable(List<ComponentModel> components, boolean swarEnabled) {
-        LinkedHashSet<String> names = new LinkedHashSet<>();
-        collectFieldNames(components, names);
+        LinkedHashSet<String> keys = new LinkedHashSet<>();
+        collectFieldNames(components, keys, swarEnabled);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         Map<String, FieldSlice> fields = new LinkedHashMap<>();
-        for (String name : names) {
-            byte[] encoded = ("\"" + name + "\":").getBytes(StandardCharsets.UTF_8);
+        for (String key : keys) {
+            byte[] encoded;
+            if (swarEnabled) {
+                encoded = ("\"" + key + "\":").getBytes(StandardCharsets.UTF_8);
+            } else {
+                char lead = key.charAt(0);
+                encoded = (lead + "\"" + key.substring(1) + "\":").getBytes(StandardCharsets.UTF_8);
+            }
             if (swarEnabled && encoded.length >= Long.BYTES && encoded.length <= 2 * Long.BYTES) {
-                fields.put(name, new FieldSlice(bytes.size(), 0,
+                fields.put(key, new FieldSlice(bytes.size(), 0,
                         new long[]{prebakedWord(encoded, 0), prebakedWord(encoded, encoded.length - Long.BYTES)},
                         encoded.length));
                 continue;
@@ -537,7 +558,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 }
             }
             int tail = encoded.length - offset;
-            fields.put(name, new FieldSlice(bytes.size(), tail, words, 0));
+            fields.put(key, new FieldSlice(bytes.size(), tail, words, 0));
             bytes.write(encoded, offset, tail);
         }
         return new FieldTable(bytes.toByteArray(), Map.copyOf(fields));
@@ -551,19 +572,20 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         return word;
     }
 
-    private static void collectFieldNames(List<ComponentModel> components, Set<String> names) {
-        for (ComponentModel component : components) {
-            names.add(component.name());
-            collectNestedFieldNames(component.value(), names);
+    private static void collectFieldNames(List<ComponentModel> components, Set<String> names, boolean swarEnabled) {
+        for (int index = 0; index < components.size(); index++) {
+            ComponentModel component = components.get(index);
+            names.add(swarEnabled ? component.name() : (index == 0 ? "{" : ",") + component.name());
+            collectNestedFieldNames(component.value(), names, swarEnabled);
         }
     }
 
-    private static void collectNestedFieldNames(ValueModel value, Set<String> names) {
+    private static void collectNestedFieldNames(ValueModel value, Set<String> names, boolean swarEnabled) {
         if (value.kind() == ValueKind.RECORD) {
-            collectFieldNames(value.components(), names);
+            collectFieldNames(value.components(), names, swarEnabled);
         }
         if (value.element() != null) {
-            collectNestedFieldNames(value.element(), names);
+            collectNestedFieldNames(value.element(), names, swarEnabled);
         }
     }
 

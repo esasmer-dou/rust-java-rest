@@ -256,6 +256,8 @@ public class NativeBridge {
 
     public static native void completeAsyncResponse(long requestId, byte[] responseFrame);
 
+    public static native void completeAsyncResponseArray(long requestId, byte[] responseFrame, int length);
+
     public static native void completeAsyncResponseBuffer(long requestId, ByteBuffer responseFrame, int length);
 
     private static native int nativeAsyncHandleCompletionVersion();
@@ -266,6 +268,7 @@ public class NativeBridge {
         static final int VERSION = version();
         static final boolean SUPPORTED = VERSION >= 1;
         static final boolean PRESERVES_STATUS = VERSION >= 2;
+        static final boolean ARRAY_WITH_LENGTH = VERSION >= 3;
 
         private static int version() {
             try {
@@ -1134,7 +1137,9 @@ public class NativeBridge {
                 return;
             }
             if (frame.isDirect()) {
-                completeAsyncResponseBuffer(requestId, frame.buffer(), frame.length());
+                completeAsyncResponseBuffer(requestId, frame.rawBuffer(), frame.length());
+            } else if (NativeHandleCompletion.ARRAY_WITH_LENGTH && frame.hasHeapArray()) {
+                completeAsyncResponseArray(requestId, frame.rawHeapArray(), frame.length());
             } else {
                 completeAsyncResponse(requestId, frame.toByteArray());
             }

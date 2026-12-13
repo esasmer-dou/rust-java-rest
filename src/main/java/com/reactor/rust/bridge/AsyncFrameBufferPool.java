@@ -1,8 +1,8 @@
 package com.reactor.rust.bridge;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReferenceArray;
-import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Bounded ownership pool for async response frames.
@@ -12,6 +12,15 @@ import java.util.concurrent.atomic.LongAdder;
  */
 final class AsyncFrameBufferPool {
 
+    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> HITS_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "hits");
+    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> MISSES_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "misses");
+    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> RETURNED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "returned");
+    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> DROPPED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "dropped");
+
     private final AtomicReferenceArray<ByteBuffer> buffers;
     private final int configuredCapacity;
     private final int capacityMask; // >= 0 when configuredCapacity is a power of two
@@ -19,10 +28,10 @@ final class AsyncFrameBufferPool {
     private final int retainMaxBytes;
     private final int frameMaxBytes;
     private final boolean direct;
-    private final LongAdder hits = new LongAdder();
-    private final LongAdder misses = new LongAdder();
-    private final LongAdder returned = new LongAdder();
-    private final LongAdder dropped = new LongAdder();
+    private volatile long hits;
+    private volatile long misses;
+    private volatile long returned;
+    private volatile long dropped;
 
     AsyncFrameBufferPool(
             int configuredCapacity,
@@ -58,12 +67,12 @@ final class AsyncFrameBufferPool {
         if (configuredCapacity > 0) {
             ByteBuffer candidate = poll(wantDirect, requiredCapacity);
             if (candidate != null) {
-                hits.increment();
+                HITS_UPDATER.incrementAndGet(this);
                 candidate.clear();
                 return candidate;
             }
         }
-        misses.increment();
+        MISSES_UPDATER.incrementAndGet(this);
         return allocate(normalizedCapacity(requiredCapacity), wantDirect);
     }
 
@@ -84,10 +93,10 @@ final class AsyncFrameBufferPool {
         buffer.clear();
         if (configuredCapacity == 0 || buffer.capacity() > retainMaxBytes
                 || (!offer(buffer) && !replaceOtherKind(buffer))) {
-            dropped.increment();
+            DROPPED_UPDATER.incrementAndGet(this);
             return;
         }
-        returned.increment();
+        RETURNED_UPDATER.incrementAndGet(this);
     }
 
     Snapshot snapshot() {
@@ -97,18 +106,18 @@ final class AsyncFrameBufferPool {
                 initialBufferBytes,
                 retainMaxBytes,
                 direct,
-                hits.sum(),
-                misses.sum(),
-                returned.sum(),
-                dropped.sum()
+                hits,
+                misses,
+                returned,
+                dropped
         );
     }
 
     void resetMetrics() {
-        hits.reset();
-        misses.reset();
-        returned.reset();
-        dropped.reset();
+        hits = 0L;
+        misses = 0L;
+        returned = 0L;
+        dropped = 0L;
     }
 
     void clear() {
@@ -191,7 +200,7 @@ final class AsyncFrameBufferPool {
             ByteBuffer previous = buffers.get(index);
             if (previous != null && previous.isDirect() != buffer.isDirect()
                     && buffers.compareAndSet(index, previous, buffer)) {
-                dropped.increment();
+                DROPPED_UPDATER.incrementAndGet(this);
                 return true;
             }
         }

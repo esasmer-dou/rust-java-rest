@@ -111,6 +111,11 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
         }
 
         @Override
+        public boolean acceptsScopedContext() {
+            return true;
+        }
+
+        @Override
         public void before(com.reactor.rust.bridge.RequestGuardContext request) {
             TraceContext parent = W3cTraceparent.parse(request.header("traceparent"));
             boolean sampled = parent == null
@@ -121,7 +126,9 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
                     Hex.spanId(),
                     sampled);
             TraceContext.set(context);
-            current.set(new Invocation(context, System.nanoTime(), parent == null ? null : parent.spanId()));
+            if (sampled) {
+                current.set(new Invocation(context, System.nanoTime(), parent == null ? null : parent.spanId()));
+            }
         }
 
         @Override
@@ -132,16 +139,22 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
         @Override
         public void after(Throwable failure) {
             Invocation invocation = current.get();
-            current.remove();
+            if (invocation != null) {
+                current.remove();
+            }
             TraceContext.clear();
-            export(invocation, failure);
+            if (invocation != null) {
+                export(invocation, failure);
+            }
         }
 
         @Override
         public <T> java.util.concurrent.CompletionStage<T> afterAsync(
                 java.util.concurrent.CompletionStage<T> stage) {
             Invocation invocation = current.get();
-            current.remove();
+            if (invocation != null) {
+                current.remove();
+            }
             TraceContext.clear();
             if (invocation == null || !invocation.context.sampled()) return stage;
             return stage.whenComplete((ignored, failure) -> export(invocation, unwrap(failure)));

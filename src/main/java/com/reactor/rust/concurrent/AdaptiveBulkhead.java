@@ -4,7 +4,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 
 /**
  * Non-blocking adaptive concurrency limiter for route-level backpressure.
@@ -24,15 +24,24 @@ public final class AdaptiveBulkhead {
     private final long targetLatencyNanos;
     private final long highLatencyNanos;
 
+    private static final AtomicLongFieldUpdater<AdaptiveBulkhead> ACCEPTED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AdaptiveBulkhead.class, "accepted");
+    private static final AtomicLongFieldUpdater<AdaptiveBulkhead> REJECTED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AdaptiveBulkhead.class, "rejected");
+    private static final AtomicLongFieldUpdater<AdaptiveBulkhead> COMPLETED_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AdaptiveBulkhead.class, "completed");
+    private static final AtomicLongFieldUpdater<AdaptiveBulkhead> TIMED_OUT_UPDATER =
+            AtomicLongFieldUpdater.newUpdater(AdaptiveBulkhead.class, "timedOut");
+
     private final AtomicInteger currentLimit;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicInteger sampleCount = new AtomicInteger();
     private final AtomicInteger sampleErrors = new AtomicInteger();
     private final AtomicLong sampleLatencyNanos = new AtomicLong();
-    private final LongAdder accepted = new LongAdder();
-    private final LongAdder rejected = new LongAdder();
-    private final LongAdder completed = new LongAdder();
-    private final LongAdder timedOut = new LongAdder();
+    private volatile long accepted;
+    private volatile long rejected;
+    private volatile long completed;
+    private volatile long timedOut;
 
     public AdaptiveBulkhead(Config config) {
         this.name = requireText(config.name(), "name");
@@ -56,11 +65,11 @@ public final class AdaptiveBulkhead {
             int current = inFlight.get();
             int limit = currentLimit.get();
             if (current >= limit) {
-                rejected.increment();
+                REJECTED_UPDATER.incrementAndGet(this);
                 return null;
             }
             if (inFlight.compareAndSet(current, current + 1)) {
-                accepted.increment();
+                ACCEPTED_UPDATER.incrementAndGet(this);
                 return new Lease(this, System.nanoTime());
             }
         }
@@ -73,17 +82,17 @@ public final class AdaptiveBulkhead {
                 minLimit,
                 maxLimit,
                 inFlight.get(),
-                accepted.sum(),
-                rejected.sum(),
-                completed.sum(),
-                timedOut.sum());
+                accepted,
+                rejected,
+                completed,
+                timedOut);
     }
 
     private void release(boolean success, long durationNanos, boolean timeout) {
         inFlight.updateAndGet(value -> Math.max(0, value - 1));
-        completed.increment();
+        COMPLETED_UPDATER.incrementAndGet(this);
         if (timeout) {
-            timedOut.increment();
+            TIMED_OUT_UPDATER.incrementAndGet(this);
         }
         if (!success) {
             sampleErrors.incrementAndGet();

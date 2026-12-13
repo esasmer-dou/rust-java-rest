@@ -8,7 +8,6 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.Instant;
 import java.util.Base64;
 
 /** Minimal HS256 verifier with issuer, audience, expiry, not-before, subject, and role checks. */
@@ -96,7 +95,7 @@ final class Hs256JwtVerifier implements JwtVerifier {
 
             byte[] payload = decodeCanonical(token.substring(firstDot + 1, secondDot));
             JwtJson.Claims claims = JwtJson.claims(payload, subjectClaim, rolesClaim, issuer, audience);
-            long now = Instant.now().getEpochSecond();
+            long now = System.currentTimeMillis() / 1000L;
             if (requireExpiration && !claims.expirySeen) throw invalid();
             if (claims.expirySeen && now - clockSkewSeconds >= claims.expiry) throw invalid();
             if (claims.notBeforeSeen && now + clockSkewSeconds < claims.notBefore) throw invalid();
@@ -150,7 +149,7 @@ final class Hs256JwtVerifier implements JwtVerifier {
             // No header/signature arrays or signing-input String. The proof binds all token bytes.
             byte[] payload = decodeCanonical(token.substring(first + 1, second));
             JwtJson.Claims claims = JwtJson.claims(payload, subjectClaim, rolesClaim, issuer, audience);
-            long now = Instant.now().getEpochSecond();
+            long now = System.currentTimeMillis() / 1000L;
             if (requireExpiration && !claims.expirySeen) throw invalid();
             if (claims.expirySeen && now - clockSkewSeconds >= claims.expiry) throw invalid();
             if (claims.notBeforeSeen && now + clockSkewSeconds < claims.notBefore) throw invalid();

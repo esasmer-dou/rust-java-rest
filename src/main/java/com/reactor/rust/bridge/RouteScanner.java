@@ -757,10 +757,24 @@ public final class RouteScanner {
 
     private static final class CompositeRequestGuard implements RequestGuard {
         private final RequestGuard[] guards;
+        private final boolean scopedContext;
         private final ThreadLocal<Integer> entered = ThreadLocal.withInitial(() -> 0);
 
         private CompositeRequestGuard(RequestGuard[] guards) {
             this.guards = guards;
+            boolean scoped = true;
+            for (RequestGuard g : guards) {
+                if (!g.acceptsScopedContext()) {
+                    scoped = false;
+                    break;
+                }
+            }
+            this.scopedContext = scoped;
+        }
+
+        @Override
+        public boolean acceptsScopedContext() {
+            return scopedContext;
         }
 
         @Override

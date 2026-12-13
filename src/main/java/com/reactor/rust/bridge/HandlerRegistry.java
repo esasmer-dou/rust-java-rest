@@ -188,6 +188,7 @@ public class HandlerRegistry {
         final int[] valOff = new int[MAX_EXACT_ANNOTATED_PARAMS];
         final int[] valLen = new int[MAX_EXACT_ANNOTATED_PARAMS];
         final BinaryArguments binaryArgs = new BinaryArguments();
+        final RequestGuardContext guardContext = new RequestGuardContext();
         byte[] bodyBuf;
         boolean inUse;
 
@@ -210,10 +211,23 @@ public class HandlerRegistry {
         }
 
         void release() {
+            guardContext.clearBinary();
             binaryArgs.clear();
             inUse = false;
         }
     }
+
+    private static final DirectJsonWriter<Object> BUILTIN_STRING_WRITER = new DirectJsonWriter<>() {
+        @Override
+        public int write(Object value, ByteBuffer out, int offset) {
+            return JsonBufferWriter.reusableStaged(out, offset).string((String) value).result();
+        }
+
+        @Override
+        public int writeFramed(Object value, JsonBufferWriter json, ByteBuffer out, int offset) {
+            return json.string((String) value).result();
+        }
+    };
 
     private static final ThreadLocal<RequestMaps> REQUEST_MAP_POOL =
         ThreadLocal.withInitial(RequestMaps::new);
@@ -336,6 +350,7 @@ public class HandlerRegistry {
         public final GeneratedPrimitiveBinding generatedPrimitiveBinding;
         public final int customResponseStatus;
         public final byte[] defaultContentTypeHeader;
+        final byte[] defaultFramePrefix;
         public final DirectJsonWriter<Object> directResponseWriter;
         final ResponseKind responseKind;
         private final boolean directResponseWriterApplicable;
@@ -418,6 +433,8 @@ public class HandlerRegistry {
             this.customResponseStatus = customResponseStatus;
             this.defaultContentTypeHeader =
                     defaultContentTypeHeader != null ? defaultContentTypeHeader : DEFAULT_JSON_CONTENT_TYPE_HEADER;
+            this.defaultFramePrefix = JsonBufferWriter.encodeImmutableFramePrefix(
+                    customResponseStatus, this.defaultContentTypeHeader);
             this.directResponseWriterApplicable = isDirectResponseWriterApplicable(method, responseType);
             this.directResponseWriter = newDirectResponseWriter(responseType, directResponseWriterApplicable);
             this.responseKind = resolveResponseKind(method, isAsync);
@@ -620,6 +637,11 @@ public class HandlerRegistry {
         int nativeId() { return nativeId; }
         int nativeStatus() { return nativeStatus; }
         boolean isDirect() { return buffer != null && buffer.isDirect(); }
+        ByteBuffer rawBuffer() { return buffer; }
+        boolean hasHeapArray() {
+            return buffer != null && !buffer.isDirect() && buffer.hasArray() && buffer.arrayOffset() == 0;
+        }
+        byte[] rawHeapArray() { return buffer.array(); }
 
         public ByteBuffer buffer() {
             if (buffer == null) return ByteBuffer.wrap(toByteArray());
@@ -1249,16 +1271,21 @@ public class HandlerRegistry {
         }
         desc.recordInvocation();
 
-        if (desc.guard == null && desc.usesAnnotatedParams && !desc.usesDirectBodyBuffer) {
-            try {
-                if (desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody) {
-                    return invokeAnnotatedNoArgs(desc, out, offset);
+        if (desc.usesAnnotatedParams && !desc.usesDirectBodyBuffer) {
+            boolean noArgs = desc.compiledInvoker.arity() == 0 && !desc.metadata.needsBody;
+            if (desc.guard == null) {
+                try {
+                    if (noArgs) {
+                        return invokeAnnotatedNoArgs(desc, out, offset);
+                    }
+                    if (desc.compiledInvoker.supportsBinaryFastPath()) {
+                        return invokeAnnotatedBinaryFast(desc, out, offset, inBuffer, inLength);
+                    }
+                } catch (Throwable failure) {
+                    return writeError(out, offset, failure);
                 }
-                if (desc.compiledInvoker.supportsBinaryFastPath()) {
-                    return invokeAnnotatedBinaryFast(desc, out, offset, inBuffer, inLength);
-                }
-            } catch (Throwable failure) {
-                return writeError(out, offset, failure);
+            } else if (noArgs || desc.compiledInvoker.supportsBinaryFastPath()) {
+                return invokeAnnotatedBinaryGuardedFast(desc, desc.guard, noArgs, out, offset, inBuffer, inLength);
             }
         }
         return invokeBufferedBinaryFallback(desc, out, offset, inBuffer, inLength);
@@ -1278,6 +1305,48 @@ public class HandlerRegistry {
             Object result = desc.compiledInvoker.invokeBinary(
                     scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen, bodyScratch, scratch.binaryArgs);
             return writeAnnotatedResult(desc, result, out, offset);
+        } finally {
+            scratch.release();
+        }
+    }
+
+    private int invokeAnnotatedBinaryGuardedFast(
+            HandlerDescriptor desc,
+            RequestGuard guard,
+            boolean noArgs,
+            ByteBuffer out,
+            int offset,
+            ByteBuffer inBuffer,
+            int inLength
+    ) {
+        BinaryRequestScratch scratch = BinaryRequestScratch.borrow();
+        try {
+            inBuffer.get(0, scratch.buf, 0, inLength);
+            RequestGuardContext ctx;
+            if (guard.acceptsScopedContext()) {
+                scratch.guardContext.resetBinary(scratch.buf, inLength);
+                ctx = scratch.guardContext;
+            } else {
+                ctx = RequestGuardContext.fromBinaryCopy(scratch.buf, inLength);
+            }
+            guard.before(ctx);
+            Throwable guardFailure = null;
+            try {
+                if (noArgs) {
+                    return invokeAnnotatedNoArgs(desc, out, offset);
+                }
+                byte[] bodyScratch = desc.compiledInvoker.hasBodySlot() ? scratch.bodyScratch() : null;
+                Object result = desc.compiledInvoker.invokeBinary(
+                        scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen, bodyScratch, scratch.binaryArgs);
+                return writeAnnotatedResult(desc, result, out, offset);
+            } catch (Throwable failure) {
+                guardFailure = failure;
+                throw failure;
+            } finally {
+                guard.after(guardFailure);
+            }
+        } catch (Throwable failure) {
+            return writeError(out, offset, failure);
         } finally {
             scratch.release();
         }
@@ -1348,7 +1417,7 @@ public class HandlerRegistry {
         return invokeBufferedGuarded(desc, guard, out, offset, bodyBytes, pathParams, queryString, headers);
     }
 
-    private static String decodeBinaryPairsAsQuery(
+    static String decodeBinaryPairsAsQuery(
             byte[] buf, int[] cursorBox, int limit, int count, boolean escapePlus) {
         if (count == 0) {
             return "";
@@ -1779,7 +1848,7 @@ public class HandlerRegistry {
         if (desc.customResponseStatus != 200 && result != null) {
             return writeObjectFrame(
                     desc.customResponseStatus, result, desc.defaultContentTypeHeader,
-                    desc.directResponseWriter, desc.responseType, out, offset);
+                    desc.defaultFramePrefix, desc.directResponseWriter, desc.responseType, out, offset);
         }
 
         if (result == null) {
@@ -1978,7 +2047,7 @@ public class HandlerRegistry {
         if (desc.responseType != Void.class) {
             return writeObjectFrame(
                     desc.customResponseStatus, result, desc.defaultContentTypeHeader,
-                    desc.directResponseWriter, desc.responseType, out, offset);
+                    desc.defaultFramePrefix, desc.directResponseWriter, desc.responseType, out, offset);
         }
         return writeEmptyResult(desc, out, offset);
     }
@@ -2039,7 +2108,7 @@ public class HandlerRegistry {
         if (result != null && desc.responseType != Void.class) {
             return writeObjectFrame(
                     desc.customResponseStatus, result, desc.defaultContentTypeHeader,
-                    desc.directResponseWriter, desc.responseType, out, offset);
+                    desc.defaultFramePrefix, desc.directResponseWriter, desc.responseType, out, offset);
         }
 
         return writeEmptyResult(desc, out, offset);
@@ -2467,6 +2536,10 @@ public class HandlerRegistry {
             return JsonBufferWriter.writeDirectObjectFrame(
                     directWriter, body, statusCode, headerBytes, out, offset);
         }
+        if (directWriter == null && body instanceof String) {
+            return JsonBufferWriter.writeDirectObjectFrame(
+                    BUILTIN_STRING_WRITER, body, statusCode, headerBytes, out, offset);
+        }
 
         int bodyOffset = offset + frameAndHeadersSize;
         int bodyLen = writeResponseBody(body, directWriter, expectedBodyType, out, bodyOffset);
@@ -2558,22 +2631,31 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) {
-        return writeObjectFrame(statusCode, body, headerBytes, null, null, out, offset);
+        return writeObjectFrame(statusCode, body, headerBytes, null, null, null, out, offset);
     }
 
     private int writeObjectFrame(
             int statusCode,
             Object body,
             byte[] headerBytes,
+            byte[] preencodedPrefix,
             DirectJsonWriter<Object> directWriter,
             Class<?> expectedBodyType,
             ByteBuffer out,
             int offset
     ) {
         byte[] safeHeaderBytes = headerBytes != null ? headerBytes : DEFAULT_JSON_CONTENT_TYPE_HEADER;
-        if (body != null && directWriter != null && expectedBodyType == body.getClass()) {
-            return JsonBufferWriter.writeDirectObjectFrame(
-                    directWriter, body, statusCode, safeHeaderBytes, out, offset);
+        if (body != null) {
+            if (directWriter != null && expectedBodyType == body.getClass()) {
+                return preencodedPrefix != null
+                        ? JsonBufferWriter.writeDirectObjectFrame(directWriter, body, preencodedPrefix, out, offset)
+                        : JsonBufferWriter.writeDirectObjectFrame(directWriter, body, statusCode, safeHeaderBytes, out, offset);
+            }
+            if (directWriter == null && body instanceof String) {
+                return preencodedPrefix != null
+                        ? JsonBufferWriter.writeDirectObjectFrame(BUILTIN_STRING_WRITER, body, preencodedPrefix, out, offset)
+                        : JsonBufferWriter.writeDirectObjectFrame(BUILTIN_STRING_WRITER, body, statusCode, safeHeaderBytes, out, offset);
+            }
         }
         int bodyLen = 0;
         if (body != null) {
@@ -3135,15 +3217,16 @@ public class HandlerRegistry {
             long requestId, AsyncResponseCompletions<AsyncResponseFrame> completions) {
         if (raw instanceof CompletionStage<?> stage) {
             if (completions != null) {
-                completions.observeMapped(requestId, stage, (result, error) -> error == null
-                        ? encodeAsyncResultFrame(desc, result) : encodeAsyncErrorFrame(error));
+                completions.observeMapped(requestId, stage, desc, this::encodeAsyncOutcome);
                 return null;
             }
-            return stage.toCompletableFuture().handle((result, error) -> error == null
-                    ? encodeAsyncResultFrame(desc, result)
-                    : encodeAsyncErrorFrame(error));
+            return stage.toCompletableFuture().handle((result, error) -> encodeAsyncOutcome(desc, result, error));
         }
         return completeAsyncFrame(requestId, encodeAsyncResultFrame(desc, raw), completions);
+    }
+
+    private AsyncResponseFrame encodeAsyncOutcome(HandlerDescriptor desc, Object result, Throwable error) {
+        return error == null ? encodeAsyncResultFrame(desc, result) : encodeAsyncErrorFrame(error);
     }
 
     private static CompletableFuture<AsyncResponseFrame> completeAsyncFrame(long requestId,
@@ -3334,6 +3417,7 @@ public class HandlerRegistry {
                 if (result.getClass() == desc.responseType) {
                     return writeObjectFrame(
                             200, result, desc.defaultContentTypeHeader,
+                            desc.customResponseStatus == 200 ? desc.defaultFramePrefix : null,
                             desc.directResponseWriter, desc.responseType, out, offset);
                 }
             }
@@ -3384,6 +3468,7 @@ public class HandlerRegistry {
         if (result != null) {
             return writeObjectFrame(
                     200, result, desc.defaultContentTypeHeader,
+                    desc.customResponseStatus == 200 ? desc.defaultFramePrefix : null,
                     desc.directResponseWriter, desc.responseType, out, offset);
         }
 

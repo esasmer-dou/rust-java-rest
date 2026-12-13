@@ -14,6 +14,14 @@ public interface RequestGuard {
     }
 
     /**
+     * Returns {@code true} when {@link #before(RequestGuardContext)} reads the context synchronously
+     * and never retains a reference to it after returning, enabling zero-allocation binary request views.
+     */
+    default boolean acceptsScopedContext() {
+        return false;
+    }
+
+    /**
      * Transfers completion to an asynchronous result. Context-only guards use the default,
      * which clears thread-local state immediately. Observability guards may wrap the stage.
      */
