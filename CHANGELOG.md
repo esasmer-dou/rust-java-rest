@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.14.1] - 2026-12-13
+
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `v4.14.1` (`25145a5`, GLIBC `2.17` floor, SHA-256 verified), carrying periodic allocator page reclamation (`malloc_trim(0)`) after Glowroot collector handshake/export cycles and cold-section placement for non-micro diagnostic paths.
+- Aligned platform BOM, parent, and starters with `java-rust-cache` `0.14.1`, `java-rust-dubbo` `0.14.1`, `java-rust-dubbo-spring-boot` `0.13.0`, and `java-rust-glowroot-agent` `0.8.0`. JNI ABI contracts (`29/7/3/6/6`) are unchanged.
+
 ## [4.14.0] - 2026-12-13
 
 - Added a dedicated zero-allocation `httparse` HTTP/1.1 keep-alive engine (`rust-spring` `c2db915`) with inline body-to-envelope submission, single-writev canonical JSON output, transparent Hyper fallback (HTTP/2, WebSocket, chunked, `Expect`, oversized headers), 16 B/56 B route metadata compaction with inline segment discriminants, boxed cold futures, and 64 B padded latency histograms (OpenJ9 21 paired A/B: +28.92% to +39.14% RPS PASS, -8.24% to -8.94% p99 PASS, -22.92% to -28.60% CPU/req, -0.30 to -0.85 MiB peak RSS).
