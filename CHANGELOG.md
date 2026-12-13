@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [4.14.0] - 2026-12-13
+
+- Added a dedicated zero-allocation `httparse` HTTP/1.1 keep-alive engine (`rust-spring` `c2db915`) with inline body-to-envelope submission, single-writev canonical JSON output, transparent Hyper fallback (HTTP/2, WebSocket, chunked, `Expect`, oversized headers), 16 B/56 B route metadata compaction with inline segment discriminants, boxed cold futures, and 64 B padded latency histograms (OpenJ9 21 paired A/B: +28.92% to +39.14% RPS PASS, -8.24% to -8.94% p99 PASS, -22.92% to -28.60% CPU/req, -0.30 to -0.85 MiB peak RSS).
+- Optimized REST JNI spine and OpenJ9 DTO JIT with compact 96 B JNI work jobs, pooled binary request envelopes, guarded and async binary fast paths, and pre-encoded framed DTO writers (guarded: +6.03% RPS PASS, -28.3% JIT size, -39.85 MiB lifetime peak; async: +2.61% RPS PASS, -13.5% JIT size; DTO: +1.26% RPS PASS, -41.17 MiB lifetime peak).
+- Synchronized 4-platform native binaries (`linux-x64`, `linux-arm64`, `macos-arm64`, `windows-x64`) from `rust-spring` `c2db915` (`Native Build #49112741454`, GLIBC `2.17` floor, SHA-256 verified), carrying RESP2 pipelined async Redis read lanes (+49.75% RPS, -56.52% p99, -29.60 MiB peak RSS) and Glowroot telemetry optimizations; aligned platform BOM/parent with `java-rust-cache` `0.14.0`, `java-rust-dubbo` `0.14.0`, and `java-rust-dubbo-spring-boot` `0.13.0`. JNI ABI contracts (`29/7/3/6/6`) are unchanged.
+  [Release notes](docs/release-notes/v4.14.0.md).
+
 ## [4.13.0] - 2026-12-12
 
 - Optimized REST DTO serialization/decoding with single-put staged JSON frames, zero-alloc `double` encoding, ASCII `byte[]` string decoding, and unboxed binary request arguments (`M-04`; `m04-dto-c8`: RPS +2.96%, p99 -14.52%, CPU/req -5.44%, steady anon -12.04 MiB, post-idle anon -0.70 MiB PASS, measure peak -16.25 MiB).
