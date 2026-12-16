@@ -164,6 +164,14 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
     void register(URI baseUri) {}
 
+    boolean hasActiveHeaderProvider() {
+        List<OutboundHeaderProvider> providers = this.headerProviders;
+        for (int i = 0; i < providers.size(); i++) {
+            if (providers.get(i).isActive()) return true;
+        }
+        return false;
+    }
+
     Request newRequest(Client owner, String method, String path, String contentType,
                        String accept, long timeout, int retries, boolean idempotent) {
         return new Request(owner, method, path, contentType, accept, timeout, retries, idempotent);
@@ -281,14 +289,16 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             this.retries = retries;
             this.idempotent = idempotent;
             Request prototype = owner.request(method, path, contentType, accept, timeoutMs, retries, idempotent);
-            // A provider may read the current request context. Never freeze its values.
-            nativeMetadata = prototype instanceof NativeRequest nativeRequest && owner.runtime.headerProviders.isEmpty()
-                    ? nativeRequest.transport.prepareFixed(prototype.prepareNative(null)) : null;
+            // Pre-build fixed native metadata for the no-active-provider path; active providers bypass it per call.
+            nativeMetadata = prototype instanceof NativeRequest nativeRequest
+                    ? nativeRequest.transport.prepareFixed(prototype.prepareNativeStatic()) : null;
         }
 
         public Request request() {
             Request request = owner.request(method, path, contentType, accept, timeoutMs, retries, idempotent);
-            if (nativeMetadata != null) ((NativeRequest) request).metadata = nativeMetadata;
+            if (nativeMetadata != null && !owner.runtime.hasActiveHeaderProvider()) {
+                ((NativeRequest) request).metadata = nativeMetadata;
+            }
             return request;
         }
     }
@@ -382,12 +392,12 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         public <T> CompletionStage<List<T>> executeList(Class<T> elementType) {
-            return executeInternal(bytes -> decodeList(bytes, elementType), false)
+            return executeInternal(listDecoder(elementType), false)
                     .thenApply(HttpClientResponse::body);
         }
 
         public <T> CompletionStage<HttpClientResponse<List<T>>> executeListResponse(Class<T> elementType) {
-            return executeInternal(bytes -> decodeList(bytes, elementType), true);
+            return executeInternal(listDecoder(elementType), true);
         }
 
         // Only generated opt-in wrappers call these; ordinary Request has no breaker state/checks.
@@ -396,7 +406,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         <T> CompletionStage<HttpClientResponse<List<T>>> circuitListResponse(Class<T> elementType, boolean exposeErrors) {
-            return executeInternal(bytes -> decodeList(bytes, elementType), exposeErrors);
+            return executeInternal(listDecoder(elementType), exposeErrors);
         }
 
         <T> CompletionStage<T> circuitExecute(Class<T> type, CircuitBreakerState breaker, long lease) {
@@ -479,6 +489,15 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                 provider.contribute(builder::header);
             }
             return builder.build();
+        }
+
+        NativeHttpTransport.RequestMetadata prepareNativeStatic() {
+            if (path.indexOf('{') >= 0 || path.indexOf('}') >= 0) {
+                throw new IllegalArgumentException("Not all outbound path variables were resolved: " + path);
+            }
+            long effectiveTimeout = timeoutMs > 0L ? timeoutMs : owner.runtime.defaultTimeoutMs;
+            return ((NativeRequest) this).transport.prepare(method, nativeTarget(),
+                    effectiveTimeout, path, accept, null, headers, List.of());
         }
 
         NativeHttpTransport.RequestMetadata prepareNative(byte[] bytes) {
@@ -634,11 +653,36 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         private static final ResponseDecoder<byte[]> BYTE_ARRAY_DECODER = bytes -> bytes;
+        private static final ResponseDecoder<String> STRING_DECODER =
+                bytes -> new String(bytes, StandardCharsets.UTF_8);
+        private static final ResponseDecoder<Void> VOID_DECODER = bytes -> null;
+        private static final ClassValue<ResponseDecoder<?>> RESPONSE_DECODERS = new ClassValue<>() {
+            @Override
+            protected ResponseDecoder<?> computeValue(Class<?> type) {
+                if (type == byte[].class) return BYTE_ARRAY_DECODER;
+                if (type == String.class) return STRING_DECODER;
+                if (type == Void.class || type == void.class) return VOID_DECODER;
+                return bytes -> decode(bytes, type);
+            }
+        };
+        private static final ClassValue<ResponseDecoder<List<?>>> LIST_DECODERS = new ClassValue<>() {
+            @Override
+            protected ResponseDecoder<List<?>> computeValue(Class<?> elementType) {
+                return bytes -> decodeList(bytes, elementType);
+            }
+        };
 
         @SuppressWarnings("unchecked")
         static <T> ResponseDecoder<T> responseDecoder(Class<T> responseType) {
             if (responseType == byte[].class) return (ResponseDecoder<T>) BYTE_ARRAY_DECODER;
-            return bytes -> decode(bytes, responseType);
+            if (responseType == String.class) return (ResponseDecoder<T>) STRING_DECODER;
+            if (responseType == Void.class || responseType == void.class) return (ResponseDecoder<T>) VOID_DECODER;
+            return (ResponseDecoder<T>) RESPONSE_DECODERS.get(responseType);
+        }
+
+        @SuppressWarnings({"unchecked", "rawtypes"})
+        static <T> ResponseDecoder<List<T>> listDecoder(Class<T> elementType) {
+            return (ResponseDecoder) LIST_DECODERS.get(elementType);
         }
 
         @SuppressWarnings("unchecked")
@@ -739,7 +783,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         @Override
         public <T> CompletionStage<List<T>> executeList(Class<T> elementType) {
-            return transport.executeBody(this, bytes -> decodeList(bytes, elementType));
+            return transport.executeBody(this, listDecoder(elementType));
         }
 
         @Override
@@ -759,12 +803,12 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         @Override
         <T> CompletionStage<List<T>> circuitExecuteList(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return transport.executeProtectedBody(this, bytes -> decodeList(bytes, type), breaker, lease);
+            return transport.executeProtectedBody(this, listDecoder(type), breaker, lease);
         }
 
         @Override
         <T> CompletionStage<HttpClientResponse<List<T>>> circuitExecuteListResponse(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return transport.executeProtected(this, bytes -> decodeList(bytes, type), true, breaker, lease);
+            return transport.executeProtected(this, listDecoder(type), true, breaker, lease);
         }
     }
 

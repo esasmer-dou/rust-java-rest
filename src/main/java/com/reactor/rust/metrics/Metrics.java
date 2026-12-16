@@ -32,6 +32,7 @@ public final class Metrics {
     private static final int IDX_3XX = 12;
     private static final int IDX_4XX = 13;
     private static final int IDX_5XX = 14;
+    private static final int IDX_HTTP_CLIENT_FIRST = 15;
 
     private static final String[] KNOWN_COUNTER_NAMES = {
         HTTP_REQUESTS_TOTAL,
@@ -48,7 +49,12 @@ public final class Metrics {
         "http_responses_2xx_total",
         "http_responses_3xx_total",
         "http_responses_4xx_total",
-        "http_responses_5xx_total"
+        "http_responses_5xx_total",
+        "reactor_http_client_requests_total",
+        "reactor_http_client_rejected_total",
+        "reactor_http_client_retries_total",
+        "reactor_http_client_failures_total",
+        "reactor_http_client_cancelled_total"
     };
 
     // Default histogram buckets (milliseconds for timing)
@@ -287,12 +293,22 @@ public final class Metrics {
     }
 
     private static int knownCounterIndex(String name) {
-        if (name == null || !name.startsWith("http_")) {
+        if (name == null) {
             return -1;
         }
-        for (int i = 0; i < KNOWN_COUNTER_NAMES.length; i++) {
-            if (KNOWN_COUNTER_NAMES[i].equals(name)) {
-                return i;
+        if (name.startsWith("http_")) {
+            for (int i = 0; i < IDX_HTTP_CLIENT_FIRST; i++) {
+                if (KNOWN_COUNTER_NAMES[i].equals(name)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        if (name.startsWith("reactor_http_client_")) {
+            for (int i = IDX_HTTP_CLIENT_FIRST; i < KNOWN_COUNTER_NAMES.length; i++) {
+                if (KNOWN_COUNTER_NAMES[i].equals(name)) {
+                    return i;
+                }
             }
         }
         return -1;

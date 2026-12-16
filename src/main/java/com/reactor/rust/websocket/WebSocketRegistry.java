@@ -11,6 +11,7 @@ import java.lang.invoke.MethodType;
 import java.lang.reflect.Method;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
  * Registry for WebSocket handlers.
@@ -45,6 +46,12 @@ public final class WebSocketRegistry {
 
     // path -> handler info
     private final Map<String, WebSocketHandlerInfo> handlers = new ConcurrentHashMap<>();
+
+    // Lock-free direct slot cache for O(1) zero-boxing session lookups on hot frames.
+    private static final int FAST_SESSION_SLOTS = 4096;
+    private static final int FAST_SESSION_MASK = FAST_SESSION_SLOTS - 1;
+    private final AtomicReferenceArray<WebSocketSession> fastSessions =
+            new AtomicReferenceArray<>(FAST_SESSION_SLOTS);
 
     // session id -> session
     private final Map<Long, WebSocketSession> sessions = new ConcurrentHashMap<>();
@@ -117,13 +124,15 @@ public final class WebSocketRegistry {
                 sessionId,
                 path,
                 parseParams(pathParams, false),
-                parseParams(queryParams, true)
+                parseParams(queryParams, true),
+                handler
         );
         sessions.put(sessionId, session);
+        fastSessions.set((int) sessionId & FAST_SESSION_MASK, session);
 
-        if (handler.onOpen != null) {
+        if (handler.onOpenHandle != null) {
             try {
-                handler.onOpen.invoke(session);
+                handler.onOpenHandle.invokeExact(session);
             } catch (Throwable e) {
                 handleCallbackFailure("onOpen", e);
             }
@@ -134,15 +143,15 @@ public final class WebSocketRegistry {
      * Called when a WebSocket message is received (from Rust).
      */
     public void onMessage(long sessionId, String message) {
-        WebSocketSession session = sessions.get(sessionId);
+        WebSocketSession session = lookupSession(sessionId);
         if (session == null) return;
 
-        WebSocketHandlerInfo handler = handlers.get(session.getPath());
+        WebSocketHandlerInfo handler = resolveHandler(session);
         if (handler == null) return;
 
-        if (handler.onMessage != null) {
+        if (handler.onMessageHandle != null) {
             try {
-                handler.onMessage.invoke(session, message);
+                handler.onMessageHandle.invokeExact(session, message);
             } catch (Throwable e) {
                 handleCallbackFailure("onMessage", e);
             }
@@ -153,15 +162,15 @@ public final class WebSocketRegistry {
      * Called when a binary WebSocket message is received (from Rust).
      */
     public void onBinary(long sessionId, byte[] data) {
-        WebSocketSession session = sessions.get(sessionId);
+        WebSocketSession session = lookupSession(sessionId);
         if (session == null) return;
 
-        WebSocketHandlerInfo handler = handlers.get(session.getPath());
+        WebSocketHandlerInfo handler = resolveHandler(session);
         if (handler == null) return;
 
-        if (handler.onBinary != null) {
+        if (handler.onBinaryHandle != null) {
             try {
-                handler.onBinary.invoke(session, data);
+                handler.onBinaryHandle.invokeExact(session, data);
             } catch (Throwable e) {
                 handleCallbackFailure("onBinary", e);
             }
@@ -174,14 +183,15 @@ public final class WebSocketRegistry {
     public void onClose(long sessionId) {
         WebSocketSession session = sessions.remove(sessionId);
         if (session == null) return;
+        fastSessions.compareAndSet((int) sessionId & FAST_SESSION_MASK, session, null);
         session.markClosed();
 
-        WebSocketHandlerInfo handler = handlers.get(session.getPath());
+        WebSocketHandlerInfo handler = resolveHandler(session);
         if (handler == null) return;
 
-        if (handler.onClose != null) {
+        if (handler.onCloseHandle != null) {
             try {
-                handler.onClose.invoke(session);
+                handler.onCloseHandle.invokeExact(session);
             } catch (Throwable e) {
                 handleCallbackFailure("onClose", e);
             }
@@ -189,12 +199,12 @@ public final class WebSocketRegistry {
     }
 
     public boolean shouldForwardBinary(long sessionId, int length) {
-        WebSocketSession session = sessions.get(sessionId);
+        WebSocketSession session = lookupSession(sessionId);
         if (session == null || !session.isOpen()) return false;
-        WebSocketHandlerInfo handler = handlers.get(session.getPath());
-        if (handler == null || !(handler.bean instanceof WebSocketBinaryForwarder forwarder)) return false;
+        WebSocketHandlerInfo handler = resolveHandler(session);
+        if (handler == null || handler.binaryForwarder == null) return false;
         try {
-            return forwarder.shouldForwardBinary(session, length) && session.isOpen();
+            return handler.binaryForwarder.shouldForwardBinary(session, length) && session.isOpen();
         } catch (Throwable failure) {
             handleCallbackFailure("shouldForwardBinary", failure);
             return false;
@@ -205,26 +215,43 @@ public final class WebSocketRegistry {
      * Called when a WebSocket error occurs (from Rust).
      */
     public void onError(long sessionId, String errorMessage) {
-        WebSocketSession session = sessions.get(sessionId);
+        WebSocketSession session = lookupSession(sessionId);
         if (session == null) return;
 
-        WebSocketHandlerInfo handler = handlers.get(session.getPath());
+        WebSocketHandlerInfo handler = resolveHandler(session);
         if (handler == null) return;
 
-        if (handler.onError != null) {
+        if (handler.onErrorHandle != null) {
             try {
-                handler.onError.invoke(session, errorMessage);
+                handler.onErrorHandle.invokeExact(session, errorMessage);
             } catch (Throwable e) {
                 handleCallbackFailure("onError", e);
             }
         }
     }
 
+    private WebSocketSession lookupSession(long sessionId) {
+        WebSocketSession fast = fastSessions.get((int) sessionId & FAST_SESSION_MASK);
+        if (fast != null && fast.getId() == sessionId) {
+            return fast;
+        }
+        return sessions.get(sessionId);
+    }
+
+    private WebSocketHandlerInfo resolveHandler(WebSocketSession session) {
+        WebSocketHandlerInfo handler = session.handler;
+        return handler != null ? handler : handlers.get(session.getPath());
+    }
+
+    Collection<WebSocketSession> activeSessions() {
+        return sessions.values();
+    }
+
     /**
      * Get active session by ID.
      */
     public WebSocketSession getSession(long sessionId) {
-        return sessions.get(sessionId);
+        return lookupSession(sessionId);
     }
 
     /**
@@ -310,17 +337,19 @@ public final class WebSocketRegistry {
         public Method onCloseMethod;
         public Method onErrorMethod;
 
-        private SessionCallback onOpen;
-        private TextCallback onMessage;
-        private BinaryCallback onBinary;
-        private SessionCallback onClose;
-        private TextCallback onError;
+        private MethodHandle onOpenHandle;
+        private MethodHandle onMessageHandle;
+        private MethodHandle onBinaryHandle;
+        private MethodHandle onCloseHandle;
+        private MethodHandle onErrorHandle;
+        private final WebSocketBinaryForwarder binaryForwarder;
 
         public WebSocketHandlerInfo(Object bean, Class<?> clazz) {
             this.bean = bean;
             this.clazz = clazz;
+            this.binaryForwarder = bean instanceof WebSocketBinaryForwarder forwarder ? forwarder : null;
             scanMethods();
-            if (onBinary != null && bean instanceof WebSocketBinaryForwarder) {
+            if (onBinaryHandle != null && binaryForwarder != null) {
                 throw new IllegalArgumentException("Binary forwarding cannot be combined with a byte[] callback: "
                         + clazz.getName());
             }
@@ -331,58 +360,31 @@ public final class WebSocketRegistry {
                 if (method.isAnnotationPresent(OnOpen.class)) {
                     requireUnset(onOpenMethod, OnOpen.class);
                     onOpenMethod = method;
-                    onOpen = sessionCallback(method);
+                    onOpenHandle = callbackHandle(method, MethodType.methodType(void.class, WebSocketSession.class));
                 }
                 if (method.isAnnotationPresent(OnMessage.class)) {
                     Class<?>[] params = method.getParameterTypes();
                     if (params.length == 2 && params[1] == byte[].class) {
                         requireUnset(onBinaryMethod, OnMessage.class);
                         onBinaryMethod = method;
-                        onBinary = binaryCallback(method);
+                        onBinaryHandle = callbackHandle(method, MethodType.methodType(void.class, WebSocketSession.class, byte[].class));
                     } else {
                         requireUnset(onMessageMethod, OnMessage.class);
                         onMessageMethod = method;
-                        onMessage = textCallback(method);
+                        onMessageHandle = callbackHandle(method, MethodType.methodType(void.class, WebSocketSession.class, String.class));
                     }
                 }
                 if (method.isAnnotationPresent(OnClose.class)) {
                     requireUnset(onCloseMethod, OnClose.class);
                     onCloseMethod = method;
-                    onClose = sessionCallback(method);
+                    onCloseHandle = callbackHandle(method, MethodType.methodType(void.class, WebSocketSession.class));
                 }
                 if (method.isAnnotationPresent(OnError.class)) {
                     requireUnset(onErrorMethod, OnError.class);
                     onErrorMethod = method;
-                    onError = textCallback(method);
+                    onErrorHandle = callbackHandle(method, MethodType.methodType(void.class, WebSocketSession.class, String.class));
                 }
             }
-        }
-
-        private SessionCallback sessionCallback(Method method) {
-            MethodHandle handle = callbackHandle(
-                    method,
-                    MethodType.methodType(void.class, WebSocketSession.class));
-            return session -> {
-                handle.invokeExact(session);
-            };
-        }
-
-        private TextCallback textCallback(Method method) {
-            MethodHandle handle = callbackHandle(
-                    method,
-                    MethodType.methodType(void.class, WebSocketSession.class, String.class));
-            return (session, value) -> {
-                handle.invokeExact(session, value);
-            };
-        }
-
-        private BinaryCallback binaryCallback(Method method) {
-            MethodHandle handle = callbackHandle(
-                    method,
-                    MethodType.methodType(void.class, WebSocketSession.class, byte[].class));
-            return (session, value) -> {
-                handle.invokeExact(session, value);
-            };
         }
 
         private MethodHandle callbackHandle(Method method, MethodType expectedType) {
@@ -410,20 +412,5 @@ public final class WebSocketRegistry {
                         "Duplicate @" + annotationType.getSimpleName() + " callback in " + clazz.getName());
             }
         }
-    }
-
-    @FunctionalInterface
-    private interface SessionCallback {
-        void invoke(WebSocketSession session) throws Throwable;
-    }
-
-    @FunctionalInterface
-    private interface TextCallback {
-        void invoke(WebSocketSession session, String value) throws Throwable;
-    }
-
-    @FunctionalInterface
-    private interface BinaryCallback {
-        void invoke(WebSocketSession session, byte[] value) throws Throwable;
     }
 }
