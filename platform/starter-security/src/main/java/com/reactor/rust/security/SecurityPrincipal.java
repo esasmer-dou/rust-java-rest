@@ -4,12 +4,22 @@ import java.util.Arrays;
 
 /** Immutable authenticated identity; an explicitly configured verified-token cache may retain it. */
 public final class SecurityPrincipal {
+    static final String[] EMPTY_ROLES = new String[0];
     private final String subject;
     private final String[] roles;
 
     SecurityPrincipal(String subject, String[] roles) {
         this.subject = subject == null ? "" : subject;
-        this.roles = roles == null || roles.length == 0 ? new String[0] : roles.clone();
+        this.roles = roles == null || roles.length == 0 ? EMPTY_ROLES : roles.clone();
+    }
+
+    private SecurityPrincipal(String subject, String[] ownedRoles, boolean owned) {
+        this.subject = subject == null ? "" : subject;
+        this.roles = ownedRoles == null || ownedRoles.length == 0 ? EMPTY_ROLES : ownedRoles;
+    }
+
+    static SecurityPrincipal owned(String subject, String[] ownedRoles) {
+        return new SecurityPrincipal(subject, ownedRoles, true);
     }
 
     public String subject() {

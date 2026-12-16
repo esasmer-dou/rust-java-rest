@@ -37,10 +37,10 @@ public final class PostgresIdempotency {
         Objects.requireNonNull(command);
         byte[] stableDigest = digest.clone();
         return transactions.execute(options, session -> {
-            session.update("DELETE FROM reactor_command_result WHERE scope=? AND request_key=? AND expires_at <= clock_timestamp()",
-                    s -> { s.setString(1, scope); s.setString(2, key); });
             int claimed = session.update("INSERT INTO reactor_command_result(scope,request_key,digest,expires_at) "
-                    + "VALUES(?,?,?,clock_timestamp() + (? * interval '1 millisecond')) ON CONFLICT DO NOTHING",
+                    + "VALUES(?,?,?,clock_timestamp() + (? * interval '1 millisecond')) "
+                    + "ON CONFLICT (scope, request_key) DO UPDATE SET digest=EXCLUDED.digest, result=NULL, "
+                    + "expires_at=EXCLUDED.expires_at WHERE reactor_command_result.expires_at <= clock_timestamp()",
                     s -> { s.setString(1, scope); s.setString(2, key); s.setBytes(3, stableDigest); s.setLong(4, retentionMillis); });
             if (claimed == 0) {
                 Stored stored = session.queryOne("SELECT digest,result FROM reactor_command_result WHERE scope=? AND request_key=? FOR UPDATE",

@@ -62,13 +62,18 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
         }
 
         List<ComponentModel> components = new ArrayList<>();
+        int ordinalIndex = 0;
         for (RecordComponentElement component : record.getRecordComponents()) {
-            String expression = readExpression(component.asType(), columnName(component));
+            String column = columnName(component);
+            String quoted = "\"" + escape(column) + "\"";
+            String expression = readExpression(component.asType(), quoted);
             if (expression == null) {
                 error(component, "Unsupported generated JDBC component type: " + component.asType());
                 return;
             }
-            components.add(new ComponentModel(expression));
+            String ordinalField = "c" + ordinalIndex++;
+            String ordinalExpression = readExpression(component.asType(), ordinalField);
+            components.add(new ComponentModel(quoted, ordinalField, expression, ordinalExpression));
         }
 
         try {
@@ -86,13 +91,57 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
                 }
                 writer.write("        );\n");
                 writer.write("    }\n\n");
+                writer.write("    public static Cursor cursor(java.sql.ResultSet row) throws java.sql.SQLException {\n");
+                writer.write("        return new Cursor(row);\n");
+                writer.write("    }\n\n");
+                writer.write("    public static java.util.List<" + record.getQualifiedName()
+                        + "> mapAll(java.sql.ResultSet rows, int maxRows) throws java.sql.SQLException {\n");
+                writer.write("        if (!rows.next()) return new java.util.ArrayList<>(0);\n");
+                writer.write("        Cursor cursor = new Cursor(rows);\n");
+                writer.write("        java.util.List<" + record.getQualifiedName()
+                        + "> result = new java.util.ArrayList<>(java.lang.Math.min(java.lang.Math.max(maxRows, 1), 64));\n");
+                writer.write("        do {\n");
+                writer.write("            result.add(cursor.map(rows));\n");
+                writer.write("        } while (rows.next());\n");
+                writer.write("        return result;\n");
+                writer.write("    }\n\n");
+                writer.write("    public static final class Cursor {\n");
+                for (ComponentModel component : components) {
+                    writer.write("        private final int " + component.ordinalField() + ";\n");
+                }
+                writer.write("\n        public Cursor(java.sql.ResultSet row) throws java.sql.SQLException {\n");
+                for (ComponentModel component : components) {
+                    writer.write("            this." + component.ordinalField()
+                            + " = row.findColumn(" + component.quotedColumn() + ");\n");
+                }
+                writer.write("        }\n\n");
+                writer.write("        public " + record.getQualifiedName()
+                        + " map(java.sql.ResultSet row) throws java.sql.SQLException {\n");
+                writer.write("            return new " + record.getQualifiedName() + "(\n");
+                for (int index = 0; index < components.size(); index++) {
+                    writer.write("                    " + components.get(index).ordinalExpression()
+                            + (index + 1 == components.size() ? "\n" : ",\n"));
+                }
+                writer.write("            );\n");
+                writer.write("        }\n");
+                writer.write("    }\n\n");
                 writer.write("    private static java.time.Instant instant(java.sql.ResultSet row, String column)"
+                        + " throws java.sql.SQLException {\n");
+                writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
+                writer.write("        return value == null ? null : value.toInstant();\n");
+                writer.write("    }\n\n");
+                writer.write("    private static java.time.Instant instant(java.sql.ResultSet row, int column)"
                         + " throws java.sql.SQLException {\n");
                 writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
                 writer.write("        return value == null ? null : value.toInstant();\n");
                 writer.write("    }\n\n");
                 writer.write("    private static <E extends java.lang.Enum<E>> E enumValue("
                         + "java.sql.ResultSet row, String column, Class<E> type) throws java.sql.SQLException {\n");
+                writer.write("        String value = row.getString(column);\n");
+                writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
+                writer.write("    }\n\n");
+                writer.write("    private static <E extends java.lang.Enum<E>> E enumValue("
+                        + "java.sql.ResultSet row, int column, Class<E> type) throws java.sql.SQLException {\n");
                 writer.write("        String value = row.getString(column);\n");
                 writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
                 writer.write("    }\n");
@@ -103,42 +152,41 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
         }
     }
 
-    private String readExpression(TypeMirror type, String column) {
-        String quoted = "\"" + escape(column) + "\"";
+    private String readExpression(TypeMirror type, String columnArg) {
         TypeKind kind = type.getKind();
-        if (kind == TypeKind.BYTE) return "row.getByte(" + quoted + ")";
-        if (kind == TypeKind.SHORT) return "row.getShort(" + quoted + ")";
-        if (kind == TypeKind.INT) return "row.getInt(" + quoted + ")";
-        if (kind == TypeKind.LONG) return "row.getLong(" + quoted + ")";
-        if (kind == TypeKind.FLOAT) return "row.getFloat(" + quoted + ")";
-        if (kind == TypeKind.DOUBLE) return "row.getDouble(" + quoted + ")";
-        if (kind == TypeKind.BOOLEAN) return "row.getBoolean(" + quoted + ")";
-        if (kind == TypeKind.CHAR) return "row.getString(" + quoted + ").charAt(0)";
+        if (kind == TypeKind.BYTE) return "row.getByte(" + columnArg + ")";
+        if (kind == TypeKind.SHORT) return "row.getShort(" + columnArg + ")";
+        if (kind == TypeKind.INT) return "row.getInt(" + columnArg + ")";
+        if (kind == TypeKind.LONG) return "row.getLong(" + columnArg + ")";
+        if (kind == TypeKind.FLOAT) return "row.getFloat(" + columnArg + ")";
+        if (kind == TypeKind.DOUBLE) return "row.getDouble(" + columnArg + ")";
+        if (kind == TypeKind.BOOLEAN) return "row.getBoolean(" + columnArg + ")";
+        if (kind == TypeKind.CHAR) return "row.getString(" + columnArg + ").charAt(0)";
 
         String name = type.toString();
         return switch (name) {
-            case "java.lang.String" -> "row.getString(" + quoted + ")";
-            case "java.lang.Byte" -> "(java.lang.Byte) row.getObject(" + quoted + ")";
-            case "java.lang.Short" -> "(java.lang.Short) row.getObject(" + quoted + ")";
-            case "java.lang.Integer" -> "(java.lang.Integer) row.getObject(" + quoted + ")";
-            case "java.lang.Long" -> "(java.lang.Long) row.getObject(" + quoted + ")";
-            case "java.lang.Float" -> "(java.lang.Float) row.getObject(" + quoted + ")";
-            case "java.lang.Double" -> "(java.lang.Double) row.getObject(" + quoted + ")";
-            case "java.lang.Boolean" -> "(java.lang.Boolean) row.getObject(" + quoted + ")";
-            case "java.math.BigDecimal" -> "row.getBigDecimal(" + quoted + ")";
-            case "java.time.Instant" -> "instant(row, " + quoted + ")";
-            case "java.time.LocalDate" -> "row.getObject(" + quoted + ", java.time.LocalDate.class)";
-            case "java.time.LocalDateTime" -> "row.getObject(" + quoted + ", java.time.LocalDateTime.class)";
-            case "java.time.OffsetDateTime" -> "row.getObject(" + quoted + ", java.time.OffsetDateTime.class)";
-            case "java.util.UUID" -> "row.getObject(" + quoted + ", java.util.UUID.class)";
-            default -> enumExpression(type, quoted);
+            case "java.lang.String" -> "row.getString(" + columnArg + ")";
+            case "java.lang.Byte" -> "(java.lang.Byte) row.getObject(" + columnArg + ")";
+            case "java.lang.Short" -> "(java.lang.Short) row.getObject(" + columnArg + ")";
+            case "java.lang.Integer" -> "(java.lang.Integer) row.getObject(" + columnArg + ")";
+            case "java.lang.Long" -> "(java.lang.Long) row.getObject(" + columnArg + ")";
+            case "java.lang.Float" -> "(java.lang.Float) row.getObject(" + columnArg + ")";
+            case "java.lang.Double" -> "(java.lang.Double) row.getObject(" + columnArg + ")";
+            case "java.lang.Boolean" -> "(java.lang.Boolean) row.getObject(" + columnArg + ")";
+            case "java.math.BigDecimal" -> "row.getBigDecimal(" + columnArg + ")";
+            case "java.time.Instant" -> "instant(row, " + columnArg + ")";
+            case "java.time.LocalDate" -> "row.getObject(" + columnArg + ", java.time.LocalDate.class)";
+            case "java.time.LocalDateTime" -> "row.getObject(" + columnArg + ", java.time.LocalDateTime.class)";
+            case "java.time.OffsetDateTime" -> "row.getObject(" + columnArg + ", java.time.OffsetDateTime.class)";
+            case "java.util.UUID" -> "row.getObject(" + columnArg + ", java.util.UUID.class)";
+            default -> enumExpression(type, columnArg);
         };
     }
 
-    private String enumExpression(TypeMirror type, String quotedColumn) {
+    private String enumExpression(TypeMirror type, String columnArg) {
         Element element = processingEnv.getTypeUtils().asElement(type);
         if (element != null && element.getKind() == ElementKind.ENUM) {
-            return "enumValue(row, " + quotedColumn + ", " + type + ".class)";
+            return "enumValue(row, " + columnArg + ", " + type + ".class)";
         }
         return null;
     }
@@ -184,5 +232,10 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
         processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR, message, element);
     }
 
-    private record ComponentModel(String expression) {}
+    private record ComponentModel(
+            String quotedColumn,
+            String ordinalField,
+            String expression,
+            String ordinalExpression
+    ) {}
 }

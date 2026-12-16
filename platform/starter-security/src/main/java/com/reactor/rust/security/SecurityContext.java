@@ -25,6 +25,6 @@ public final class SecurityContext {
     }
 
     static void clear() {
-        CURRENT.remove();
+        CURRENT.set(null);
     }
 }

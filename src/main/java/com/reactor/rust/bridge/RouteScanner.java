@@ -113,9 +113,14 @@ public final class RouteScanner {
 
     static void selectRequestMetadata(RouteDef route, MethodMetadata metadata,
             boolean fullQuery, boolean fullHeaders) {
+        selectRequestMetadata(route, metadata, fullQuery, fullHeaders, null);
+    }
+
+    static void selectRequestMetadata(RouteDef route, MethodMetadata metadata,
+            boolean fullQuery, boolean fullHeaders, String[] extraHeaderNames) {
         // Default on since the 2026-11-28 paired measurement (RD-06): +2.3% RPS at c16, neutral at c64.
         if (PropertiesLoader.getBoolean("reactor.rust.request-metadata.selective-enabled", true)) {
-            route.selectRequestMetadata(metadata, fullQuery, fullHeaders);
+            route.selectRequestMetadata(metadata, fullQuery, fullHeaders, extraHeaderNames);
         }
     }
 
@@ -590,6 +595,13 @@ public final class RouteScanner {
             RouteAdmissionConfig admission = routeAdmissionConfig(method, routeInfo, workloadType, workloadBudget);
             JniQueueAdmissionConfig jniAdmission = jniQueueAdmissionConfig(method, routeInfo, workloadType, workloadBudget);
 
+            boolean guardRequiresAllMetadata = requestGuard != null && requestGuard.requiresAllMetadata();
+            String[] guardHeaderNames = (requestGuard != null && !guardRequiresAllMetadata)
+                    ? requestGuard.requiredHeaderNames()
+                    : null;
+            boolean guardNeedsHeaders = guardRequiresAllMetadata
+                    || (guardHeaderNames != null && guardHeaderNames.length > 0);
+
             RouteDef route = new RouteDef(
                     routeInfo.httpMethod,
                     routeInfo.path,
@@ -597,11 +609,11 @@ public final class RouteScanner {
                     routeInfo.requestType.getName(),
                     routeInfo.responseType.getName(),
                     bodyless,
-                    requestGuard != null || legacyV4 || directNeedsPathParams
+                    guardRequiresAllMetadata || legacyV4 || directNeedsPathParams
                             || (metadata.needsPathParams && !generatedPath),
-                    requestGuard != null || legacyV4 || directNeedsQueryParams
+                    guardRequiresAllMetadata || legacyV4 || directNeedsQueryParams
                             || (metadata.needsQueryParams && !generatedQuery),
-                    requestGuard != null || legacyV4 || directNeedsHeaders || metadata.needsHeaders,
+                    guardNeedsHeaders || legacyV4 || directNeedsHeaders || metadata.needsHeaders,
                     asyncRoute,
                     routeInfo.maxRequestBodyBytes,
                     routeInfo.maxResponseBodyBytes,
@@ -651,8 +663,9 @@ public final class RouteScanner {
                     jniAdmission.queueTimeoutMs
             );
             selectRequestMetadata(route, metadata,
-                    requestGuard != null || legacyV4 || directNeedsQueryParams,
-                    requestGuard != null || legacyV4 || directNeedsHeaders);
+                    guardRequiresAllMetadata || legacyV4 || directNeedsQueryParams,
+                    guardRequiresAllMetadata || legacyV4 || directNeedsHeaders,
+                    guardHeaderNames);
             routes.add(route);
             RoutePlanRegistry.getInstance().add(RouteExecutionPlan.from(
                     route,
@@ -756,25 +769,51 @@ public final class RouteScanner {
     }
 
     private static final class CompositeRequestGuard implements RequestGuard {
+        private static final ThreadLocal<int[]> ENTERED = ThreadLocal.withInitial(() -> new int[1]);
         private final RequestGuard[] guards;
         private final boolean scopedContext;
-        private final ThreadLocal<Integer> entered = ThreadLocal.withInitial(() -> 0);
+        private final boolean requiresAllMetadata;
+        private final String[] requiredHeaderNames;
 
         private CompositeRequestGuard(RequestGuard[] guards) {
             this.guards = guards;
             boolean scoped = true;
+            boolean allMetadata = false;
+            java.util.LinkedHashSet<String> headers = null;
             for (RequestGuard g : guards) {
                 if (!g.acceptsScopedContext()) {
                     scoped = false;
-                    break;
+                }
+                if (g.requiresAllMetadata()) {
+                    allMetadata = true;
+                } else {
+                    String[] needed = g.requiredHeaderNames();
+                    if (needed != null && needed.length > 0) {
+                        if (headers == null) headers = new java.util.LinkedHashSet<>(4);
+                        for (String name : needed) {
+                            if (name != null && !name.isEmpty()) headers.add(name.toLowerCase(Locale.ROOT));
+                        }
+                    }
                 }
             }
             this.scopedContext = scoped;
+            this.requiresAllMetadata = allMetadata;
+            this.requiredHeaderNames = allMetadata || headers == null ? null : headers.toArray(String[]::new);
         }
 
         @Override
         public boolean acceptsScopedContext() {
             return scopedContext;
+        }
+
+        @Override
+        public boolean requiresAllMetadata() {
+            return requiresAllMetadata;
+        }
+
+        @Override
+        public String[] requiredHeaderNames() {
+            return requiredHeaderNames;
         }
 
         @Override
@@ -784,7 +823,7 @@ public final class RouteScanner {
                 for (; completed < guards.length; completed++) {
                     guards[completed].before(request);
                 }
-                entered.set(completed);
+                ENTERED.get()[0] = completed;
             } catch (Throwable failure) {
                 for (int index = completed - 1; index >= 0; index--) {
                     try {
@@ -793,7 +832,7 @@ public final class RouteScanner {
                         failure.addSuppressed(cleanupFailure);
                     }
                 }
-                entered.remove();
+                ENTERED.get()[0] = 0;
                 throw failure;
             }
         }
@@ -805,8 +844,9 @@ public final class RouteScanner {
 
         @Override
         public void after(Throwable invocationFailure) {
-            int completed = entered.get();
-            entered.remove();
+            int[] slot = ENTERED.get();
+            int completed = slot[0];
+            slot[0] = 0;
             Throwable failure = null;
             for (int index = completed - 1; index >= 0; index--) {
                 try {
@@ -824,8 +864,9 @@ public final class RouteScanner {
         @Override
         public <T> java.util.concurrent.CompletionStage<T> afterAsync(
                 java.util.concurrent.CompletionStage<T> stage) {
-            int completed = entered.get();
-            entered.remove();
+            int[] slot = ENTERED.get();
+            int completed = slot[0];
+            slot[0] = 0;
             java.util.concurrent.CompletionStage<T> result = stage;
             for (int index = completed - 1; index >= 0; index--) {
                 try {

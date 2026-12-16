@@ -13,16 +13,28 @@ import java.util.Base64;
 /** Minimal HS256 verifier with issuer, audience, expiry, not-before, subject, and role checks. */
 final class Hs256JwtVerifier implements JwtVerifier {
     private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+    private static final byte[] B64_URL = new byte[128];
+
+    static {
+        java.util.Arrays.fill(B64_URL, (byte) -1);
+        for (int c = 'A'; c <= 'Z'; c++) B64_URL[c] = (byte) (c - 'A');
+        for (int c = 'a'; c <= 'z'; c++) B64_URL[c] = (byte) (c - 'a' + 26);
+        for (int c = '0'; c <= '9'; c++) B64_URL[c] = (byte) (c - '0' + 52);
+        B64_URL['-'] = 62;
+        B64_URL['_'] = 63;
+    }
 
     private final SecretKeySpec key;
     private final String issuer;
     private final String audience;
     private final String rolesClaim;
+    private final byte[] rolesClaimBytes;
     private final String subjectClaim;
+    private final byte[] subjectClaimBytes;
     private final long clockSkewSeconds;
     private final int maxTokenChars;
     private final boolean requireExpiration;
-    private final ThreadLocal<Mac> mac;
+    private final ThreadLocal<Hs256Scratch> scratch;
 
     private Hs256JwtVerifier(
             byte[] secret,
@@ -37,11 +49,13 @@ final class Hs256JwtVerifier implements JwtVerifier {
         this.issuer = issuer;
         this.audience = audience;
         this.rolesClaim = rolesClaim;
+        this.rolesClaimBytes = rolesClaim.getBytes(StandardCharsets.UTF_8);
         this.subjectClaim = subjectClaim;
+        this.subjectClaimBytes = subjectClaim.getBytes(StandardCharsets.UTF_8);
         this.clockSkewSeconds = clockSkewSeconds;
         this.maxTokenChars = maxTokenChars;
         this.requireExpiration = requireExpiration;
-        this.mac = ThreadLocal.withInitial(this::newMac);
+        this.scratch = ThreadLocal.withInitial(() -> new Hs256Scratch(newMac()));
     }
 
     static Hs256JwtVerifier fromProperties() {
@@ -85,16 +99,30 @@ final class Hs256JwtVerifier implements JwtVerifier {
                 throw invalid();
             }
 
-            byte[] headerBytes = decodeCanonical(token.substring(0, firstDot));
-            String algorithm = JwtJson.objectString(headerBytes, "alg");
+            Hs256Scratch local = scratch.get();
+            byte[] headerBuf = local.decodeBuffer(decodedLength(firstDot));
+            int headerLen = decodeCanonicalInto(token, 0, firstDot, headerBuf);
+            String algorithm = JwtJson.headerAlgorithm(headerBuf, 0, headerLen, headerLen);
             if (!"HS256".equals(algorithm)) throw invalid();
 
-            byte[] expected = sign(token.substring(0, secondDot));
-            byte[] actual = decodeCanonical(token.substring(secondDot + 1));
-            if (!MessageDigest.isEqual(expected, actual)) throw invalid();
+            int sigChars = token.length() - (secondDot + 1);
+            int sigExpectedLen = decodedLength(sigChars);
+            if (sigExpectedLen != 32) throw invalid();
+            int sigLen = decodeCanonicalInto(token, secondDot + 1, token.length(), local.sigBuf);
+            signInto(local, token, secondDot);
+            boolean matched = constantTimeEquals(local.hmacOut, local.sigBuf, sigLen);
+            java.util.Arrays.fill(local.hmacOut, (byte) 0);
+            java.util.Arrays.fill(local.sigBuf, 0, sigLen, (byte) 0);
+            if (!matched) throw invalid();
 
-            byte[] payload = decodeCanonical(token.substring(firstDot + 1, secondDot));
-            JwtJson.Claims claims = JwtJson.claims(payload, subjectClaim, rolesClaim, issuer, audience);
+            int payloadChars = secondDot - (firstDot + 1);
+            byte[] payloadBuf = local.decodeBuffer(decodedLength(payloadChars));
+            int payloadLen = decodeCanonicalInto(token, firstDot + 1, secondDot, payloadBuf);
+            JwtJson.Claims claims = JwtJson.claims(
+                    payloadBuf, 0, payloadLen,
+                    subjectClaim, subjectClaimBytes,
+                    rolesClaim, rolesClaimBytes,
+                    issuer, audience);
             long now = System.currentTimeMillis() / 1000L;
             if (requireExpiration && !claims.expirySeen) throw invalid();
             if (claims.expirySeen && now - clockSkewSeconds >= claims.expiry) throw invalid();
@@ -102,7 +130,7 @@ final class Hs256JwtVerifier implements JwtVerifier {
             if (!issuer.isEmpty() && !issuer.equals(claims.issuer)) throw invalid();
             if (!audience.isEmpty() && !claims.audienceMatched) throw invalid();
             if (claims.subject == null || claims.subject.isBlank()) throw invalid();
-            return new SecurityPrincipal(claims.subject, claims.roles);
+            return SecurityPrincipal.owned(claims.subject, claims.roles);
         } catch (UnauthorizedException error) {
             throw error;
         } catch (RuntimeException error) {
@@ -110,10 +138,101 @@ final class Hs256JwtVerifier implements JwtVerifier {
         }
     }
 
-    private byte[] sign(String input) {
-        Mac local = mac.get();
-        local.reset();
-        return local.doFinal(input.getBytes(StandardCharsets.US_ASCII));
+    private static void signInto(Hs256Scratch local, String token, int length) {
+        Mac mac = local.mac;
+        mac.reset();
+        byte[] chunk = local.macChunk;
+        int pos = 0;
+        while (pos < length) {
+            int n = Math.min(chunk.length, length - pos);
+            for (int i = 0; i < n; i++) {
+                char c = token.charAt(pos + i);
+                chunk[i] = c < 128 ? (byte) c : (byte) '?';
+            }
+            mac.update(chunk, 0, n);
+            pos += n;
+        }
+        try {
+            mac.doFinal(local.hmacOut, 0);
+        } catch (javax.crypto.ShortBufferException error) {
+            throw new IllegalStateException("Unexpected HMAC buffer overflow", error);
+        }
+    }
+
+    private static boolean constantTimeEquals(byte[] expected, byte[] actual, int actualLen) {
+        if (expected.length != actualLen) return false;
+        int diff = 0;
+        for (int i = 0; i < actualLen; i++) {
+            diff |= expected[i] ^ actual[i];
+        }
+        return diff == 0;
+    }
+
+    private static int decodedLength(int encodedLen) {
+        if (encodedLen <= 0 || (encodedLen & 3) == 1) throw invalid();
+        int quads = encodedLen >>> 2;
+        int rem = encodedLen & 3;
+        return quads * 3 + (rem == 0 ? 0 : rem - 1);
+    }
+
+    private static int decodeCanonicalInto(String value, int start, int end, byte[] dst) {
+        int len = end - start;
+        if (len <= 0 || (len & 3) == 1) throw invalid();
+        int out = 0;
+        int i = start;
+        int fullEnd = start + (len & ~3);
+        while (i < fullEnd) {
+            int d0 = b64Digit(value.charAt(i));
+            int d1 = b64Digit(value.charAt(i + 1));
+            int d2 = b64Digit(value.charAt(i + 2));
+            int d3 = b64Digit(value.charAt(i + 3));
+            if ((d0 | d1 | d2 | d3) < 0) throw invalid();
+            int triple = (d0 << 18) | (d1 << 12) | (d2 << 6) | d3;
+            dst[out] = (byte) (triple >>> 16);
+            dst[out + 1] = (byte) (triple >>> 8);
+            dst[out + 2] = (byte) triple;
+            out += 3;
+            i += 4;
+        }
+        int rem = len & 3;
+        if (rem == 2) {
+            int d0 = b64Digit(value.charAt(i));
+            int d1 = b64Digit(value.charAt(i + 1));
+            if ((d0 | d1) < 0 || (d1 & 0x0f) != 0) throw invalid();
+            dst[out++] = (byte) ((d0 << 2) | (d1 >>> 4));
+        } else if (rem == 3) {
+            int d0 = b64Digit(value.charAt(i));
+            int d1 = b64Digit(value.charAt(i + 1));
+            int d2 = b64Digit(value.charAt(i + 2));
+            if ((d0 | d1 | d2) < 0 || (d2 & 0x03) != 0) throw invalid();
+            int pair = (d0 << 12) | (d1 << 6) | d2;
+            dst[out++] = (byte) (pair >>> 10);
+            dst[out++] = (byte) (pair >>> 2);
+        }
+        return out;
+    }
+
+    private static int b64Digit(char ch) {
+        return ch < 128 ? B64_URL[ch] : -1;
+    }
+
+    private static final class Hs256Scratch {
+        final Mac mac;
+        final byte[] macChunk = new byte[256];
+        final byte[] hmacOut = new byte[32];
+        final byte[] sigBuf = new byte[32];
+        private byte[] decodeBuf = new byte[1024];
+
+        Hs256Scratch(Mac mac) {
+            this.mac = mac;
+        }
+
+        byte[] decodeBuffer(int required) {
+            if (decodeBuf.length < required) {
+                decodeBuf = new byte[Math.max(required, decodeBuf.length * 2)];
+            }
+            return decodeBuf;
+        }
     }
 
     private Mac newMac() {
@@ -147,8 +266,14 @@ final class Hs256JwtVerifier implements JwtVerifier {
             int second = first < 0 ? -1 : token.indexOf('.', first + 1);
             if (first <= 0 || second <= first + 1 || token.indexOf('.', second + 1) >= 0) throw invalid();
             // No header/signature arrays or signing-input String. The proof binds all token bytes.
-            byte[] payload = decodeCanonical(token.substring(first + 1, second));
-            JwtJson.Claims claims = JwtJson.claims(payload, subjectClaim, rolesClaim, issuer, audience);
+            Hs256Scratch local = scratch.get();
+            byte[] payloadBuf = local.decodeBuffer(decodedLength(second - (first + 1)));
+            int payloadLen = decodeCanonicalInto(token, first + 1, second, payloadBuf);
+            JwtJson.Claims claims = JwtJson.claims(
+                    payloadBuf, 0, payloadLen,
+                    subjectClaim, subjectClaimBytes,
+                    rolesClaim, rolesClaimBytes,
+                    issuer, audience);
             long now = System.currentTimeMillis() / 1000L;
             if (requireExpiration && !claims.expirySeen) throw invalid();
             if (claims.expirySeen && now - clockSkewSeconds >= claims.expiry) throw invalid();
@@ -156,7 +281,7 @@ final class Hs256JwtVerifier implements JwtVerifier {
             if (!issuer.isEmpty() && !issuer.equals(claims.issuer)) throw invalid();
             if (!audience.isEmpty() && !claims.audienceMatched) throw invalid();
             if (claims.subject == null || claims.subject.isBlank()) throw invalid();
-            return new SecurityPrincipal(claims.subject, claims.roles);
+            return SecurityPrincipal.owned(claims.subject, claims.roles);
         } catch (UnauthorizedException error) { throw error; }
         catch (RuntimeException error) { throw invalid(); }
     }

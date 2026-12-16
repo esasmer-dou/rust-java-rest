@@ -55,6 +55,7 @@ public final class SecurityRequestGuardFactory implements RequestGuardFactory {
     }
 
     private static final class JwtGuard implements RequestGuard {
+        private static final String[] REQUIRED_HEADERS = new String[] {"authorization"};
         private final JwtVerifier verifier;
         private final String[] requiredRoles;
 
@@ -69,14 +70,28 @@ public final class SecurityRequestGuardFactory implements RequestGuardFactory {
         }
 
         @Override
+        public boolean requiresAllMetadata() {
+            return false;
+        }
+
+        @Override
+        public String[] requiredHeaderNames() {
+            return REQUIRED_HEADERS;
+        }
+
+        @Override
         public void before(com.reactor.rust.bridge.RequestGuardContext request) {
             String authorization = request.header("authorization");
             if (authorization == null || authorization.length() < 8
                     || !authorization.regionMatches(true, 0, "Bearer ", 0, 7)) {
                 throw new UnauthorizedException("A Bearer token is required");
             }
-            String token = authorization.substring(7).trim();
-            if (token.isEmpty()) throw new UnauthorizedException("A Bearer token is required");
+            int start = 7;
+            int end = authorization.length();
+            while (start < end && authorization.charAt(start) <= ' ') start++;
+            while (end > start && authorization.charAt(end - 1) <= ' ') end--;
+            if (start >= end) throw new UnauthorizedException("A Bearer token is required");
+            String token = authorization.substring(start, end);
             SecurityPrincipal principal = verifier.verify(token);
             if (requiredRoles.length > 0 && !hasRequiredRole(principal, requiredRoles)) {
                 throw new ForbiddenException("The authenticated identity does not have a required role");
