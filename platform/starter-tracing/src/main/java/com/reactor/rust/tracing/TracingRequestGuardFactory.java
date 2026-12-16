@@ -99,10 +99,11 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
     }
 
     private static final class TracingGuard implements RequestGuard {
+        private static final String[] REQUIRED_HEADERS = new String[] {"traceparent"};
+        private static final ThreadLocal<ActiveSlot> ACTIVE = ThreadLocal.withInitial(ActiveSlot::new);
         private final String name;
         private final double sampleRatio;
         private final TraceExporter exporter;
-        private final ThreadLocal<Invocation> current = new ThreadLocal<>();
 
         private TracingGuard(String name, double sampleRatio, TraceExporter exporter) {
             this.name = name;
@@ -113,6 +114,16 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
         @Override
         public boolean acceptsScopedContext() {
             return true;
+        }
+
+        @Override
+        public boolean requiresAllMetadata() {
+            return false;
+        }
+
+        @Override
+        public String[] requiredHeaderNames() {
+            return REQUIRED_HEADERS;
         }
 
         @Override
@@ -127,7 +138,10 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
                     sampled);
             TraceContext.set(context);
             if (sampled) {
-                current.set(new Invocation(context, System.nanoTime(), parent == null ? null : parent.spanId()));
+                ActiveSlot slot = ACTIVE.get();
+                slot.context = context;
+                slot.startedNanos = System.nanoTime();
+                slot.parentSpanId = parent == null ? null : parent.spanId();
             }
         }
 
@@ -138,39 +152,52 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
 
         @Override
         public void after(Throwable failure) {
-            Invocation invocation = current.get();
-            if (invocation != null) {
-                current.remove();
+            ActiveSlot slot = ACTIVE.get();
+            TraceContext context = slot.context;
+            long startedNanos = 0L;
+            String parentSpanId = null;
+            if (context != null) {
+                startedNanos = slot.startedNanos;
+                parentSpanId = slot.parentSpanId;
+                slot.context = null;
+                slot.parentSpanId = null;
             }
             TraceContext.clear();
-            if (invocation != null) {
-                export(invocation, failure);
+            if (context != null && context.sampled()) {
+                export(context, startedNanos, parentSpanId, failure);
             }
         }
 
         @Override
         public <T> java.util.concurrent.CompletionStage<T> afterAsync(
                 java.util.concurrent.CompletionStage<T> stage) {
-            Invocation invocation = current.get();
-            if (invocation != null) {
-                current.remove();
+            ActiveSlot slot = ACTIVE.get();
+            TraceContext context = slot.context;
+            long startedNanos = 0L;
+            String parentSpanId = null;
+            if (context != null) {
+                startedNanos = slot.startedNanos;
+                parentSpanId = slot.parentSpanId;
+                slot.context = null;
+                slot.parentSpanId = null;
             }
             TraceContext.clear();
-            if (invocation == null || !invocation.context.sampled()) return stage;
-            return stage.whenComplete((ignored, failure) -> export(invocation, unwrap(failure)));
+            if (context == null || !context.sampled()) return stage;
+            final long start = startedNanos;
+            final String parentId = parentSpanId;
+            return stage.whenComplete((ignored, failure) -> export(context, start, parentId, unwrap(failure)));
         }
 
-        private void export(Invocation invocation, Throwable failure) {
-            if (invocation == null || !invocation.context.sampled()) return;
+        private void export(TraceContext context, long startedNanos, String parentSpanId, Throwable failure) {
             exporter.export(new TraceSpan(
                     name,
-                    invocation.context.traceId(),
-                    invocation.context.spanId(),
-                    Math.max(0L, System.nanoTime() - invocation.startedNanos),
+                    context.traceId(),
+                    context.spanId(),
+                    Math.max(0L, System.nanoTime() - startedNanos),
                     true,
                     failure == null,
                     failure == null ? "" : failure.getClass().getName(),
-                    invocation.parentSpanId));
+                    parentSpanId));
         }
 
         private static Throwable unwrap(Throwable failure) {
@@ -180,30 +207,37 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
         }
     }
 
-    private record Invocation(TraceContext context, long startedNanos, String parentSpanId) {}
+    private static final class ActiveSlot {
+        TraceContext context;
+        long startedNanos;
+        String parentSpanId;
+    }
 
     private static final class Hex {
         private static final byte[] DIGITS = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
+        private static final ThreadLocal<byte[]> SCRATCH = ThreadLocal.withInitial(() -> new byte[32]);
 
         private static String traceId() {
+            ThreadLocalRandom random = ThreadLocalRandom.current();
             long high;
             long low;
             do {
-                high = ThreadLocalRandom.current().nextLong();
-                low = ThreadLocalRandom.current().nextLong();
+                high = random.nextLong();
+                low = random.nextLong();
             } while (high == 0L && low == 0L);
-            byte[] output = new byte[32];
+            byte[] output = SCRATCH.get();
             write(output, 0, high);
             write(output, 16, low);
-            return new String(output, StandardCharsets.US_ASCII);
+            return new String(output, 0, 32, StandardCharsets.US_ASCII);
         }
 
         private static String spanId() {
+            ThreadLocalRandom random = ThreadLocalRandom.current();
             long value;
-            do value = ThreadLocalRandom.current().nextLong(); while (value == 0L);
-            byte[] output = new byte[16];
+            do value = random.nextLong(); while (value == 0L);
+            byte[] output = SCRATCH.get();
             write(output, 0, value);
-            return new String(output, StandardCharsets.US_ASCII);
+            return new String(output, 0, 16, StandardCharsets.US_ASCII);
         }
 
         private static void write(byte[] output, int offset, long value) {

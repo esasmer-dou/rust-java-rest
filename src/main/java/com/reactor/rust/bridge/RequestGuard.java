@@ -22,6 +22,22 @@ public interface RequestGuard {
     }
 
     /**
+     * Returns {@code false} when this guard only inspects the headers listed in
+     * {@link #requiredHeaderNames()} and does not need path params, query params, or arbitrary headers.
+     */
+    default boolean requiresAllMetadata() {
+        return true;
+    }
+
+    /**
+     * Header names inspected by this guard when {@link #requiresAllMetadata()} returns {@code false}.
+     * Null or empty means the guard reads no request headers.
+     */
+    default String[] requiredHeaderNames() {
+        return null;
+    }
+
+    /**
      * Transfers completion to an asynchronous result. Context-only guards use the default,
      * which clears thread-local state immediately. Observability guards may wrap the stage.
      */

@@ -9,13 +9,30 @@ import java.util.Objects;
 public final class JdbcTransactions {
     private final DataSource dataSource;
     private final Runnable beforeBorrow;
+    private final int defaultIsolation;
 
-    public JdbcTransactions(DataSource dataSource) { this(dataSource, null); }
+    public JdbcTransactions(DataSource dataSource) { this(dataSource, null, 0); }
 
     /** Optional repository preparation runs on explicit execution, never during construction. */
     public JdbcTransactions(DataSource dataSource, Runnable beforeBorrow) {
+        this(dataSource, beforeBorrow, 0);
+    }
+
+    /**
+     * Optional pool baseline isolation (e.g. {@link Connection#TRANSACTION_READ_COMMITTED}) avoids a
+     * per-transaction {@code getTransactionIsolation()} round-trip when {@link Options#isolation()} matches.
+     */
+    public JdbcTransactions(DataSource dataSource, Runnable beforeBorrow, int defaultIsolation) {
         this.dataSource = Objects.requireNonNull(dataSource);
         this.beforeBorrow = beforeBorrow;
+        if (defaultIsolation != 0 && !isSupportedIsolation(defaultIsolation)) {
+            throw new IllegalArgumentException("Unsupported default transaction isolation");
+        }
+        this.defaultIsolation = defaultIsolation;
+    }
+
+    public static JdbcTransactions withDefaultIsolation(DataSource dataSource, int defaultIsolation) {
+        return new JdbcTransactions(dataSource, null, defaultIsolation);
     }
 
     public <T> T execute(Options options, Work<T> work) throws Exception {
@@ -26,14 +43,26 @@ public final class JdbcTransactions {
             boolean autoCommit = connection.getAutoCommit();
             if (!autoCommit) throw new SQLException("Expected an idle auto-commit connection; pass the existing JdbcSession to nested work");
             boolean readOnly = connection.isReadOnly();
-            int isolation = connection.getTransactionIsolation();
+            boolean changedReadOnly = options.readOnly() != readOnly;
+            int isolation = (defaultIsolation != 0 && options.isolation() == defaultIsolation)
+                    ? defaultIsolation
+                    : connection.getTransactionIsolation();
+            boolean changedIsolation = options.isolation() != isolation;
             JdbcSession session = new JdbcSession(connection, options.queryTimeoutSeconds());
             Throwable failure = null;
+            boolean appliedReadOnly = false;
+            boolean appliedIsolation = false;
             boolean transactionStarted = false;
             boolean rollbackFailed = false;
             try {
-                connection.setReadOnly(options.readOnly());
-                connection.setTransactionIsolation(options.isolation());
+                if (changedReadOnly) {
+                    connection.setReadOnly(options.readOnly());
+                    appliedReadOnly = true;
+                }
+                if (changedIsolation) {
+                    connection.setTransactionIsolation(options.isolation());
+                    appliedIsolation = true;
+                }
                 connection.setAutoCommit(false);
                 transactionStarted = true;
                 T result = work.run(session);
@@ -54,9 +83,9 @@ public final class JdbcTransactions {
                     catch (Throwable abort) { failure.addSuppressed(abort); }
                 } else {
                     try {
-                        connection.setAutoCommit(autoCommit);
-                        connection.setTransactionIsolation(isolation);
-                        connection.setReadOnly(readOnly);
+                        if (transactionStarted) connection.setAutoCommit(autoCommit);
+                        if (appliedIsolation) connection.setTransactionIsolation(isolation);
+                        if (appliedReadOnly) connection.setReadOnly(readOnly);
                     } catch (Throwable reset) {
                         try { connection.abort(Runnable::run); }
                         catch (Throwable abort) { reset.addSuppressed(abort); }
@@ -68,12 +97,16 @@ public final class JdbcTransactions {
         }
     }
 
+    private static boolean isSupportedIsolation(int isolation) {
+        return isolation == Connection.TRANSACTION_READ_COMMITTED
+                || isolation == Connection.TRANSACTION_REPEATABLE_READ
+                || isolation == Connection.TRANSACTION_SERIALIZABLE;
+    }
+
     public record Options(boolean readOnly, int isolation, int queryTimeoutSeconds) {
         public Options {
             if (queryTimeoutSeconds < 1) throw new IllegalArgumentException("queryTimeoutSeconds must be positive");
-            if (isolation != Connection.TRANSACTION_READ_COMMITTED
-                    && isolation != Connection.TRANSACTION_REPEATABLE_READ
-                    && isolation != Connection.TRANSACTION_SERIALIZABLE)
+            if (!isSupportedIsolation(isolation))
                 throw new IllegalArgumentException("Unsupported transaction isolation");
         }
         public static Options write(int timeoutSeconds) {

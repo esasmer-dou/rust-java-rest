@@ -101,11 +101,8 @@ public final class W3cTraceparent {
     }
 
     private static String copyId(String header, int offset, int length) {
-        // The prefix was already validated as ASCII. Never retain the remote header or its extensions.
-        byte[] characters = new byte[length];
-        for (int index = 0; index < length; index++) {
-            characters[index] = (byte) header.charAt(offset + index);
-        }
-        return new String(characters, StandardCharsets.US_ASCII);
+        // The prefix was already validated as ASCII. JDK 21 String.substring copies into a
+        // fresh right-sized Latin-1 byte[], never retaining the outer header or its extensions.
+        return header.substring(offset, offset + length);
     }
 }

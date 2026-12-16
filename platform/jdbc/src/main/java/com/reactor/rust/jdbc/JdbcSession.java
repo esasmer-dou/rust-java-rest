@@ -36,8 +36,25 @@ public final class JdbcSession {
         try (PreparedStatement statement = prepare(sql, binder)) {
             statement.setMaxRows(maxRows);
             try (ResultSet rows = statement.executeQuery()) {
-                List<T> result = new ArrayList<>();
+                List<T> result = new ArrayList<>(Math.min(maxRows, 64));
                 while (rows.next()) result.add(mapper.map(rows));
+                return result;
+            }
+        }
+    }
+
+    /** Binds column ordinals once per ResultSet before iterating rows. */
+    public <T> List<T> queryMapped(String sql, Binder binder, MapperFactory<T> mapperFactory, int maxRows) throws SQLException {
+        if (maxRows < 1) throw new IllegalArgumentException("maxRows must be positive");
+        try (PreparedStatement statement = prepare(sql, binder)) {
+            statement.setMaxRows(maxRows);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) return new ArrayList<>(0);
+                Mapper<T> mapper = mapperFactory.bind(rows);
+                List<T> result = new ArrayList<>(Math.min(maxRows, 64));
+                do {
+                    result.add(mapper.map(rows));
+                } while (rows.next());
                 return result;
             }
         }
@@ -55,6 +72,25 @@ public final class JdbcSession {
                     if (!sink.accept(mapper.map(rows))) break;
                     count++;
                 }
+                return count;
+            }
+        }
+    }
+
+    /** Cursor with one-time per-ResultSet ordinal binding. No intermediate List. */
+    public <T> long forEachMapped(String sql, Binder binder, MapperFactory<T> mapperFactory, int fetchSize,
+                                  RowSink<T> sink) throws Exception {
+        if (fetchSize < 1) throw new IllegalArgumentException("fetchSize must be positive");
+        try (PreparedStatement statement = prepare(sql, binder)) {
+            statement.setFetchSize(fetchSize);
+            try (ResultSet rows = statement.executeQuery()) {
+                if (!rows.next()) return 0;
+                Mapper<T> mapper = mapperFactory.bind(rows);
+                long count = 0;
+                do {
+                    if (!sink.accept(mapper.map(rows))) break;
+                    count++;
+                } while (rows.next());
                 return count;
             }
         }
@@ -81,5 +117,6 @@ public final class JdbcSession {
         void bind(PreparedStatement statement) throws SQLException;
     }
     @FunctionalInterface public interface Mapper<T> { T map(ResultSet row) throws SQLException; }
+    @FunctionalInterface public interface MapperFactory<T> { Mapper<T> bind(ResultSet rows) throws SQLException; }
     @FunctionalInterface public interface RowSink<T> { boolean accept(T row) throws Exception; }
 }

@@ -59,8 +59,46 @@ public class RouteDef {
     private String[] selectedHeaderNames;
 
     void selectRequestMetadata(MethodMetadata metadata, boolean fullQuery, boolean fullHeaders) {
+        selectRequestMetadata(metadata, fullQuery, fullHeaders, null);
+    }
+
+    void selectRequestMetadata(
+            MethodMetadata metadata,
+            boolean fullQuery,
+            boolean fullHeaders,
+            String[] extraHeaderNames) {
         selectedQueryNames = fullQuery || !metadata.needsQueryParams ? null : metadata.queryParamNames.clone();
-        selectedHeaderNames = fullHeaders || !metadata.needsHeaders ? null : metadata.headerNames.clone();
+        if (fullHeaders) {
+            selectedHeaderNames = null;
+        } else {
+            boolean hasMethodHeaders = metadata.needsHeaders && metadata.headerNames != null && metadata.headerNames.length > 0;
+            boolean hasExtraHeaders = extraHeaderNames != null && extraHeaderNames.length > 0;
+            if (!hasMethodHeaders && !hasExtraHeaders) {
+                selectedHeaderNames = null;
+            } else if (!hasExtraHeaders) {
+                selectedHeaderNames = metadata.headerNames.clone();
+            } else if (!hasMethodHeaders) {
+                selectedHeaderNames = deduplicateLowercase(extraHeaderNames, null);
+            } else {
+                selectedHeaderNames = deduplicateLowercase(metadata.headerNames, extraHeaderNames);
+            }
+        }
+    }
+
+    private static String[] deduplicateLowercase(String[] primary, String[] secondary) {
+        java.util.LinkedHashSet<String> merged = new java.util.LinkedHashSet<>(
+                (primary == null ? 0 : primary.length) + (secondary == null ? 0 : secondary.length) + 2);
+        if (primary != null) {
+            for (String name : primary) {
+                if (name != null && !name.isEmpty()) merged.add(name.toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        if (secondary != null) {
+            for (String name : secondary) {
+                if (name != null && !name.isEmpty()) merged.add(name.toLowerCase(java.util.Locale.ROOT));
+            }
+        }
+        return merged.isEmpty() ? null : merged.toArray(String[]::new);
     }
 
     public RouteDef(String httpMethod,
