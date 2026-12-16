@@ -107,12 +107,13 @@ final class Hs256JwtVerifier implements JwtVerifier {
 
             int sigChars = token.length() - (secondDot + 1);
             int sigExpectedLen = decodedLength(sigChars);
-            if (sigExpectedLen != 32) throw invalid();
-            int sigLen = decodeCanonicalInto(token, secondDot + 1, token.length(), local.sigBuf);
+            byte[] sigTarget = sigExpectedLen <= local.sigBuf.length
+                    ? local.sigBuf : local.decodeBuffer(sigExpectedLen);
+            int sigLen = decodeCanonicalInto(token, secondDot + 1, token.length(), sigTarget);
             signInto(local, token, secondDot);
-            boolean matched = constantTimeEquals(local.hmacOut, local.sigBuf, sigLen);
+            boolean matched = constantTimeEquals(local.hmacOut, sigTarget, sigLen);
             java.util.Arrays.fill(local.hmacOut, (byte) 0);
-            java.util.Arrays.fill(local.sigBuf, 0, sigLen, (byte) 0);
+            java.util.Arrays.fill(sigTarget, 0, sigLen, (byte) 0);
             if (!matched) throw invalid();
 
             int payloadChars = secondDot - (firstDot + 1);
@@ -168,14 +169,14 @@ final class Hs256JwtVerifier implements JwtVerifier {
         return diff == 0;
     }
 
-    private static int decodedLength(int encodedLen) {
+    static int decodedLength(int encodedLen) {
         if (encodedLen <= 0 || (encodedLen & 3) == 1) throw invalid();
         int quads = encodedLen >>> 2;
         int rem = encodedLen & 3;
         return quads * 3 + (rem == 0 ? 0 : rem - 1);
     }
 
-    private static int decodeCanonicalInto(String value, int start, int end, byte[] dst) {
+    static int decodeCanonicalInto(String value, int start, int end, byte[] dst) {
         int len = end - start;
         if (len <= 0 || (len & 3) == 1) throw invalid();
         int out = 0;
@@ -288,32 +289,53 @@ final class Hs256JwtVerifier implements JwtVerifier {
 
     /** Optional pooled miss path ONLY. Default verify() never calls this or allocates JwtClaims. */
     JwtClaims verifyClaimsForCache(String token, Mac local, byte[] input,
+                                  byte[] decodeBuf, byte[] hmacOut, byte[] sigBuf,
                                   java.util.concurrent.atomic.AtomicLong macCalls) {
+        int maxDecodeUsed = 0;
+        int sigLen = 0;
         try {
             if (token == null || token.length() > maxTokenChars) throw invalid();
             int firstDot = token.indexOf('.');
             int secondDot = firstDot < 0 ? -1 : token.indexOf('.', firstDot + 1);
             if (firstDot <= 0 || secondDot <= firstDot + 1 || secondDot == token.length() - 1
                     || token.indexOf('.', secondDot + 1) >= 0) throw invalid();
-            byte[] header = decodeCanonical(token.substring(0, firstDot));
-            if (!"HS256".equals(JwtJson.objectString(header, "alg"))) throw invalid();
+            int headerLen = decodeCanonicalInto(token, 0, firstDot, decodeBuf);
+            maxDecodeUsed = headerLen;
+            if (!"HS256".equals(JwtJson.headerAlgorithm(decodeBuf, 0, headerLen, headerLen))) throw invalid();
+            int sigChars = token.length() - (secondDot + 1);
+            int sigExpectedLen = decodedLength(sigChars);
+            byte[] sigTarget = sigExpectedLen <= sigBuf.length ? sigBuf : decodeBuf;
+            sigLen = decodeCanonicalInto(token, secondDot + 1, token.length(), sigTarget);
+            if (sigTarget == decodeBuf && sigLen > maxDecodeUsed) maxDecodeUsed = sigLen;
             local.reset();
             local.update(input, 0, secondDot);
             macCalls.incrementAndGet();
-            byte[] expected = local.doFinal();
-            byte[] actual = decodeCanonical(token.substring(secondDot + 1));
-            if (!MessageDigest.isEqual(expected, actual)) throw invalid();
-            JwtJson.Claims claims = JwtJson.claims(decodeCanonical(token.substring(firstDot + 1, secondDot)),
-                    subjectClaim, rolesClaim, issuer, audience);
+            try {
+                local.doFinal(hmacOut, 0);
+            } catch (javax.crypto.ShortBufferException error) {
+                throw new IllegalStateException("Unexpected HMAC buffer overflow", error);
+            }
+            if (!constantTimeEquals(hmacOut, sigTarget, sigLen)) throw invalid();
+            int payloadLen = decodeCanonicalInto(token, firstDot + 1, secondDot, decodeBuf);
+            if (payloadLen > maxDecodeUsed) maxDecodeUsed = payloadLen;
+            JwtJson.Claims claims = JwtJson.claims(
+                    decodeBuf, 0, payloadLen,
+                    subjectClaim, subjectClaimBytes,
+                    rolesClaim, rolesClaimBytes,
+                    issuer, audience);
             if (!issuer.isEmpty() && !issuer.equals(claims.issuer)) throw invalid();
             if (!audience.isEmpty() && !claims.audienceMatched) throw invalid();
             if (claims.subject == null || claims.subject.isBlank()) throw invalid();
-            return new JwtClaims(new SecurityPrincipal(claims.subject, claims.roles), claims.issuer,
+            return new JwtClaims(SecurityPrincipal.owned(claims.subject, claims.roles), claims.issuer,
                     claims.expirySeen, claims.expiry, claims.notBeforeSeen, claims.notBefore);
         } catch (UnauthorizedException error) {
             throw error;
         } catch (RuntimeException error) {
             throw invalid();
+        } finally {
+            if (maxDecodeUsed > 0) java.util.Arrays.fill(decodeBuf, 0, maxDecodeUsed, (byte) 0);
+            java.util.Arrays.fill(hmacOut, (byte) 0);
+            if (sigLen > 0) java.util.Arrays.fill(sigBuf, 0, sigLen, (byte) 0);
         }
     }
 

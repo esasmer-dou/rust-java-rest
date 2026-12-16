@@ -427,7 +427,7 @@ final class SwitchDispatchEmitter {
                     writeSwitchRouteBody(writer, binding.kind(), adapter.getValue());
                     writer.write("        }\n");
                 }
-                if (admission == null && arity >= 1 && arity <= 8) {
+                if (arity >= 1 && arity <= 8) {
                     writer.write("        @Override public boolean supportsBinaryArguments() { return true; }\n");
                     writer.write("        @Override public Object invokeBinary(Object bean, "
                             + "com.reactor.rust.bridge.BinaryArguments args) throws Throwable {\n");
@@ -474,9 +474,39 @@ final class SwitchDispatchEmitter {
         writer.write("            switch (routeId) {\n");
         for (DispatchRouteModel route : routes) {
             RouteMethodModel method = route.method();
-            String call = "((" + route.owner() + ") bean)." + method.name() + "("
-                    + routeBinaryArguments(method.parameters()) + ")";
-            writeSwitchCase(writer, route.id(), routeInvocation(route.owner(), method, call, false), method.returnsVoid());
+            KeyAdmissionModel admission = method.keyAdmission();
+            if (admission == null) {
+                String call = "((" + route.owner() + ") bean)." + method.name() + "("
+                        + routeBinaryArguments(method.parameters(), -1, null) + ")";
+                writeSwitchCase(writer, route.id(), routeInvocation(route.owner(), method, call, false), method.returnsVoid());
+            } else {
+                int keyIdx = admission.parameterIndex();
+                RouteParameterModel keyParam = method.parameters().get(keyIdx);
+                String keyDecl;
+                String keyArgExpr;
+                String keyExpr;
+                if (admission.longKey()) {
+                    if (keyParam.kind() == javax.lang.model.type.TypeKind.LONG) {
+                        keyDecl = "long __key = args.longArg(" + keyIdx + "); ";
+                        keyArgExpr = "__key";
+                        keyExpr = "__key";
+                    } else {
+                        keyDecl = "java.lang.Long __keyObj = (java.lang.Long) args.objectArg(" + keyIdx + "); long __key = __keyObj.longValue(); ";
+                        keyArgExpr = "__keyObj";
+                        keyExpr = "__key";
+                    }
+                } else {
+                    keyDecl = "java.lang.String __key = args.stringArg(" + keyIdx + "); ";
+                    keyArgExpr = "__key";
+                    keyExpr = "__key";
+                }
+                String call = "((" + route.owner() + ") bean)." + method.name() + "("
+                        + routeBinaryArguments(method.parameters(), keyIdx, keyArgExpr) + ")";
+                String invoked = routeInvocationWithKey(route.owner(), method, call, keyExpr);
+                writer.write("                case " + route.id() + ": { " + keyDecl
+                        + (method.returnsVoid() ? invoked + "; return null;" : "return " + invoked + ";")
+                        + " }\n");
+            }
         }
         writer.write("                default: throw invalidRoute(routeId);\n            }\n");
     }
@@ -529,10 +559,15 @@ final class SwitchDispatchEmitter {
 
     String routeInvocation(String owner, RouteMethodModel method, String invocation, boolean primitive) {
         KeyAdmissionModel admission = method.keyAdmission();
+        String key = admission == null ? null : primitive ? "value" : admission.longKey()
+                ? "((Long) arg" + admission.parameterIndex() + ").longValue()"
+                : "(java.lang.String) arg" + admission.parameterIndex();
+        return routeInvocationWithKey(owner, method, invocation, key);
+    }
+
+    String routeInvocationWithKey(String owner, RouteMethodModel method, String invocation, String key) {
+        KeyAdmissionModel admission = method.keyAdmission();
         if (admission != null) {
-            String key = primitive ? "value" : admission.longKey()
-                    ? "((Long) arg" + admission.parameterIndex() + ").longValue()"
-                    : "(java.lang.String) arg" + admission.parameterIndex();
             String action = method.returnsVoid()
                     ? "() -> { " + invocation + "; return null; }" : "() -> " + invocation;
             String rejection = "";
@@ -551,9 +586,13 @@ final class SwitchDispatchEmitter {
                 : "com.reactor.rust.dubbo.http.DubboResponses.reply(" + invocation + ")";
     }
 
-    String routeBinaryArguments(List<RouteParameterModel> parameters) {
+    String routeBinaryArguments(List<RouteParameterModel> parameters, int overrideIndex, String overrideExpr) {
         List<String> arguments = new ArrayList<>(parameters.size());
         for (int index = 0; index < parameters.size(); index++) {
+            if (index == overrideIndex) {
+                arguments.add(overrideExpr);
+                continue;
+            }
             RouteParameterModel parameter = parameters.get(index);
             String value = switch (parameter.kind()) {
                 case BOOLEAN -> "args.booleanArg(" + index + ")";

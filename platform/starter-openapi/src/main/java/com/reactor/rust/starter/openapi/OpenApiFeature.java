@@ -22,7 +22,7 @@ public final class OpenApiFeature implements ApplicationFeature {
     @Override
     public void configure(ApplicationFeatureContext context) {
         if (!PropertiesLoader.getBoolean("reactor.openapi.enabled", false)) return;
-        RawResponse document = RawResponse.registeredJson(OpenApiDocument.bytes());
+        RawResponse document = RawResponse.registeredJson(OpenApiDocument.loadFreshBytes());
         register(OpenApiDocumentRoute.class, "document", OpenApiDocumentRoute::document);
         context.handler(new OpenApiDocumentRoute(document));
 

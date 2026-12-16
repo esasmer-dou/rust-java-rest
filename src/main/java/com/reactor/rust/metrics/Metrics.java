@@ -16,6 +16,7 @@ public final class Metrics {
     private static final String HTTP_CONNECTIONS_TOTAL = "http_connections_total";
     private static final String HTTP_CONNECTIONS_ACTIVE = "http_connections_active";
     private static final String HTTP_REQUEST_DURATION_MS = "http_request_duration_ms";
+    private static final String TRACE_HANDLER_DURATION_MS = "reactor_trace_handler_duration_ms";
 
     private static final int IDX_REQUESTS_TOTAL = 0;
     private static final int IDX_USER_REQUESTS_TOTAL = 1;
@@ -33,6 +34,8 @@ public final class Metrics {
     private static final int IDX_4XX = 13;
     private static final int IDX_5XX = 14;
     private static final int IDX_HTTP_CLIENT_FIRST = 15;
+    private static final int IDX_TRACE_SPANS_TOTAL = 20;
+    private static final int IDX_TRACE_FAILURES_TOTAL = 21;
 
     private static final String[] KNOWN_COUNTER_NAMES = {
         HTTP_REQUESTS_TOTAL,
@@ -54,7 +57,9 @@ public final class Metrics {
         "reactor_http_client_rejected_total",
         "reactor_http_client_retries_total",
         "reactor_http_client_failures_total",
-        "reactor_http_client_cancelled_total"
+        "reactor_http_client_cancelled_total",
+        "reactor_trace_handler_spans_total",
+        "reactor_trace_handler_failures_total"
     };
 
     // Default histogram buckets (milliseconds for timing)
@@ -177,6 +182,22 @@ public final class Metrics {
         current.recordRequest(method, path, status, durationMs);
     }
 
+    /**
+     * Records one traced handler span directly against pre-indexed tracing counters and histogram
+     * without ConcurrentHashMap lookups.
+     */
+    public void recordTraceHandlerSpan(long durationNanos, boolean success) {
+        Registry current = registry;
+        if (current == null) {
+            return;
+        }
+        current.knownCounters[IDX_TRACE_SPANS_TOTAL].incrementAndGet();
+        if (!success) {
+            current.knownCounters[IDX_TRACE_FAILURES_TOTAL].incrementAndGet();
+        }
+        current.traceHandlerDurationMs.record(durationNanos / 1_000_000.0d);
+    }
+
     private static boolean isUserTrafficPath(String path) {
         if (path == null) {
             return true;
@@ -274,6 +295,9 @@ public final class Metrics {
             if (current.httpRequestDurationMs.hasSamples()) {
                 sb.append(current.httpRequestDurationMs.toPrometheusFormat());
             }
+            if (current.traceHandlerDurationMs.hasSamples()) {
+                sb.append(current.traceHandlerDurationMs.toPrometheusFormat());
+            }
             for (Map.Entry<String, Histogram> entry : current.histograms.entrySet()) {
                 sb.append(entry.getValue().toPrometheusFormat());
             }
@@ -305,7 +329,15 @@ public final class Metrics {
             return -1;
         }
         if (name.startsWith("reactor_http_client_")) {
-            for (int i = IDX_HTTP_CLIENT_FIRST; i < KNOWN_COUNTER_NAMES.length; i++) {
+            for (int i = IDX_HTTP_CLIENT_FIRST; i < IDX_TRACE_SPANS_TOTAL; i++) {
+                if (KNOWN_COUNTER_NAMES[i].equals(name)) {
+                    return i;
+                }
+            }
+            return -1;
+        }
+        if (name.startsWith("reactor_trace_handler_")) {
+            for (int i = IDX_TRACE_SPANS_TOTAL; i < KNOWN_COUNTER_NAMES.length; i++) {
                 if (KNOWN_COUNTER_NAMES[i].equals(name)) {
                     return i;
                 }
@@ -345,6 +377,7 @@ public final class Metrics {
         private final AtomicLong httpConnectionsActive = new AtomicLong();
         private volatile boolean connectionsActiveTracked;
         private final Histogram httpRequestDurationMs = new Histogram(HTTP_REQUEST_DURATION_MS, DEFAULT_BUCKETS);
+        private final Histogram traceHandlerDurationMs = new Histogram(TRACE_HANDLER_DURATION_MS, DEFAULT_BUCKETS);
 
         private Registry() {
             for (int i = 0; i < knownCounters.length; i++) {
@@ -425,6 +458,9 @@ public final class Metrics {
         private Histogram histogram(String name) {
             if (HTTP_REQUEST_DURATION_MS.equals(name)) {
                 return httpRequestDurationMs;
+            }
+            if (TRACE_HANDLER_DURATION_MS.equals(name)) {
+                return traceHandlerDurationMs;
             }
             Histogram existing = histograms.get(name);
             return existing != null ? existing : histograms.computeIfAbsent(name, k -> new Histogram(k, DEFAULT_BUCKETS));

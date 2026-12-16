@@ -1,7 +1,7 @@
 package com.reactor.rust.bridge;
 
 import java.nio.ByteBuffer;
-import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
@@ -12,14 +12,12 @@ import java.util.concurrent.atomic.AtomicReferenceArray;
  */
 final class AsyncFrameBufferPool {
 
-    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> HITS_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "hits");
-    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> MISSES_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "misses");
-    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> RETURNED_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "returned");
-    private static final AtomicLongFieldUpdater<AsyncFrameBufferPool> DROPPED_UPDATER =
-            AtomicLongFieldUpdater.newUpdater(AsyncFrameBufferPool.class, "dropped");
+    // 64-byte cache-line-padded metric slots eliminate false sharing between acquire (hits/misses)
+    // and release (returned/dropped) across concurrent worker threads.
+    private static final int METRIC_HITS = 0;
+    private static final int METRIC_MISSES = 8;
+    private static final int METRIC_RETURNED = 16;
+    private static final int METRIC_DROPPED = 24;
 
     private final AtomicReferenceArray<ByteBuffer> buffers;
     private final int configuredCapacity;
@@ -28,10 +26,7 @@ final class AsyncFrameBufferPool {
     private final int retainMaxBytes;
     private final int frameMaxBytes;
     private final boolean direct;
-    private volatile long hits;
-    private volatile long misses;
-    private volatile long returned;
-    private volatile long dropped;
+    private final AtomicLongArray metrics = new AtomicLongArray(32);
 
     AsyncFrameBufferPool(
             int configuredCapacity,
@@ -67,12 +62,12 @@ final class AsyncFrameBufferPool {
         if (configuredCapacity > 0) {
             ByteBuffer candidate = poll(wantDirect, requiredCapacity);
             if (candidate != null) {
-                HITS_UPDATER.incrementAndGet(this);
+                metrics.incrementAndGet(METRIC_HITS);
                 candidate.clear();
                 return candidate;
             }
         }
-        MISSES_UPDATER.incrementAndGet(this);
+        metrics.incrementAndGet(METRIC_MISSES);
         return allocate(normalizedCapacity(requiredCapacity), wantDirect);
     }
 
@@ -93,10 +88,10 @@ final class AsyncFrameBufferPool {
         buffer.clear();
         if (configuredCapacity == 0 || buffer.capacity() > retainMaxBytes
                 || (!offer(buffer) && !replaceOtherKind(buffer))) {
-            DROPPED_UPDATER.incrementAndGet(this);
+            metrics.incrementAndGet(METRIC_DROPPED);
             return;
         }
-        RETURNED_UPDATER.incrementAndGet(this);
+        metrics.incrementAndGet(METRIC_RETURNED);
     }
 
     Snapshot snapshot() {
@@ -106,18 +101,18 @@ final class AsyncFrameBufferPool {
                 initialBufferBytes,
                 retainMaxBytes,
                 direct,
-                hits,
-                misses,
-                returned,
-                dropped
+                metrics.get(METRIC_HITS),
+                metrics.get(METRIC_MISSES),
+                metrics.get(METRIC_RETURNED),
+                metrics.get(METRIC_DROPPED)
         );
     }
 
     void resetMetrics() {
-        hits = 0L;
-        misses = 0L;
-        returned = 0L;
-        dropped = 0L;
+        metrics.set(METRIC_HITS, 0L);
+        metrics.set(METRIC_MISSES, 0L);
+        metrics.set(METRIC_RETURNED, 0L);
+        metrics.set(METRIC_DROPPED, 0L);
     }
 
     void clear() {
@@ -200,7 +195,7 @@ final class AsyncFrameBufferPool {
             ByteBuffer previous = buffers.get(index);
             if (previous != null && previous.isDirect() != buffer.isDirect()
                     && buffers.compareAndSet(index, previous, buffer)) {
-                DROPPED_UPDATER.incrementAndGet(this);
+                metrics.incrementAndGet(METRIC_DROPPED);
                 return true;
             }
         }

@@ -103,7 +103,7 @@ public final class RouteScanner {
         }
         int registered = 0;
         for (RouteDef route : routes) {
-            if (registry.usesScopedDtoDecode(route.handlerId) && !registry.isGuarded(route.handlerId)) {
+            if (registry.allowsScopedDtoDecode(route.handlerId)) {
                 registration.accept(route.handlerId);
                 registered++;
             }

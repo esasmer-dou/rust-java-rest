@@ -8,12 +8,12 @@ import java.util.function.BiConsumer;
 public final class TraceOutboundHeaderProvider implements OutboundHeaderProvider {
     @Override
     public boolean isActive() {
-        return TraceContext.currentOrNull() != null;
+        return TraceContext.isActive();
     }
 
     @Override
     public void contribute(BiConsumer<String, String> headers) {
-        TraceContext context = TraceContext.currentOrNull();
-        if (context != null) headers.accept("traceparent", context.traceparent());
+        String traceparent = TraceContext.currentTraceparentOrNull();
+        if (traceparent != null) headers.accept("traceparent", traceparent);
     }
 }

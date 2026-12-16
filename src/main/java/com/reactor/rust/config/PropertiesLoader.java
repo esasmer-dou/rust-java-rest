@@ -22,6 +22,7 @@ public final class PropertiesLoader {
 
     private static final Properties properties = new Properties();
     private static final Set<String> explicitPropertyKeys = new HashSet<>();
+    private static volatile int generation;
     private static final String CONFIG_FILE = "rust-spring.properties";
     private static final String[] SEARCH_PATHS = {
             CONFIG_FILE,
@@ -82,6 +83,7 @@ public final class PropertiesLoader {
         }
 
         loadConfiguredOverlays();
+        generation++;
     }
 
     /**
@@ -283,13 +285,23 @@ public final class PropertiesLoader {
         if (!hasExternalOverride(key) && !explicitPropertyKeys.contains(key)) {
             properties.setProperty(key, value);
             profilePropertyKeys.add(key);
+            generation++;
         }
     }
 
     public static void setDefault(String key, String value) {
         if (get(key) == null) {
             properties.setProperty(key, value);
+            generation++;
         }
+    }
+
+    public static int generation() {
+        return generation;
+    }
+
+    public static String getLoadedProperty(String key) {
+        return properties.getProperty(key);
     }
 
     /** On-demand and allowlisted: custom keys remain redacted unless explicitly marked public. */

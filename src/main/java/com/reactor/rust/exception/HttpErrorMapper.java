@@ -1,8 +1,10 @@
 package com.reactor.rust.exception;
 
 import com.reactor.rust.config.PropertiesLoader;
+import com.reactor.rust.json.JsonBufferWriter;
 
 import java.lang.reflect.InvocationTargetException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
@@ -14,13 +16,95 @@ import java.util.concurrent.TimeoutException;
  */
 public final class HttpErrorMapper {
 
+    private static final String KEY_INCLUDE_INTERNAL = "reactor.rust.errors.include-internal-message";
+    private static final String KEY_FORMAT = "reactor.rust.errors.format";
+    private static final String KEY_MAX_MESSAGE_CHARS = "reactor.rust.errors.max-message-chars";
+
+    private static final String ENV_INCLUDE_INTERNAL = System.getenv("REACTOR_RUST_ERRORS_INCLUDE_INTERNAL_MESSAGE");
+    private static final String ENV_FORMAT = System.getenv("REACTOR_RUST_ERRORS_FORMAT");
+    private static final String ENV_MAX_MESSAGE_CHARS = System.getenv("REACTOR_RUST_ERRORS_MAX_MESSAGE_CHARS");
+
     private static final String INTERNAL_ERROR_MESSAGE = "Internal server error";
     private static final byte[] JSON_HEADER =
             "Content-Type: application/json; charset=utf-8\n".getBytes(StandardCharsets.UTF_8);
     private static final byte[] PROBLEM_JSON_HEADER =
             "Content-Type: application/problem+json; charset=utf-8\n".getBytes(StandardCharsets.UTF_8);
 
+    private static final byte[] PROBLEM_PREFIX =
+            "{\"type\":\"about:blank\",\"title\":\"".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROBLEM_STATUS =
+            "\",\"status\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROBLEM_DETAIL =
+            ",\"detail\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROBLEM_CODE =
+            ",\"code\":".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] LEGACY_PREFIX =
+            "{\"error\":".getBytes(StandardCharsets.US_ASCII);
+
+    private static volatile int cachedGeneration = -1;
+    private static volatile boolean cachedIncludeInternal;
+    private static volatile boolean cachedProblemDetails = true;
+    private static volatile int cachedMaxMessageChars = 512;
+
     private HttpErrorMapper() {
+    }
+
+    private static void refreshConfigIfNeeded() {
+        int gen = PropertiesLoader.generation();
+        if (cachedGeneration == gen) {
+            return;
+        }
+        String inc = ENV_INCLUDE_INTERNAL != null ? ENV_INCLUDE_INTERNAL
+                : PropertiesLoader.getLoadedProperty(KEY_INCLUDE_INTERNAL);
+        cachedIncludeInternal = inc != null && Boolean.parseBoolean(inc.trim());
+
+        String fmt = ENV_FORMAT != null ? ENV_FORMAT
+                : PropertiesLoader.getLoadedProperty(KEY_FORMAT);
+        cachedProblemDetails = fmt == null || "problem-details".equalsIgnoreCase(fmt.trim());
+
+        String maxStr = ENV_MAX_MESSAGE_CHARS != null ? ENV_MAX_MESSAGE_CHARS
+                : PropertiesLoader.getLoadedProperty(KEY_MAX_MESSAGE_CHARS);
+        int parsedMax = 512;
+        if (maxStr != null) {
+            try {
+                parsedMax = Math.max(64, Integer.parseInt(maxStr.trim()));
+            } catch (NumberFormatException ignored) {
+                parsedMax = 512;
+            }
+        }
+        cachedMaxMessageChars = parsedMax;
+        cachedGeneration = gen;
+    }
+
+    private static boolean includeInternalMessage() {
+        String sys = System.getProperty(KEY_INCLUDE_INTERNAL);
+        if (sys != null) {
+            return Boolean.parseBoolean(sys.trim());
+        }
+        refreshConfigIfNeeded();
+        return cachedIncludeInternal;
+    }
+
+    public static boolean isProblemDetailsEnabled() {
+        String sys = System.getProperty(KEY_FORMAT);
+        if (sys != null) {
+            return "problem-details".equalsIgnoreCase(sys.trim());
+        }
+        refreshConfigIfNeeded();
+        return cachedProblemDetails;
+    }
+
+    private static int maxMessageChars() {
+        String sys = System.getProperty(KEY_MAX_MESSAGE_CHARS);
+        if (sys != null) {
+            try {
+                return Math.max(64, Integer.parseInt(sys.trim()));
+            } catch (NumberFormatException ignored) {
+                return 512;
+            }
+        }
+        refreshConfigIfNeeded();
+        return cachedMaxMessageChars;
     }
 
     public static MappedError map(Throwable error) {
@@ -56,30 +140,67 @@ public final class HttpErrorMapper {
             return mapped(504, "gateway_timeout", "Request timed out");
         }
 
-        boolean includeInternalMessage = PropertiesLoader.getBoolean(
-                "reactor.rust.errors.include-internal-message",
-                false
-        );
         return mapped(
                 500,
                 "internal_server_error",
-                includeInternalMessage ? publicMessage(root, INTERNAL_ERROR_MESSAGE) : INTERNAL_ERROR_MESSAGE
+                includeInternalMessage() ? publicMessage(root, INTERNAL_ERROR_MESSAGE) : INTERNAL_ERROR_MESSAGE
         );
     }
 
+    private static String titleForStatus(int status) {
+        return switch (status) {
+            case 400 -> "Bad Request";
+            case 404 -> "Not Found";
+            case 401 -> "Unauthorized";
+            case 403 -> "Forbidden";
+            case 405 -> "Method Not Allowed";
+            case 409 -> "Conflict";
+            case 503 -> "Service Unavailable";
+            case 504 -> "Gateway Timeout";
+            default -> "Internal Server Error";
+        };
+    }
+
+    /**
+     * Writes an error response frame directly into {@code out} using {@link JsonBufferWriter},
+     * avoiding intermediate StringBuilder/String/byte[] allocations on 4xx/5xx paths.
+     */
+    public static int writeErrorFrame(MappedError error, ByteBuffer out, int offset) {
+        boolean problem = isProblemDetailsEnabled();
+        byte[] headerBytes = problem ? PROBLEM_JSON_HEADER : JSON_HEADER;
+        return JsonBufferWriter.writeDirectObjectFrame(
+                (value, target, bodyOffset) -> writeErrorJson(error, problem, JsonBufferWriter.reusableStaged(target, bodyOffset)),
+                error,
+                error.status(),
+                headerBytes,
+                out,
+                offset);
+    }
+
+    private static int writeErrorJson(MappedError error, boolean problem, JsonBufferWriter writer) {
+        if (problem) {
+            writer.rawAscii(PROBLEM_PREFIX)
+                    .rawAscii(titleForStatus(error.status()))
+                    .rawAscii(PROBLEM_STATUS)
+                    .number(error.status())
+                    .rawAscii(PROBLEM_DETAIL)
+                    .string(error.message())
+                    .rawAscii(PROBLEM_CODE)
+                    .string(error.code())
+                    .endObject();
+        } else {
+            writer.rawAscii(LEGACY_PREFIX)
+                    .string(error.message())
+                    .rawAscii(PROBLEM_CODE)
+                    .string(error.code())
+                    .endObject();
+        }
+        return writer.result();
+    }
+
     public static byte[] toJsonBytes(MappedError error) {
-        if (problemDetailsEnabled()) {
-            String title = switch (error.status()) {
-                case 400 -> "Bad Request";
-                case 404 -> "Not Found";
-                case 401 -> "Unauthorized";
-                case 403 -> "Forbidden";
-                case 405 -> "Method Not Allowed";
-                case 409 -> "Conflict";
-                case 503 -> "Service Unavailable";
-                case 504 -> "Gateway Timeout";
-                default -> "Internal Server Error";
-            };
+        if (isProblemDetailsEnabled()) {
+            String title = titleForStatus(error.status());
             StringBuilder json = new StringBuilder(error.message().length() + error.code().length() + 96);
             json.append("{\"type\":\"about:blank\",\"title\":\"");
             appendJsonString(json, title);
@@ -100,12 +221,7 @@ public final class HttpErrorMapper {
     }
 
     public static byte[] contentTypeHeader() {
-        return problemDetailsEnabled() ? PROBLEM_JSON_HEADER : JSON_HEADER;
-    }
-
-    private static boolean problemDetailsEnabled() {
-        return "problem-details".equalsIgnoreCase(
-                PropertiesLoader.get("reactor.rust.errors.format", "problem-details"));
+        return isProblemDetailsEnabled() ? PROBLEM_JSON_HEADER : JSON_HEADER;
     }
 
     public static Throwable unwrap(Throwable error) {
@@ -130,10 +246,7 @@ public final class HttpErrorMapper {
     }
 
     private static String limit(String message) {
-        int maxChars = Math.max(
-                64,
-                PropertiesLoader.getInt("reactor.rust.errors.max-message-chars", 512)
-        );
+        int maxChars = maxMessageChars();
         if (message.length() <= maxChars) {
             return message;
         }

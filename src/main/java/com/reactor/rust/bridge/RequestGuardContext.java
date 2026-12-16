@@ -55,6 +55,28 @@ public final class RequestGuardContext {
         this.body = null;
     }
 
+    void resetText(String pathParameters, String query, String headers, byte[] body) {
+        this.binaryEnvelope = null;
+        this.binaryLimit = 0;
+        this.binaryBuffer = null;
+        this.binaryFullLength = 0;
+        this.headerOffset = -1;
+        this.headerCount = 0;
+        this.bodyOffset = -1;
+        this.bodyLength = 0;
+        this.pathParameters = pathParameters;
+        this.query = query;
+        this.headers = headers;
+        this.body = body;
+    }
+
+    void clearText() {
+        this.pathParameters = null;
+        this.query = null;
+        this.headers = null;
+        this.body = null;
+    }
+
     void clearBinary() {
         this.binaryEnvelope = null;
         this.binaryLimit = 0;
@@ -173,7 +195,7 @@ public final class RequestGuardContext {
                 int ve = valStart + vLen;
                 while (vs < ve && (buf[vs] & 0xFF) <= ' ') vs++;
                 while (ve > vs && (buf[ve - 1] & 0xFF) <= ' ') ve--;
-                return new String(buf, vs, ve - vs, StandardCharsets.UTF_8);
+                return CompiledRouteInvoker.decodeUtf8Fast(buf, vs, ve - vs);
             }
         }
         return null;
