@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 
 /**
@@ -38,13 +39,17 @@ public final class VerifiedTokenCache implements JwtVerifier {
         public static Options defaults() { return new Options(1024, 16, 0, 1024 * 1024); }
     }
 
+    private static final int HIT_STRIPE_COUNT = 8;
+    private static final int HIT_STRIPE_MASK = HIT_STRIPE_COUNT - 1;
+    private static final int HIT_STRIPE_STRIDE_SHIFT = 3; // 8 longs = 64B cache line per stripe
+
     private final VerifiedClaimsSource verifier;
     private final Options options;
     private final AtomicReferenceArray<Entry> entries;
     private final JwtWorkPool<HashWorker> workers;
     private final AtomicLong generation = new AtomicLong();
     private final AtomicLong replacement = new AtomicLong();
-    private final AtomicLong hits = new AtomicLong();
+    private final AtomicLongArray hitStripes = new AtomicLongArray(HIT_STRIPE_COUNT << HIT_STRIPE_STRIDE_SHIFT);
     private final AtomicLong misses = new AtomicLong();
     private final AtomicLong reservedBytes = new AtomicLong();
 
@@ -121,7 +126,7 @@ public final class VerifiedTokenCache implements JwtVerifier {
         long now = verifier.now();
         JwtClaims cached = lookup(hi, lo, h2, h3, epoch, now);
         if (cached != null) {
-            hits.incrementAndGet();
+            hitStripes.incrementAndGet((((int) Thread.currentThread().threadId()) & HIT_STRIPE_MASK) << HIT_STRIPE_STRIDE_SHIFT);
             return cached.principal();
         }
         misses.incrementAndGet();
@@ -137,7 +142,13 @@ public final class VerifiedTokenCache implements JwtVerifier {
     }
 
     public int capacity() { return entries.length(); }
-    public long hitCount() { return hits.get(); }
+    public long hitCount() {
+        long total = 0L;
+        for (int i = 0; i < HIT_STRIPE_COUNT; i++) {
+            total += hitStripes.get(i << HIT_STRIPE_STRIDE_SHIFT);
+        }
+        return total;
+    }
     public long missCount() { return misses.get(); }
     /** Actual Mac.doFinal calls by this cache's optional HMAC source; zero for asymmetric sources. */
     public long macVerificationCount() { return verifier.macVerificationCount(); }

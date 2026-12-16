@@ -36,6 +36,7 @@ final class CompiledRouteInvoker {
     private static final byte PRIM_LONG = 3;
     private static final byte PRIM_SHORT = 4;
     private static final byte PRIM_BOOLEAN = 5;
+    private static final byte PRIM_ENUM = 6;
 
     private static final byte[] COOKIE_HEADER_UTF8 = "cookie".getBytes(StandardCharsets.UTF_8);
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -57,6 +58,7 @@ final class CompiledRouteInvoker {
     private final boolean querySlotsUnique;
     private final boolean headerSlotsUnique;
     private final boolean hasBodySlot;
+    private final boolean singleBodyOnly;
 
     private CompiledRouteInvoker(
             MethodHandle handle,
@@ -88,6 +90,12 @@ final class CompiledRouteInvoker {
         this.querySlotsUnique = areSlotKeysUnique(querySlots, binaryKeyUtf8);
         this.headerSlotsUnique = areSlotKeysUnique(headerSlots, binaryKeyUtf8);
         this.hasBodySlot = hasBodySlot;
+        this.singleBodyOnly = binaryFastPath
+                && resolvers.length == 1
+                && hasBodySlot
+                && pathSlots == null
+                && querySlots == null
+                && headerSlots == null;
     }
 
     static CompiledRouteInvoker compile(
@@ -204,11 +212,21 @@ final class CompiledRouteInvoker {
         if (type == long.class || type == Long.class) return PRIM_LONG;
         if (type == short.class || type == Short.class) return PRIM_SHORT;
         if (type == boolean.class || type == Boolean.class) return PRIM_BOOLEAN;
+        if (type.isEnum()) return PRIM_ENUM;
         return PRIM_GENERIC;
     }
 
     boolean supportsBinaryFastPath() {
         return binaryFastPath;
+    }
+
+    boolean isSingleBodyOnly() {
+        return singleBodyOnly;
+    }
+
+    Object invokeSingleBinaryBody(ByteBuffer inBuffer, int bodyOff, int bodyLen) throws Throwable {
+        Object body = resolveBinaryBody(resolvers[0], EMPTY_BYTES, bodyOff, bodyLen, inBuffer, null);
+        return invokeResolved(body);
     }
 
     boolean hasBodySlot() {
@@ -500,20 +518,20 @@ final class CompiledRouteInvoker {
             valOff[i] = -1;
         }
         int cursor = 10;
-        if (pathCount > 0) {
+        if (pathCount > 0 && (pathSlots != null || querySlots != null || headerSlots != null || bodyLen > 0)) {
             cursor = scanBinarySection(buf, cursor, metaLimit, pathCount, pathSlots, pathSlotsUnique, valOff, valLen);
         }
-        if (queryCount > 0) {
+        if (queryCount > 0 && (querySlots != null || headerSlots != null || bodyLen > 0)) {
             cursor = scanBinarySection(buf, cursor, metaLimit, queryCount, querySlots, querySlotsUnique, valOff, valLen);
         }
-        if (headerCount > 0) {
+        if (headerCount > 0 && (headerSlots != null || bodyLen > 0)) {
             cursor = scanBinarySection(buf, cursor, metaLimit, headerCount, headerSlots, headerSlotsUnique, valOff, valLen);
         }
         if (inLength - cursor < bodyLen) {
             throw badBinaryEnvelope("Invalid binary request body bounds");
         }
         if (generatedBinaryArgs && binaryArgs != null) {
-            binaryArgs.bind(this, buf, inBuffer, bodyScratch, cursor, bodyLen, valOff, valLen);
+            binaryArgs.bind(this, inBuffer, cursor, bodyLen);
             return generatedInvoker.invokeBinary(bean, binaryArgs);
         }
         return invokeBinaryByArity(arity, buf, inBuffer, bodyScratch, cursor, bodyLen, valOff, valLen);
@@ -693,8 +711,20 @@ final class CompiledRouteInvoker {
             case PRIM_INT -> parseAsciiIntOrFallback(slot, buf, off, len);
             case PRIM_SHORT -> parseAsciiShortOrFallback(slot, buf, off, len);
             case PRIM_BOOLEAN -> parseAsciiBooleanOrFallback(slot, buf, off, len);
+            case PRIM_ENUM -> parseBinaryEnumOrFallback(slot, buf, off, len);
             default -> resolveBinaryFallback(slot, buf, off, len);
         };
+    }
+
+    private Object parseBinaryEnumOrFallback(int slot, byte[] buf, int off, int len) {
+        EnumConverter converter = ((SingleValueResolver) resolvers[slot]).enumConverter();
+        if (converter != null) {
+            Enum<?> matched = converter.matchAsciiIgnoreCase(buf, off, len);
+            if (matched != null) {
+                return matched;
+            }
+        }
+        return resolveBinaryFallback(slot, buf, off, len);
     }
 
     private Object resolveBinaryFallback(int slot, byte[] buf, int off, int len) {
@@ -1004,6 +1034,10 @@ final class CompiledRouteInvoker {
 
     private interface SingleValueResolver {
         Object value(String rawValue);
+
+        default EnumConverter enumConverter() {
+            return null;
+        }
     }
 
     private interface ValueConverter {
@@ -1057,6 +1091,11 @@ final class CompiledRouteInvoker {
             }
             return converter.convert(value);
         }
+
+        @Override
+        public EnumConverter enumConverter() {
+            return converter instanceof EnumConverter ec ? ec : null;
+        }
     }
 
     private record HeaderResolver(String name, ValueConverter converter, String defaultValue, boolean required)
@@ -1104,6 +1143,11 @@ final class CompiledRouteInvoker {
                 throw new BadRequestException("Header '" + name + "' is required");
             }
             return converter.convert(value);
+        }
+
+        @Override
+        public EnumConverter enumConverter() {
+            return converter instanceof EnumConverter ec ? ec : null;
         }
     }
 
@@ -1401,14 +1445,64 @@ final class CompiledRouteInvoker {
         private final Class<? extends Enum> enumType;
         private final Enum<?>[] constants;
         private final String[] names;
+        private final byte[][] asciiLowerNames;
 
         private EnumConverter(Class<? extends Enum> enumType) {
             this.enumType = enumType;
             this.constants = enumType.getEnumConstants();
             this.names = new String[constants.length];
+            byte[][] lower = new byte[constants.length][];
+            boolean allAscii = true;
             for (int i = 0; i < constants.length; i++) {
-                names[i] = constants[i].name();
+                String name = constants[i].name();
+                names[i] = name;
+                if (allAscii) {
+                    byte[] bytes = new byte[name.length()];
+                    for (int j = 0; j < name.length(); j++) {
+                        char c = name.charAt(j);
+                        if (c >= 128) {
+                            allAscii = false;
+                            break;
+                        }
+                        bytes[j] = (byte) ((c >= 'A' && c <= 'Z') ? (c | 0x20) : c);
+                    }
+                    lower[i] = bytes;
+                }
             }
+            this.asciiLowerNames = allAscii ? lower : null;
+        }
+
+        Enum<?> matchAsciiIgnoreCase(byte[] buf, int off, int len) {
+            byte[][] lower = this.asciiLowerNames;
+            if (lower == null) {
+                return null;
+            }
+            for (int i = 0; i < len; i++) {
+                if (buf[off + i] < 0) {
+                    return null;
+                }
+            }
+            for (int i = 0; i < lower.length; i++) {
+                byte[] expected = lower[i];
+                if (expected.length != len) {
+                    continue;
+                }
+                boolean match = true;
+                for (int j = 0; j < len; j++) {
+                    int b = buf[off + j];
+                    if (b >= 'A' && b <= 'Z') {
+                        b |= 0x20;
+                    }
+                    if (b != expected[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return constants[i];
+                }
+            }
+            throw new BadRequestException("Invalid " + enumType.getSimpleName() + " parameter");
         }
 
         @Override

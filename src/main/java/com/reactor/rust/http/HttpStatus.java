@@ -69,11 +69,33 @@ public enum HttpStatus {
     }
 
     public static HttpStatus valueOf(int code) {
-        for (HttpStatus status : values()) {
-            if (status.code == code) {
-                return status;
-            }
-        }
-        throw new IllegalArgumentException("No matching constant for [" + code + "]");
+        return switch (code) {
+            case 100 -> CONTINUE;
+            case 101 -> SWITCHING_PROTOCOLS;
+            case 200 -> OK;
+            case 201 -> CREATED;
+            case 202 -> ACCEPTED;
+            case 204 -> NO_CONTENT;
+            case 301 -> MOVED_PERMANENTLY;
+            case 302 -> FOUND;
+            case 303 -> SEE_OTHER;
+            case 304 -> NOT_MODIFIED;
+            case 307 -> TEMPORARY_REDIRECT;
+            case 308 -> PERMANENT_REDIRECT;
+            case 400 -> BAD_REQUEST;
+            case 401 -> UNAUTHORIZED;
+            case 403 -> FORBIDDEN;
+            case 404 -> NOT_FOUND;
+            case 405 -> METHOD_NOT_ALLOWED;
+            case 406 -> NOT_ACCEPTABLE;
+            case 409 -> CONFLICT;
+            case 415 -> UNSUPPORTED_MEDIA_TYPE;
+            case 422 -> UNPROCESSABLE_ENTITY;
+            case 500 -> INTERNAL_SERVER_ERROR;
+            case 501 -> NOT_IMPLEMENTED;
+            case 503 -> SERVICE_UNAVAILABLE;
+            case 504 -> GATEWAY_TIMEOUT;
+            default -> throw new IllegalArgumentException("No matching constant for [" + code + "]");
+        };
     }
 }

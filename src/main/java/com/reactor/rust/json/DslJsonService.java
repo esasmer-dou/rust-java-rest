@@ -139,6 +139,11 @@ public final class DslJsonService {
         return clazz == null ? null : (JsonReader.ReadObject<T>) READER_BY_CLASS.get(clazz);
     }
 
+    /** Resolves a cached DSL-JSON writer once at route startup for pre-bound response descriptors. */
+    public static JsonWriter.WriteObject<Object> findWriter(Class<?> clazz) {
+        return clazz == null ? null : WRITER_BY_CLASS.get(clazz);
+    }
+
     /** Resolves an exact generated writer once for startup-compiled response plans. */
     public static <T> DirectJsonWriter<T> findDirectWriter(Class<T> type) {
         return DIRECT_WRITER_ENABLED ? DirectJsonWriterRegistry.findWriter(type) : null;
@@ -197,6 +202,15 @@ public final class DslJsonService {
 
     /** Serializes after a route-local exact-writer miss has already been cached. */
     public static int writeToBufferWithoutDirectWriter(Object obj, ByteBuffer out, int offset) {
+        return writeToBufferWithoutDirectWriter(obj, null, out, offset);
+    }
+
+    /** Serializes using a startup-bound DSL-JSON WriteObject when the runtime type matches. */
+    public static int writeToBufferWithoutDirectWriter(
+            Object obj,
+            JsonWriter.WriteObject<Object> preboundWriter,
+            ByteBuffer out,
+            int offset) {
         if (obj == null) {
             return writeNull(out, offset);
         }
@@ -206,7 +220,11 @@ public final class DslJsonService {
             JsonWriter writer = state.writer();
             try {
                 writer.reset();
-                serializeWithCachedWriter(writer, obj);
+                if (preboundWriter != null) {
+                    preboundWriter.write(writer, obj);
+                } else {
+                    serializeWithCachedWriter(writer, obj);
+                }
 
                 // Write directly to buffer
                 byte[] data = writer.getByteBuffer();
@@ -399,6 +417,7 @@ public final class DslJsonService {
                     throw new RuntimeException("Failed to parse JSON: " + e.getMessage(), e);
                 } finally {
                     reader.process(EMPTY_BYTES, 0);
+                    state.releaseOversizedParseScratch();
                 }
             }
         }
@@ -460,6 +479,8 @@ public final class DslJsonService {
         private JsonReader<Object> byteArrayReader;
         private byte[] parseScratch;
 
+        private static final int PARSE_SCRATCH_RETAIN_MAX_BYTES = 16 * 1024;
+
         private byte[] parseScratch(int minLength) {
             byte[] buf = parseScratch;
             if (buf == null || buf.length < minLength) {
@@ -468,6 +489,13 @@ public final class DslJsonService {
                 parseScratch = buf;
             }
             return buf;
+        }
+
+        private void releaseOversizedParseScratch() {
+            byte[] buf = parseScratch;
+            if (buf != null && buf.length > PARSE_SCRATCH_RETAIN_MAX_BYTES) {
+                parseScratch = null;
+            }
         }
 
         private JsonWriter writer() {

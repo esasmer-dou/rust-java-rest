@@ -36,8 +36,15 @@ interface VerifiedClaimsSource {
             this.clock = Objects.requireNonNull(clock, "clock");
             JwtWorkPool.checkSize(maxWorkers);
             Worker[] state = new Worker[maxWorkers];
+            int maxChars = maxTokenChars();
+            int maxDecodeBytes = Math.max(64, (maxChars / 4) * 3 + 3);
             for (int i = 0; i < state.length; i++) {
-                state[i] = new Worker(verifier.newMacForCache(), new byte[maxTokenChars()]);
+                state[i] = new Worker(
+                        verifier.newMacForCache(),
+                        new byte[maxChars],
+                        new byte[maxDecodeBytes],
+                        new byte[32],
+                        new byte[32]);
             }
             workers = new JwtWorkPool<>(state);
         }
@@ -55,7 +62,8 @@ interface VerifiedClaimsSource {
             int used = 0;
             try {
                 used = AsymmetricJwtVerifier.copyAscii(token, worker.input);
-                JwtClaims claims = verifier.verifyClaimsForCache(token, worker.mac, worker.input, macCalls);
+                JwtClaims claims = verifier.verifyClaimsForCache(
+                        token, worker.mac, worker.input, worker.decodeBuf, worker.hmacOut, worker.sigBuf, macCalls);
                 validateTime(claims, now());
                 return claims;
             } finally {
@@ -65,6 +73,6 @@ interface VerifiedClaimsSource {
             }
         }
 
-        private record Worker(Mac mac, byte[] input) {}
+        private record Worker(Mac mac, byte[] input, byte[] decodeBuf, byte[] hmacOut, byte[] sigBuf) {}
     }
 }

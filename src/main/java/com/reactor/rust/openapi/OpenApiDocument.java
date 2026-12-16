@@ -20,6 +20,14 @@ public final class OpenApiDocument {
         return Holder.BYTES.clone();
     }
 
+    /**
+     * Reads the generated OpenAPI document bytes directly from the classpath without initializing
+     * the static heap cache. Intended for startup native static route registration.
+     */
+    public static byte[] loadFreshBytes() {
+        return load();
+    }
+
     private static byte[] load() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = OpenApiDocument.class.getClassLoader();

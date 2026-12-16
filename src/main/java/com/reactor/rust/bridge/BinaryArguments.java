@@ -10,44 +10,35 @@ import java.nio.ByteBuffer;
  */
 public final class BinaryArguments {
 
+    private final byte[] buf;
+    private final int[] valOff;
+    private final int[] valLen;
     private CompiledRouteInvoker invoker;
-    private byte[] buf;
     private ByteBuffer inBuffer;
-    private byte[] bodyScratch;
     private int bodyOff;
     private int bodyLen;
-    private int[] valOff;
-    private int[] valLen;
 
-    BinaryArguments() {}
-
-    void bind(
-            CompiledRouteInvoker invoker,
-            byte[] buf,
-            ByteBuffer inBuffer,
-            byte[] bodyScratch,
-            int bodyOff,
-            int bodyLen,
-            int[] valOff,
-            int[] valLen
-    ) {
-        this.invoker = invoker;
+    BinaryArguments(byte[] buf, int[] valOff, int[] valLen) {
         this.buf = buf;
-        this.inBuffer = inBuffer;
-        this.bodyScratch = bodyScratch;
-        this.bodyOff = bodyOff;
-        this.bodyLen = bodyLen;
         this.valOff = valOff;
         this.valLen = valLen;
     }
 
+    void bind(
+            CompiledRouteInvoker invoker,
+            ByteBuffer inBuffer,
+            int bodyOff,
+            int bodyLen
+    ) {
+        this.invoker = invoker;
+        this.inBuffer = inBuffer;
+        this.bodyOff = bodyOff;
+        this.bodyLen = bodyLen;
+    }
+
     void clear() {
         this.invoker = null;
-        this.buf = null;
         this.inBuffer = null;
-        this.bodyScratch = null;
-        this.valOff = null;
-        this.valLen = null;
         this.bodyOff = 0;
         this.bodyLen = 0;
     }
@@ -84,7 +75,7 @@ public final class BinaryArguments {
 
     private long longArgSlow(int slot) {
         return ((Long) invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen)).longValue();
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen)).longValue();
     }
 
     public int intArg(int slot) {
@@ -119,7 +110,7 @@ public final class BinaryArguments {
 
     private int intArgSlow(int slot) {
         return ((Integer) invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen)).intValue();
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen)).intValue();
     }
 
     public short shortArg(int slot) {
@@ -154,7 +145,7 @@ public final class BinaryArguments {
 
     private short shortArgSlow(int slot) {
         return ((Short) invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen)).shortValue();
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen)).shortValue();
     }
 
     public boolean booleanArg(int slot) {
@@ -184,7 +175,7 @@ public final class BinaryArguments {
 
     private boolean booleanArgSlow(int slot) {
         return ((Boolean) invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen)).booleanValue();
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen)).booleanValue();
     }
 
     public String stringArg(int slot) {
@@ -199,11 +190,11 @@ public final class BinaryArguments {
 
     private String stringArgSlow(int slot) {
         return (String) invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen);
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen);
     }
 
     public Object objectArg(int slot) {
         return invoker.resolveBinarySlot(
-                slot, buf, inBuffer, bodyScratch, bodyOff, bodyLen, valOff, valLen);
+                slot, buf, inBuffer, null, bodyOff, bodyLen, valOff, valLen);
     }
 }

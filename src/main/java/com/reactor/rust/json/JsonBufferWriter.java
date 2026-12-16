@@ -35,6 +35,20 @@ public final class JsonBufferWriter {
     }
 
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static final byte[] DIGIT_TENS = new byte[100];
+    private static final byte[] DIGIT_ONES = new byte[100];
+    private static final boolean[] SAFE_ASCII = new boolean[128];
+
+    static {
+        for (int i = 0; i < 100; i++) {
+            DIGIT_TENS[i] = (byte) ('0' + (i / 10));
+            DIGIT_ONES[i] = (byte) ('0' + (i % 10));
+        }
+        for (int c = 0x20; c < 0x80; c++) {
+            SAFE_ASCII[c] = (c != '"' && c != '\\');
+        }
+    }
+
     private static final byte[] TRUE_BYTES = {'t', 'r', 'u', 'e'};
     private static final byte[] FALSE_BYTES = {'f', 'a', 'l', 's', 'e'};
     private static final byte[] NULL_BYTES = {'n', 'u', 'l', 'l'};
@@ -80,6 +94,9 @@ public final class JsonBufferWriter {
      * <p>The returned writer must be used synchronously and not stored beyond the current write call.</p>
      */
     public static JsonBufferWriter reusable(ByteBuffer out, int offset) {
+        if (Thread.currentThread().isVirtual()) {
+            return new JsonBufferWriter(out, offset);
+        }
         return THREAD_STATE.get().writer.reset(out, offset, null);
     }
 
@@ -91,6 +108,9 @@ public final class JsonBufferWriter {
      * {@link #result()} and never inspect {@code out} mid-write.</p>
      */
     public static JsonBufferWriter reusableStaged(ByteBuffer out, int offset) {
+        if (Thread.currentThread().isVirtual()) {
+            return new JsonBufferWriter(out, offset);
+        }
         ThreadState state = THREAD_STATE.get();
         JsonBufferWriter writer = state.writer;
         if (out != null && writer.framedOut == out && offset == writer.framedBodyOffset) {
@@ -641,7 +661,7 @@ public final class JsonBufferWriter {
 
         int len = value.length();
         byte[] buf = stage;
-        if (buf != null && len <= 128) {
+        if (buf != null && len <= buf.length - 2) {
             if (stagePos + len + 2 > buf.length) {
                 flushStage();
             }
@@ -650,7 +670,7 @@ public final class JsonBufferWriter {
             int i = 0;
             for (; i < len; i++) {
                 char ch = value.charAt(i);
-                if (ch >= 0x20 && ch < 0x80 && ch != '"' && ch != '\\') {
+                if (ch < 0x80 && SAFE_ASCII[ch]) {
                     buf[p++] = (byte) ch;
                 } else {
                     break;
@@ -928,9 +948,8 @@ public final class JsonBufferWriter {
             return pos + 1;
         }
         if (value < 100) {
-            int tens = value / 10;
-            buf[pos] = (byte) ('0' + tens);
-            buf[pos + 1] = (byte) ('0' + (value - tens * 10));
+            buf[pos] = DIGIT_TENS[value];
+            buf[pos + 1] = DIGIT_ONES[value];
             return pos + 2;
         }
         int len;
@@ -947,10 +966,18 @@ public final class JsonBufferWriter {
         }
         int end = pos + len;
         int cur = end;
-        while (value > 0) {
-            int next = value / 10;
-            buf[--cur] = (byte) ('0' + (value - next * 10));
-            value = next;
+        while (value >= 100) {
+            int q = value / 100;
+            int r = value - q * 100;
+            buf[--cur] = DIGIT_ONES[r];
+            buf[--cur] = DIGIT_TENS[r];
+            value = q;
+        }
+        if (value >= 10) {
+            buf[--cur] = DIGIT_ONES[value];
+            buf[--cur] = DIGIT_TENS[value];
+        } else {
+            buf[--cur] = (byte) ('0' + value);
         }
         return end;
     }
@@ -960,15 +987,37 @@ public final class JsonBufferWriter {
     }
 
     public JsonBufferWriter fixed2Cents(long cents) {
+        byte[] buf = stage;
+        if (buf != null && buf.length - stagePos >= 24 && cents != Long.MIN_VALUE) {
+            int p = stagePos;
+            long v = cents;
+            if (v < 0) {
+                buf[p++] = '-';
+                v = -v;
+            }
+            long whole = v / 100;
+            int frac = (int) (v - whole * 100);
+            if (whole < 10_000_000L) {
+                p = writeNonNegativeIntDirect(buf, p, (int) whole);
+            } else {
+                p = writePositiveLongInto(buf, p, whole);
+            }
+            buf[p++] = '.';
+            buf[p++] = DIGIT_TENS[frac];
+            buf[p++] = DIGIT_ONES[frac];
+            required += p - stagePos;
+            stagePos = p;
+            return this;
+        }
         if (cents < 0) {
             writeByte('-');
             cents = -cents;
         }
         writeLong(cents / 100);
         writeByte('.');
-        long fraction = cents % 100;
-        writeByte((int) ('0' + (fraction / 10)));
-        writeByte((int) ('0' + (fraction % 10)));
+        int fraction = (int) (cents % 100);
+        writeByte(DIGIT_TENS[fraction]);
+        writeByte(DIGIT_ONES[fraction]);
         return this;
     }
 
@@ -1044,21 +1093,34 @@ public final class JsonBufferWriter {
                 stagePos = end;
                 return;
             }
-            byte[] digits = scratchState().numberBuffer;
-            int pos = digits.length;
-            do {
-                long next = value / 10;
-                digits[--pos] = (byte) ('0' + (value - next * 10));
-                value = next;
-            } while (value != 0);
-            int digitLen = digits.length - pos;
-            System.arraycopy(digits, pos, buf, p, digitLen);
-            p += digitLen;
-            required += p - stagePos;
-            stagePos = p;
+            int end = writePositiveLongInto(buf, p, value);
+            required += end - stagePos;
+            stagePos = end;
             return;
         }
         writeLongSlow(value);
+    }
+
+    private int writePositiveLongInto(byte[] buf, int p, long value) {
+        byte[] digits = scratchState().numberBuffer;
+        int pos = digits.length;
+        while (value >= 100L) {
+            long q = value / 100L;
+            int r = (int) (value - q * 100L);
+            digits[--pos] = DIGIT_ONES[r];
+            digits[--pos] = DIGIT_TENS[r];
+            value = q;
+        }
+        int rem = (int) value;
+        if (rem >= 10) {
+            digits[--pos] = DIGIT_ONES[rem];
+            digits[--pos] = DIGIT_TENS[rem];
+        } else {
+            digits[--pos] = (byte) ('0' + rem);
+        }
+        int digitLen = digits.length - pos;
+        System.arraycopy(digits, pos, buf, p, digitLen);
+        return p + digitLen;
     }
 
     private void writeLongSlow(long value) {

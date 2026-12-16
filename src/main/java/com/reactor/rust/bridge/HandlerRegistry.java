@@ -188,7 +188,7 @@ public class HandlerRegistry {
         final byte[] buf = new byte[MAX_BINARY_REQUEST_ENVELOPE_BYTES];
         final int[] valOff = new int[MAX_EXACT_ANNOTATED_PARAMS];
         final int[] valLen = new int[MAX_EXACT_ANNOTATED_PARAMS];
-        final BinaryArguments binaryArgs = new BinaryArguments();
+        final BinaryArguments binaryArgs = new BinaryArguments(buf, valOff, valLen);
         final RequestGuardContext guardContext = new RequestGuardContext();
         boolean inUse;
 
@@ -201,10 +201,19 @@ public class HandlerRegistry {
             return scratch;
         }
 
-        void release() {
+        void releaseUnguarded() {
+            binaryArgs.clear();
+            inUse = false;
+        }
+
+        void releaseGuarded() {
             guardContext.clearBinary();
             binaryArgs.clear();
             inUse = false;
+        }
+
+        void release() {
+            releaseGuarded();
         }
     }
 
@@ -343,6 +352,7 @@ public class HandlerRegistry {
         public final byte[] defaultContentTypeHeader;
         final byte[] defaultFramePrefix;
         public final DirectJsonWriter<Object> directResponseWriter;
+        final com.dslplatform.json.JsonWriter.WriteObject<Object> dslResponseWriter;
         final Class<?> directWriterExpectedType;
         final boolean directWriterMatchesContainer;
         final ResponseKind responseKind;
@@ -433,6 +443,13 @@ public class HandlerRegistry {
             this.directResponseWriter = directBinding != null ? directBinding.writer() : null;
             this.directWriterExpectedType = directBinding != null ? directBinding.expectedType() : responseType;
             this.directWriterMatchesContainer = directBinding != null && directBinding.container();
+            this.dslResponseWriter = (this.directResponseWriter == null
+                    && responseType != null
+                    && responseType != Object.class
+                    && responseType != Void.class
+                    && !responseType.isInterface())
+                    ? DslJsonService.findWriter(responseType)
+                    : null;
             this.responseKind = resolveResponseKind(method, isAsync);
             this.metadata = metadata;
             this.compiledInvoker = CompiledRouteInvoker.compile(
@@ -515,8 +532,14 @@ public class HandlerRegistry {
 
         private static ResponseKind classifyDeclaredType(Class<?> declared) {
             if (declared == null || declared == Object.class || declared == Number.class || declared.isInterface()) {
-                if (declared != null && JsonBodyProducer.class.isAssignableFrom(declared)) {
-                    return ResponseKind.JSON_BODY_PRODUCER;
+                if (declared != null) {
+                    if (JsonBodyProducer.class.isAssignableFrom(declared)) {
+                        return ResponseKind.JSON_BODY_PRODUCER;
+                    }
+                    if (java.util.Collection.class.isAssignableFrom(declared)
+                            || java.util.Map.class.isAssignableFrom(declared)) {
+                        return ResponseKind.OBJECT;
+                    }
                 }
                 return ResponseKind.DYNAMIC;
             }
@@ -916,9 +939,21 @@ public class HandlerRegistry {
         return descriptor != null && descriptor.guard != null;
     }
 
+    private static final ThreadLocal<RequestGuardContext> SCOPED_TEXT_GUARD_CONTEXT =
+            ThreadLocal.withInitial(RequestGuardContext::new);
+
     boolean usesScopedDtoDecode(int handlerId) {
         HandlerDescriptor descriptor = descriptor(handlerId);
         return descriptor != null && descriptor.metadata.scopedNativeDecode;
+    }
+
+    boolean allowsScopedDtoDecode(int handlerId) {
+        HandlerDescriptor descriptor = descriptor(handlerId);
+        if (descriptor == null || !descriptor.metadata.scopedNativeDecode) {
+            return false;
+        }
+        RequestGuard guard = descriptor.guard;
+        return guard == null || (guard.acceptsScopedContext() && !guard.requiresAllMetadata());
     }
 
     private static void enterGuard(
@@ -1267,8 +1302,17 @@ public class HandlerRegistry {
             String queryString,
             String headers
     ) {
+        RequestGuardContext scoped = null;
         try {
-            guard.before(new RequestGuardContext(pathParams, queryString, headers, inBytes));
+            RequestGuardContext ctx;
+            if (guard.acceptsScopedContext()) {
+                scoped = SCOPED_TEXT_GUARD_CONTEXT.get();
+                scoped.resetText(pathParams, queryString, headers, inBytes);
+                ctx = scoped;
+            } else {
+                ctx = new RequestGuardContext(pathParams, queryString, headers, inBytes);
+            }
+            guard.before(ctx);
             Throwable guardFailure = null;
             try {
                 return invokeBufferedCore(desc, out, offset, inBytes, pathParams, queryString, headers);
@@ -1280,6 +1324,10 @@ public class HandlerRegistry {
             }
         } catch (Throwable failure) {
             return writeError(out, offset, failure);
+        } finally {
+            if (scoped != null) {
+                scoped.clearText();
+            }
         }
     }
 
@@ -1346,6 +1394,14 @@ public class HandlerRegistry {
                         return invokeAnnotatedNoArgs(desc, out, offset);
                     }
                     if (desc.compiledInvoker.supportsBinaryFastPath()) {
+                        if (desc.compiledInvoker.isSingleBodyOnly()
+                                && (inBuffer.getLong(0) >>> 16) == 0L) {
+                            int bodyLen = inBuffer.getInt(6);
+                            if (bodyLen >= 0 && bodyLen == inLength - 10) {
+                                Object result = desc.compiledInvoker.invokeSingleBinaryBody(inBuffer, 10, bodyLen);
+                                return writeAnnotatedResult(desc, result, out, offset);
+                            }
+                        }
                         return invokeAnnotatedBinaryFast(desc, out, offset, inBuffer, inLength);
                     }
                 } catch (Throwable failure) {
@@ -1384,7 +1440,7 @@ public class HandlerRegistry {
                     scratch.buf, inLength, inBuffer, scratch.valOff, scratch.valLen, null, scratch.binaryArgs);
             return writeAnnotatedResult(desc, result, out, offset);
         } finally {
-            scratch.release();
+            scratch.releaseUnguarded();
         }
     }
 
@@ -1427,7 +1483,7 @@ public class HandlerRegistry {
         } catch (Throwable failure) {
             return writeError(out, offset, failure);
         } finally {
-            scratch.release();
+            scratch.releaseGuarded();
         }
     }
 
@@ -1610,8 +1666,17 @@ public class HandlerRegistry {
             String queryString,
             String headers
     ) {
+        RequestGuardContext scoped = null;
         try {
-            guard.before(new RequestGuardContext(pathParams, queryString, headers, null));
+            RequestGuardContext ctx;
+            if (guard.acceptsScopedContext()) {
+                scoped = SCOPED_TEXT_GUARD_CONTEXT.get();
+                scoped.resetText(pathParams, queryString, headers, null);
+                ctx = scoped;
+            } else {
+                ctx = new RequestGuardContext(pathParams, queryString, headers, null);
+            }
+            guard.before(ctx);
             Throwable guardFailure = null;
             try {
                 return invokeBufferedDirectCore(
@@ -1624,6 +1689,10 @@ public class HandlerRegistry {
             }
         } catch (Throwable failure) {
             return writeError(out, offset, failure);
+        } finally {
+            if (scoped != null) {
+                scoped.clearText();
+            }
         }
     }
 
@@ -2107,7 +2176,8 @@ public class HandlerRegistry {
                     raw.getNativeId(), raw.nativeStatus(status), encodeEntityHeaders(entity), raw, out, offset);
         }
         return writeResponseEntity(
-                entity, desc.defaultContentTypeHeader, desc.directResponseWriter,
+                entity, desc.defaultContentTypeHeader, desc.customResponseStatus, desc.defaultFramePrefix,
+                desc.directResponseWriter, desc.dslResponseWriter,
                 desc.directWriterExpectedType, desc.directWriterMatchesContainer, out, offset);
     }
 
@@ -2129,7 +2199,7 @@ public class HandlerRegistry {
         if (desc.responseType != Void.class) {
             return writeObjectFrame(
                     desc.customResponseStatus, result, desc.defaultContentTypeHeader,
-                    desc.defaultFramePrefix, desc.directResponseWriter,
+                    desc.defaultFramePrefix, desc.directResponseWriter, desc.dslResponseWriter,
                     desc.directWriterExpectedType, desc.directWriterMatchesContainer, out, offset);
         }
         return writeEmptyResult(desc, out, offset);
@@ -2573,7 +2643,7 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) {
-        return writeResponseEntity(responseEntity, defaultContentTypeHeader, null, null, false, out, offset);
+        return writeResponseEntity(responseEntity, defaultContentTypeHeader, 200, null, null, null, null, false, out, offset);
     }
 
     private int writeResponseEntity(
@@ -2585,7 +2655,7 @@ public class HandlerRegistry {
             int offset
     ) {
         return writeResponseEntity(
-                responseEntity, defaultContentTypeHeader, directWriter, expectedBodyType, false, out, offset);
+                responseEntity, defaultContentTypeHeader, 200, null, directWriter, null, expectedBodyType, false, out, offset);
     }
 
     private int writeResponseEntity(
@@ -2597,12 +2667,30 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) {
+        return writeResponseEntity(
+                responseEntity, defaultContentTypeHeader, 200, null, directWriter, null,
+                expectedBodyType, matchesContainer, out, offset);
+    }
+
+    private int writeResponseEntity(
+            ResponseEntity<?> responseEntity,
+            byte[] defaultContentTypeHeader,
+            int defaultStatus,
+            byte[] defaultFramePrefix,
+            DirectJsonWriter<Object> directWriter,
+            com.dslplatform.json.JsonWriter.WriteObject<Object> dslWriter,
+            Class<?> expectedBodyType,
+            boolean matchesContainer,
+            ByteBuffer out,
+            int offset
+    ) {
         int statusCode = responseEntity.getStatus() != null
                 ? responseEntity.getStatus().getCode()
                 : 200;
         Object body = responseEntity.getBody();
+        boolean hasHeaders = responseEntity.hasHeaders();
         byte[] headerBytes;
-        if (!responseEntity.hasHeaders()) {
+        if (!hasHeaders) {
             headerBytes = body != null && !(body instanceof FileResponse) && !(body instanceof RawResponse)
                     ? (defaultContentTypeHeader != null ? defaultContentTypeHeader : DEFAULT_JSON_CONTENT_TYPE_HEADER)
                     : EMPTY_BYTES;
@@ -2637,19 +2725,22 @@ public class HandlerRegistry {
             return writeJsonBodyProducer(producer, statusCode, headerBytes, descDefaultContentType(defaultContentTypeHeader), out, offset);
         }
 
+        byte[] prefix = (!hasHeaders && statusCode == defaultStatus) ? defaultFramePrefix : null;
         if (directWriter != null && (matchesContainer
                 ? expectedBodyType.isInstance(body)
                 : expectedBodyType == body.getClass())) {
-            return JsonBufferWriter.writeDirectObjectFrame(
-                    directWriter, body, statusCode, headerBytes, out, offset);
+            return prefix != null
+                    ? JsonBufferWriter.writeDirectObjectFrame(directWriter, body, prefix, out, offset)
+                    : JsonBufferWriter.writeDirectObjectFrame(directWriter, body, statusCode, headerBytes, out, offset);
         }
         if (directWriter == null && body instanceof String) {
-            return JsonBufferWriter.writeDirectObjectFrame(
-                    BUILTIN_STRING_WRITER, body, statusCode, headerBytes, out, offset);
+            return prefix != null
+                    ? JsonBufferWriter.writeDirectObjectFrame(BUILTIN_STRING_WRITER, body, prefix, out, offset)
+                    : JsonBufferWriter.writeDirectObjectFrame(BUILTIN_STRING_WRITER, body, statusCode, headerBytes, out, offset);
         }
 
         int bodyOffset = offset + frameAndHeadersSize;
-        int bodyLen = writeResponseBody(body, directWriter, expectedBodyType, matchesContainer, out, bodyOffset);
+        int bodyLen = writeResponseBody(body, directWriter, dslWriter, expectedBodyType, matchesContainer, out, bodyOffset);
         if (bodyLen < 0) {
             return -(frameAndHeadersSize + -bodyLen);
         }
@@ -2678,13 +2769,7 @@ public class HandlerRegistry {
             return writeExceptionHandlerResult(handled, out, offset);
         }
         HttpErrorMapper.MappedError mapped = HttpErrorMapper.map(error);
-        return writeFrameWithBytes(
-                mapped.status(),
-                HttpErrorMapper.contentTypeHeader(),
-                HttpErrorMapper.toJsonBytes(mapped),
-                out,
-                offset
-        );
+        return HttpErrorMapper.writeErrorFrame(mapped, out, offset);
     }
 
     private int writeExceptionHandlerResult(Object result, ByteBuffer out, int offset) {
@@ -2738,7 +2823,7 @@ public class HandlerRegistry {
             ByteBuffer out,
             int offset
     ) {
-        return writeObjectFrame(statusCode, body, headerBytes, null, null, null, false, out, offset);
+        return writeObjectFrame(statusCode, body, headerBytes, null, null, null, null, false, out, offset);
     }
 
     private int writeObjectFrame(
@@ -2747,6 +2832,22 @@ public class HandlerRegistry {
             byte[] headerBytes,
             byte[] preencodedPrefix,
             DirectJsonWriter<Object> directWriter,
+            Class<?> expectedBodyType,
+            boolean matchesContainer,
+            ByteBuffer out,
+            int offset
+    ) {
+        return writeObjectFrame(statusCode, body, headerBytes, preencodedPrefix, directWriter, null,
+                expectedBodyType, matchesContainer, out, offset);
+    }
+
+    private int writeObjectFrame(
+            int statusCode,
+            Object body,
+            byte[] headerBytes,
+            byte[] preencodedPrefix,
+            DirectJsonWriter<Object> directWriter,
+            com.dslplatform.json.JsonWriter.WriteObject<Object> dslWriter,
             Class<?> expectedBodyType,
             boolean matchesContainer,
             ByteBuffer out,
@@ -2770,7 +2871,7 @@ public class HandlerRegistry {
         int bodyLen = 0;
         if (body != null) {
             bodyLen = writeResponseBody(
-                    body, directWriter, expectedBodyType, matchesContainer, out,
+                    body, directWriter, dslWriter, expectedBodyType, matchesContainer, out,
                     offset + RESPONSE_FRAME_HEADER_SIZE + safeHeaderBytes.length);
             if (bodyLen < 0) {
                 return -(RESPONSE_FRAME_HEADER_SIZE + safeHeaderBytes.length + -bodyLen);
@@ -2783,6 +2884,7 @@ public class HandlerRegistry {
     private static int writeResponseBody(
             Object body,
             DirectJsonWriter<Object> directWriter,
+            com.dslplatform.json.JsonWriter.WriteObject<Object> dslWriter,
             Class<?> expectedBodyType,
             boolean matchesContainer,
             ByteBuffer out,
@@ -2791,6 +2893,9 @@ public class HandlerRegistry {
                 ? expectedBodyType.isInstance(body)
                 : expectedBodyType == body.getClass())) {
             return directWriter.writeScoped(body, out, offset);
+        }
+        if (dslWriter != null && expectedBodyType == body.getClass()) {
+            return DslJsonService.writeToBufferWithoutDirectWriter(body, dslWriter, out, offset);
         }
         if (expectedBodyType != null && expectedBodyType != Object.class) {
             return DslJsonService.writeToBufferWithoutDirectWriter(body, out, offset);
@@ -3045,6 +3150,46 @@ public class HandlerRegistry {
         }
         if (entity.usesInlineHeaders()) {
             int count = entity.inlineHeaderCount();
+            int total = 0;
+            boolean allAscii = true;
+            for (int i = 0; i < count; i++) {
+                String k = entity.inlineHeaderName(i);
+                String v = entity.inlineHeaderValue(i);
+                if (k == null || v == null) {
+                    continue;
+                }
+                if ("Content-Type".equalsIgnoreCase(k)) {
+                    v = normalizeTextualContentType(v);
+                }
+                if (!isAscii(k) || !isAscii(v)) {
+                    allAscii = false;
+                    break;
+                }
+                total += k.length() + 2 + v.length() + 1;
+            }
+            if (allAscii) {
+                if (total == 0) {
+                    return EMPTY_BYTES;
+                }
+                byte[] out = new byte[total];
+                int pos = 0;
+                for (int i = 0; i < count; i++) {
+                    String k = entity.inlineHeaderName(i);
+                    String v = entity.inlineHeaderValue(i);
+                    if (k == null || v == null) {
+                        continue;
+                    }
+                    if ("Content-Type".equalsIgnoreCase(k)) {
+                        v = normalizeTextualContentType(v);
+                    }
+                    for (int j = 0; j < k.length(); j++) out[pos++] = (byte) k.charAt(j);
+                    out[pos++] = ':';
+                    out[pos++] = ' ';
+                    for (int j = 0; j < v.length(); j++) out[pos++] = (byte) v.charAt(j);
+                    out[pos++] = '\n';
+                }
+                return out;
+            }
             StringBuilder sb = new StringBuilder(count * 32);
             for (int i = 0; i < count; i++) {
                 String k = entity.inlineHeaderName(i);
@@ -3183,17 +3328,39 @@ public class HandlerRegistry {
         if (contentType == null || contentType.isBlank()) {
             return contentType;
         }
+        if (MediaType.APPLICATION_JSON_UTF8.equals(contentType)
+                || "text/plain; charset=utf-8".equals(contentType)
+                || "text/html; charset=utf-8".equals(contentType)) {
+            return contentType;
+        }
+        if ("application/json".equals(contentType)) {
+            return MediaType.APPLICATION_JSON_UTF8;
+        }
         String value = contentType.trim();
-        String lower = value.toLowerCase(Locale.ROOT);
-        if (lower.contains("charset=")) {
+        if (containsAsciiIgnoreCase(value, "charset=")) {
             return value;
         }
-        if (lower.startsWith("text/")
-                || lower.startsWith("application/json")
-                || lower.contains("+json")) {
+        if (startsWithAsciiIgnoreCase(value, "text/")
+                || startsWithAsciiIgnoreCase(value, "application/json")
+                || containsAsciiIgnoreCase(value, "+json")) {
             return value + "; charset=utf-8";
         }
         return value;
+    }
+
+    private static boolean startsWithAsciiIgnoreCase(String value, String prefix) {
+        return value.length() >= prefix.length() && value.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
+    private static boolean containsAsciiIgnoreCase(String value, String needle) {
+        int n = needle.length();
+        int max = value.length() - n;
+        for (int i = 0; i <= max; i++) {
+            if (value.regionMatches(true, i, needle, 0, n)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // ========================================
@@ -3333,11 +3500,35 @@ public class HandlerRegistry {
             if (body != null && !body.isDirect()) {
                 throw new IllegalStateException("Scoped DTO-decode input must be native direct storage");
             }
-            if (desc.guard != null) {
-                // Defensive fallback before decoding or invoking business code, never after it.
-                byte[] owned = length == 0 ? EMPTY_BYTES : (byte[]) RequestBodyBinding.resolveDirect(
-                        body, length, byte[].class, false, 0);
-                return invokeAsyncFrame(handlerId, owned, pathParams, queryString, headers, requestId, completions);
+            RequestGuard guard = desc.guard;
+            if (guard != null) {
+                if (!guard.acceptsScopedContext() || guard.requiresAllMetadata()) {
+                    // Defensive fallback before decoding or invoking business code, never after it.
+                    byte[] owned = length == 0 ? EMPTY_BYTES : (byte[]) RequestBodyBinding.resolveDirect(
+                            body, length, byte[].class, false, 0);
+                    return invokeAsyncFrame(handlerId, owned, pathParams, queryString, headers, requestId, completions);
+                }
+                RequestGuardContext scoped = SCOPED_TEXT_GUARD_CONTEXT.get();
+                scoped.resetText(pathParams, queryString, headers, null);
+                try {
+                    guard.before(scoped);
+                } finally {
+                    scoped.clearText();
+                }
+                desc.recordInvocation();
+                Object raw;
+                try {
+                    raw = invokeAsyncScopedDtoRaw(desc, body, length, pathParams, queryString, headers);
+                } catch (Throwable failure) {
+                    guard.after(failure);
+                    throw failure;
+                }
+                if (raw instanceof CompletionStage<?> stage) {
+                    raw = guard.afterAsync(stage);
+                } else {
+                    guard.after(null);
+                }
+                return encodeAsyncRawResult(desc, raw, requestId, completions);
             }
             desc.recordInvocation();
             return encodeAsyncRawResult(desc, invokeAsyncScopedDtoRaw(desc, body, length,
@@ -3493,7 +3684,7 @@ public class HandlerRegistry {
             if (result instanceof ResponseEntity<?> entity
                     && entity.getBody() instanceof RawResponse raw
                     && raw.getNativeId() > 0 && raw.encodedHeadersLength() == 0
-                    && entity.readOnlyHeaders().isEmpty()) {
+                    && !entity.hasHeaders()) {
                 return new AsyncResponseFrame(raw.getNativeId(),
                         raw.nativeStatus(entity.getStatus() == null ? 200 : entity.getStatus().getCode()));
             }

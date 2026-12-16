@@ -20,7 +20,6 @@ import com.reactor.rust.metrics.Metrics;
 
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.ServiceLoader;
 import java.util.concurrent.ThreadLocalRandom;
@@ -100,15 +99,16 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
 
     private static final class TracingGuard implements RequestGuard {
         private static final String[] REQUIRED_HEADERS = new String[] {"traceparent"};
-        private static final ThreadLocal<ActiveSlot> ACTIVE = ThreadLocal.withInitial(ActiveSlot::new);
         private final String name;
         private final double sampleRatio;
         private final TraceExporter exporter;
+        private final boolean metricsOnlyExporter;
 
         private TracingGuard(String name, double sampleRatio, TraceExporter exporter) {
             this.name = name;
             this.sampleRatio = sampleRatio;
             this.exporter = exporter;
+            this.metricsOnlyExporter = exporter instanceof MetricsExporter;
         }
 
         @Override
@@ -128,21 +128,30 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
 
         @Override
         public void before(com.reactor.rust.bridge.RequestGuardContext request) {
-            TraceContext parent = W3cTraceparent.parse(request.header("traceparent"));
-            boolean sampled = parent == null
-                    ? ThreadLocalRandom.current().nextDouble() < sampleRatio
-                    : parent.sampled();
-            TraceContext context = new TraceContext(
-                    parent == null ? Hex.traceId() : parent.traceId(),
-                    Hex.spanId(),
-                    sampled);
-            TraceContext.set(context);
-            if (sampled) {
-                ActiveSlot slot = ACTIVE.get();
-                slot.context = context;
-                slot.startedNanos = System.nanoTime();
-                slot.parentSpanId = parent == null ? null : parent.spanId();
+            TraceContext.TraceSlot slot = TraceContext.slot();
+            ThreadLocalRandom random = ThreadLocalRandom.current();
+            if (!W3cTraceparent.parseInto(request.header("traceparent"), slot)) {
+                long hi;
+                long lo;
+                do {
+                    hi = random.nextLong();
+                    lo = random.nextLong();
+                } while ((hi | lo) == 0L);
+                slot.traceHi = hi;
+                slot.traceLo = lo;
+                slot.hasParent = false;
+                slot.parentSpanId = 0L;
+                slot.sampled = sampleRatio > 0.0d && random.nextDouble() < sampleRatio;
             }
+            long span;
+            do {
+                span = random.nextLong();
+            } while (span == 0L);
+            slot.spanId = span;
+            slot.hasRawIds = true;
+            slot.materialized = null;
+            slot.startedNanos = slot.sampled ? System.nanoTime() : 0L;
+            slot.active = true;
         }
 
         @Override
@@ -152,39 +161,47 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
 
         @Override
         public void after(Throwable failure) {
-            ActiveSlot slot = ACTIVE.get();
-            TraceContext context = slot.context;
-            long startedNanos = 0L;
-            String parentSpanId = null;
-            if (context != null) {
-                startedNanos = slot.startedNanos;
-                parentSpanId = slot.parentSpanId;
-                slot.context = null;
-                slot.parentSpanId = null;
+            TraceContext.TraceSlot slot = TraceContext.slotOrNull();
+            if (slot == null || !slot.active) {
+                return;
             }
-            TraceContext.clear();
-            if (context != null && context.sampled()) {
-                export(context, startedNanos, parentSpanId, failure);
+            if (!slot.sampled) {
+                slot.clear();
+                return;
             }
+            long startedNanos = slot.startedNanos;
+            if (metricsOnlyExporter) {
+                slot.clear();
+                Metrics.getInstance().recordTraceHandlerSpan(
+                        Math.max(0L, System.nanoTime() - startedNanos), failure == null);
+                return;
+            }
+            TraceContext context = slot.materialize();
+            String parentSpanId = slot.materializeParentSpanId();
+            slot.clear();
+            export(context, startedNanos, parentSpanId, failure);
         }
 
         @Override
         public <T> java.util.concurrent.CompletionStage<T> afterAsync(
                 java.util.concurrent.CompletionStage<T> stage) {
-            ActiveSlot slot = ACTIVE.get();
-            TraceContext context = slot.context;
-            long startedNanos = 0L;
-            String parentSpanId = null;
-            if (context != null) {
-                startedNanos = slot.startedNanos;
-                parentSpanId = slot.parentSpanId;
-                slot.context = null;
-                slot.parentSpanId = null;
+            TraceContext.TraceSlot slot = TraceContext.slotOrNull();
+            if (slot == null || !slot.active) {
+                return stage;
             }
-            TraceContext.clear();
-            if (context == null || !context.sampled()) return stage;
-            final long start = startedNanos;
-            final String parentId = parentSpanId;
+            if (!slot.sampled) {
+                slot.clear();
+                return stage;
+            }
+            final long start = slot.startedNanos;
+            if (metricsOnlyExporter) {
+                slot.clear();
+                return stage.whenComplete((ignored, failure) -> Metrics.getInstance().recordTraceHandlerSpan(
+                        Math.max(0L, System.nanoTime() - start), unwrap(failure) == null));
+            }
+            final TraceContext context = slot.materialize();
+            final String parentId = slot.materializeParentSpanId();
+            slot.clear();
             return stage.whenComplete((ignored, failure) -> export(context, start, parentId, unwrap(failure)));
         }
 
@@ -207,54 +224,10 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
         }
     }
 
-    private static final class ActiveSlot {
-        TraceContext context;
-        long startedNanos;
-        String parentSpanId;
-    }
-
-    private static final class Hex {
-        private static final byte[] DIGITS = "0123456789abcdef".getBytes(StandardCharsets.US_ASCII);
-        private static final ThreadLocal<byte[]> SCRATCH = ThreadLocal.withInitial(() -> new byte[32]);
-
-        private static String traceId() {
-            ThreadLocalRandom random = ThreadLocalRandom.current();
-            long high;
-            long low;
-            do {
-                high = random.nextLong();
-                low = random.nextLong();
-            } while (high == 0L && low == 0L);
-            byte[] output = SCRATCH.get();
-            write(output, 0, high);
-            write(output, 16, low);
-            return new String(output, 0, 32, StandardCharsets.US_ASCII);
-        }
-
-        private static String spanId() {
-            ThreadLocalRandom random = ThreadLocalRandom.current();
-            long value;
-            do value = random.nextLong(); while (value == 0L);
-            byte[] output = SCRATCH.get();
-            write(output, 0, value);
-            return new String(output, 0, 16, StandardCharsets.US_ASCII);
-        }
-
-        private static void write(byte[] output, int offset, long value) {
-            for (int index = 15; index >= 0; index--) {
-                output[offset + index] = DIGITS[(int) (value & 0xfL)];
-                value >>>= 4;
-            }
-        }
-    }
-
     private static final class MetricsExporter implements TraceExporter {
         @Override
         public void export(TraceSpan span) {
-            Metrics metrics = Metrics.getInstance();
-            metrics.increment("reactor_trace_handler_spans_total");
-            if (!span.success()) metrics.increment("reactor_trace_handler_failures_total");
-            metrics.record("reactor_trace_handler_duration_ms", span.durationNanos() / 1_000_000.0d);
+            Metrics.getInstance().recordTraceHandlerSpan(span.durationNanos(), span.success());
         }
     }
 }

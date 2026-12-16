@@ -27,6 +27,10 @@ final class JwtJson {
         return header(bytes, 0, bytes.length, maxStringChars, true);
     }
 
+    static Header header(byte[] bytes, int offset, int length, int maxStringChars) {
+        return header(bytes, offset, length, maxStringChars, true);
+    }
+
     static String headerAlgorithm(byte[] bytes, int offset, int length, int maxStringChars) {
         return header(bytes, offset, length, maxStringChars, false).algorithm();
     }
@@ -176,11 +180,11 @@ final class JwtJson {
                 maxStringChars, maxRoles, maxClaims);
     }
 
-    private static Claims claims(byte[] jsonBytes, int offset, int length,
-                                 String subjectClaim, byte[] subjectClaimBytes,
-                                 String rolesClaim, byte[] rolesClaimBytes,
-                                 String expectedIssuer, String expectedAudience,
-                                 int maxStringChars, int maxRoles, int maxClaims) {
+    static Claims claims(byte[] jsonBytes, int offset, int length,
+                         String subjectClaim, byte[] subjectClaimBytes,
+                         String rolesClaim, byte[] rolesClaimBytes,
+                         String expectedIssuer, String expectedAudience,
+                         int maxStringChars, int maxRoles, int maxClaims) {
         Cursor cursor = new Cursor(jsonBytes, offset, length, maxStringChars, maxRoles);
         Claims claims = new Claims();
         int count = 0;

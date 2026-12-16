@@ -25,7 +25,9 @@ public class ResponseEntity<T> {
 
     private final T body;
     private final HttpStatus status;
-    private String[] inlineHeaders;
+    private String header0Name;
+    private String header0Value;
+    private String[] extraHeaders; // slots 1..3 (6 refs) allocated lazily only when >1 header
     private int inlineHeaderCount;
     private Map<String, String> headers;
 
@@ -45,7 +47,9 @@ public class ResponseEntity<T> {
     private ResponseEntity(
             T body,
             HttpStatus status,
-            String[] inlineHeaders,
+            String header0Name,
+            String header0Value,
+            String[] extraHeaders,
             int inlineHeaderCount,
             Map<String, String> headers
     ) {
@@ -53,8 +57,10 @@ public class ResponseEntity<T> {
         this.status = status;
         if (headers != null && !headers.isEmpty()) {
             this.headers = new LinkedHashMap<>(headers);
-        } else if (inlineHeaderCount > 0 && inlineHeaders != null) {
-            this.inlineHeaders = inlineHeaders.clone();
+        } else if (inlineHeaderCount > 0) {
+            this.header0Name = header0Name;
+            this.header0Value = header0Value;
+            this.extraHeaders = extraHeaders != null ? extraHeaders.clone() : null;
             this.inlineHeaderCount = inlineHeaderCount;
         }
     }
@@ -103,20 +109,24 @@ public class ResponseEntity<T> {
     }
 
     public final String inlineHeaderName(int index) {
-        return inlineHeaders[index << 1];
+        return index == 0 ? header0Name : extraHeaders[(index - 1) << 1];
     }
 
     public final String inlineHeaderValue(int index) {
-        return inlineHeaders[(index << 1) + 1];
+        return index == 0 ? header0Value : extraHeaders[((index - 1) << 1) + 1];
     }
 
     private Map<String, String> materializeHeaders(int initialCapacity) {
         Map<String, String> map = new LinkedHashMap<>(initialCapacity);
-        if (inlineHeaderCount > 0 && inlineHeaders != null) {
-            for (int i = 0; i < inlineHeaderCount; i++) {
-                map.put(inlineHeaders[i << 1], inlineHeaders[(i << 1) + 1]);
+        if (inlineHeaderCount > 0) {
+            map.put(header0Name, header0Value);
+            for (int i = 1; i < inlineHeaderCount; i++) {
+                int pos = (i - 1) << 1;
+                map.put(extraHeaders[pos], extraHeaders[pos + 1]);
             }
-            inlineHeaders = null;
+            header0Name = null;
+            header0Value = null;
+            extraHeaders = null;
             inlineHeaderCount = 0;
         }
         this.headers = map;
@@ -128,24 +138,31 @@ public class ResponseEntity<T> {
             this.headers.put(name, value);
             return this;
         }
-        if (inlineHeaders == null) {
-            inlineHeaders = new String[MAX_INLINE_HEADERS << 1];
-            inlineHeaders[0] = name;
-            inlineHeaders[1] = value;
-            inlineHeaderCount = 1;
+        if (inlineHeaderCount == 0) {
+            this.header0Name = name;
+            this.header0Value = value;
+            this.inlineHeaderCount = 1;
             return this;
         }
-        for (int i = 0; i < inlineHeaderCount; i++) {
-            String existing = inlineHeaders[i << 1];
+        if (header0Name == null ? name == null : header0Name.equals(name)) {
+            this.header0Value = value;
+            return this;
+        }
+        for (int i = 1; i < inlineHeaderCount; i++) {
+            int pos = (i - 1) << 1;
+            String existing = extraHeaders[pos];
             if (existing == null ? name == null : existing.equals(name)) {
-                inlineHeaders[(i << 1) + 1] = value;
+                extraHeaders[pos + 1] = value;
                 return this;
             }
         }
         if (inlineHeaderCount < MAX_INLINE_HEADERS) {
-            int pos = inlineHeaderCount << 1;
-            inlineHeaders[pos] = name;
-            inlineHeaders[pos + 1] = value;
+            if (extraHeaders == null) {
+                extraHeaders = new String[(MAX_INLINE_HEADERS - 1) << 1];
+            }
+            int pos = (inlineHeaderCount - 1) << 1;
+            extraHeaders[pos] = name;
+            extraHeaders[pos + 1] = value;
             inlineHeaderCount++;
             return this;
         }
@@ -191,7 +208,7 @@ public class ResponseEntity<T> {
      * Set the body of this response and return a new ResponseEntity.
      */
     public <B> ResponseEntity<B> body(B body) {
-        return new ResponseEntity<>(body, this.status, this.inlineHeaders, this.inlineHeaderCount, this.headers);
+        return new ResponseEntity<>(body, this.status, this.header0Name, this.header0Value, this.extraHeaders, this.inlineHeaderCount, this.headers);
     }
 
     public static <T> ResponseEntity<T> status(HttpStatus status, T body) {
@@ -218,7 +235,7 @@ public class ResponseEntity<T> {
         if (usesInlineHeaders()) {
             StringBuilder sb = new StringBuilder(inlineHeaderCount * 32);
             for (int i = 0; i < inlineHeaderCount; i++) {
-                sb.append(inlineHeaders[i << 1]).append(": ").append(inlineHeaders[(i << 1) + 1]).append("\n");
+                sb.append(inlineHeaderName(i)).append(": ").append(inlineHeaderValue(i)).append("\n");
             }
             return sb.toString();
         }
