@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.LockSupport;
@@ -40,6 +41,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private final int threads = explicitSetting("threads", 1, 1, 16);
     private final int completionThreads = setting("native.completion-threads", 1, 1, 8);
     private final int maxInflight = explicitSetting("max-inflight", 8, 1, 4096);
+    private final int maxInflightMask = (maxInflight & (maxInflight - 1)) == 0 ? (maxInflight - 1) : -1;
     private final int maxConnections = setting("native.max-connections", 4, 1, 1024);
     private final int maxOrigins = setting("native.max-origins", 8, 1, 256);
     private final int maxIdle = setting("native.max-idle-per-origin", 1, 1, 32);
@@ -218,7 +220,8 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     }
 
     private void install(Call<?, ?> call) {
-        int start = Math.floorMod(cursor.getAndIncrement(), maxInflight);
+        int next = cursor.getAndIncrement();
+        int start = maxInflightMask >= 0 ? (next & maxInflightMask) : Math.floorMod(next, maxInflight);
         call.slot = start;
         if (!slots.compareAndSet(start, null, call)) installContended(call, start);
     }
@@ -289,14 +292,34 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         if (uri.length() > maxHeaderBytes) {
             throw new HttpClientException("Outbound URI exceeds native header byte limit", 413);
         }
-        String[] headers = contentType == null && "application/json".equals(accept)
-                && (suppliedHeaders == null || suppliedHeaders.isEmpty()) && providers.isEmpty()
-                ? DEFAULT_JSON_HEADERS : prepareHeaders(accept, contentType, suppliedHeaders, providers);
+        boolean noActiveProviders = !hasActiveProvider(providers);
+        String[] headers;
+        if ((suppliedHeaders == null || suppliedHeaders.isEmpty()) && noActiveProviders && "application/json".equals(accept)) {
+            if (contentType == null) {
+                headers = DEFAULT_JSON_HEADERS;
+            } else if ("application/json; charset=utf-8".equals(contentType)) {
+                headers = DEFAULT_JSON_POST_HEADERS;
+            } else {
+                headers = prepareHeaders(accept, contentType, suppliedHeaders, providers);
+            }
+        } else {
+            headers = prepareHeaders(accept, contentType, suppliedHeaders, providers);
+        }
         return new RequestMetadata(method, uri, headers, timeoutMs, path);
     }
 
-    // One validated constant header fits every allowed count/byte limit. JNI only reads it.
+    private static boolean hasActiveProvider(List<OutboundHeaderProvider> providers) {
+        for (int i = 0; i < providers.size(); i++) {
+            if (providers.get(i).isActive()) return true;
+        }
+        return false;
+    }
+
+    // Validated constant header arrays fit every allowed count/byte limit. JNI only reads them.
     private static final String[] DEFAULT_JSON_HEADERS = {"Accept", "application/json"};
+    private static final String[] DEFAULT_JSON_POST_HEADERS = {
+            "Accept", "application/json", "Content-Type", "application/json; charset=utf-8"
+    };
 
     private String[] prepareHeaders(String accept, String contentType, List<String> suppliedHeaders,
             List<OutboundHeaderProvider> providers) {
@@ -389,7 +412,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             throw new IllegalStateException("Native outbound generation space exhausted; restart runtime");
         }
         long id = (generation << SLOT_BITS) | call.slot;
-        call.activeId.set(id);
+        call.setActiveId(id);
         try {
             metric("reactor_http_client_requests_total");
             RequestMetadata metadata = call.metadata;
@@ -403,7 +426,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             // Cancellation before native registration is harmless: recheck after registration.
             if (closed() || call.cancelled()) NativeOutboundHttp.cancel(handle, id);
         } catch (RuntimeException | Error failure) {
-            call.activeId.compareAndSet(id, 0);
+            call.compareAndSetActiveId(id, 0);
             if (failure instanceof NativeHttpAdmissionException) metric("reactor_http_client_rejected_total");
             throw failure;
         }
@@ -481,7 +504,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (slot >= slots.length()) throw new IllegalStateException("Invalid native completion slot");
             Call<?, ?> call = slots.get(slot);
             // A late generation can never complete or cancel the next occupant of a slot.
-            if (call == null || !call.activeId.compareAndSet(id, 0)) return;
+            if (call == null || !call.compareAndSetActiveId(id, 0)) return;
             try {
                 handedOff = true;
                 call.accept(bytes, body, nativeId);
@@ -526,9 +549,15 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         int retries;
         int attempt;
         long backoff;
-        final AtomicLong activeId = new AtomicLong();
+        @SuppressWarnings("rawtypes")
+        private static final AtomicLongFieldUpdater<Call> ACTIVE_ID =
+                AtomicLongFieldUpdater.newUpdater(Call.class, "activeId");
+        volatile long activeId;
         int slot = -1;
         volatile boolean prepared;
+
+        final void setActiveId(long id) { ACTIVE_ID.set(this, id); }
+        final boolean compareAndSetActiveId(long expected, long next) { return ACTIVE_ID.compareAndSet(this, expected, next); }
 
         Call(ReactorHttpClientRuntime.ResponseDecoder<T> decoder, boolean exposeErrors, ResultProjection<T, R> projection) {
             this(decoder, exposeErrors, projection, true);
@@ -565,7 +594,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
 
         boolean cancel() {
             mark(CALL_CANCELLED);
-            long id = activeId.get();
+            long id = activeId;
             if (id != 0) NativeOutboundHttp.cancel(handle, id);
             return true;
         }

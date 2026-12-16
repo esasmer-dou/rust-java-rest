@@ -5,7 +5,6 @@ import com.reactor.rust.logging.FrameworkLogger;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Predicate;
 
 /**
@@ -35,8 +34,8 @@ public final class WebSocketBroadcaster {
      * @param roomName The room name
      */
     public void joinRoom(long sessionId, String roomName) {
-        rooms.computeIfAbsent(roomName, k -> new CopyOnWriteArraySet<>()).add(sessionId);
-        sessionRooms.computeIfAbsent(sessionId, k -> new CopyOnWriteArraySet<>()).add(roomName);
+        rooms.computeIfAbsent(roomName, k -> ConcurrentHashMap.newKeySet()).add(sessionId);
+        sessionRooms.computeIfAbsent(sessionId, k -> ConcurrentHashMap.newKeySet()).add(roomName);
     }
 
     /**
@@ -157,16 +156,13 @@ public final class WebSocketBroadcaster {
         int count = 0;
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
 
-        for (Long sessionId : registry.getSessionIds()) {
-            if (sessionId != excludeSessionId) {
-                WebSocketSession session = registry.getSession(sessionId);
-                if (session != null && session.isOpen()) {
-                    try {
-                        session.sendText(message);
-                        count++;
-                    } catch (Exception e) {
-                        debugError("[WebSocketBroadcaster] Error sending to session " + sessionId + ": " + e.getMessage());
-                    }
+        for (WebSocketSession session : registry.activeSessions()) {
+            if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
+                try {
+                    session.sendText(message);
+                    count++;
+                } catch (Exception e) {
+                    debugError("[WebSocketBroadcaster] Error sending to session " + session.getId() + ": " + e.getMessage());
                 }
             }
         }
@@ -251,16 +247,13 @@ public final class WebSocketBroadcaster {
         int count = 0;
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
 
-        for (Long sessionId : registry.getSessionIds()) {
-            if (sessionId != excludeSessionId) {
-                WebSocketSession session = registry.getSession(sessionId);
-                if (session != null && session.isOpen()) {
-                    try {
-                        session.sendBinary(data);
-                        count++;
-                    } catch (Exception e) {
-                        debugError("[WebSocketBroadcaster] Error sending to session " + sessionId + ": " + e.getMessage());
-                    }
+        for (WebSocketSession session : registry.activeSessions()) {
+            if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
+                try {
+                    session.sendBinary(data);
+                    count++;
+                } catch (Exception e) {
+                    debugError("[WebSocketBroadcaster] Error sending to session " + session.getId() + ": " + e.getMessage());
                 }
             }
         }
@@ -322,7 +315,7 @@ public final class WebSocketBroadcaster {
         int count = 0;
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
 
-        for (WebSocketSession session : registry.getAllSessions().values()) {
+        for (WebSocketSession session : registry.activeSessions()) {
             if (session != null && session.isOpen() && filter.test(session)) {
                 try {
                     session.sendText(message);

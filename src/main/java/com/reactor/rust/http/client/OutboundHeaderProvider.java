@@ -6,4 +6,9 @@ import java.util.function.BiConsumer;
 @FunctionalInterface
 public interface OutboundHeaderProvider {
     void contribute(BiConsumer<String, String> headers);
+
+    /** Returns false when no active context headers need to be contributed on the current thread. */
+    default boolean isActive() {
+        return true;
+    }
 }

@@ -19,7 +19,8 @@ public class WebSocketSession {
     private final String path;
     private final Map<String, String> pathParams;
     private final Map<String, String> queryParams;
-    private final Map<String, Object> attributes;
+    private volatile ConcurrentHashMap<String, Object> attributes;
+    final WebSocketRegistry.WebSocketHandlerInfo handler;
     private volatile boolean open = true;
 
     public WebSocketSession(String path) {
@@ -27,22 +28,31 @@ public class WebSocketSession {
     }
 
     public WebSocketSession(String path, Map<String, String> pathParams, Map<String, String> queryParams) {
-        this.id = ID_GENERATOR.incrementAndGet();
-        this.path = path;
-        this.pathParams = new ConcurrentHashMap<>(pathParams);
-        this.queryParams = new ConcurrentHashMap<>(queryParams);
-        this.attributes = new ConcurrentHashMap<>();
+        this(ID_GENERATOR.incrementAndGet(), path, pathParams, queryParams, null);
     }
 
     /**
      * Constructor with explicit session ID (used by Rust JNI callbacks).
      */
     public WebSocketSession(long sessionId, String path, Map<String, String> pathParams, Map<String, String> queryParams) {
+        this(sessionId, path, pathParams, queryParams, null);
+    }
+
+    WebSocketSession(
+            long sessionId,
+            String path,
+            Map<String, String> pathParams,
+            Map<String, String> queryParams,
+            WebSocketRegistry.WebSocketHandlerInfo handler) {
         this.id = sessionId;
         this.path = path;
-        this.pathParams = new ConcurrentHashMap<>(pathParams);
-        this.queryParams = new ConcurrentHashMap<>(queryParams);
-        this.attributes = new ConcurrentHashMap<>();
+        this.pathParams = (pathParams == null || pathParams.isEmpty())
+                ? Map.of()
+                : new ConcurrentHashMap<>(pathParams);
+        this.queryParams = (queryParams == null || queryParams.isEmpty())
+                ? Map.of()
+                : new ConcurrentHashMap<>(queryParams);
+        this.handler = handler;
     }
 
     /**
@@ -77,7 +87,18 @@ public class WebSocketSession {
      * Get session attributes (can store custom data).
      */
     public Map<String, Object> getAttributes() {
-        return attributes;
+        ConcurrentHashMap<String, Object> current = attributes;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            current = attributes;
+            if (current == null) {
+                current = new ConcurrentHashMap<>();
+                attributes = current;
+            }
+            return current;
+        }
     }
 
     /**
@@ -122,6 +143,9 @@ public class WebSocketSession {
         int status;
         if (buffer.isDirect()) {
             status = NativeBridge.sendWebSocketBinaryBuffer(id, buffer, position, length);
+            buffer.position(buffer.limit());
+        } else if (buffer.hasArray() && buffer.arrayOffset() + position == 0) {
+            status = NativeBridge.sendWebSocketBinary(id, buffer.array(), length);
             buffer.position(buffer.limit());
         } else {
             byte[] data = new byte[length];
