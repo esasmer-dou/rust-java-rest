@@ -13,6 +13,8 @@ public final class RequestGuardContext {
     // Optional scoped binary-envelope backing (cleared before the request returns).
     private byte[] binaryEnvelope;
     private int binaryLimit;
+    private java.nio.ByteBuffer binaryBuffer;
+    private int binaryFullLength;
     private int headerOffset = -1;
     private int headerCount;
     private int bodyOffset = -1;
@@ -35,8 +37,14 @@ public final class RequestGuardContext {
     }
 
     void resetBinary(byte[] envelope, int limit) {
+        resetBinary(envelope, limit, null, limit);
+    }
+
+    void resetBinary(byte[] envelope, int metaLimit, java.nio.ByteBuffer inBuffer, int fullLength) {
         this.binaryEnvelope = envelope;
-        this.binaryLimit = limit;
+        this.binaryLimit = metaLimit;
+        this.binaryBuffer = inBuffer;
+        this.binaryFullLength = fullLength;
         this.headerOffset = -1;
         this.headerCount = 0;
         this.bodyOffset = -1;
@@ -50,6 +58,8 @@ public final class RequestGuardContext {
     void clearBinary() {
         this.binaryEnvelope = null;
         this.binaryLimit = 0;
+        this.binaryBuffer = null;
+        this.binaryFullLength = 0;
         this.headerOffset = -1;
         this.headerCount = 0;
         this.bodyOffset = -1;
@@ -81,6 +91,10 @@ public final class RequestGuardContext {
             }
             if (bodyLength <= 0) {
                 body = new byte[0];
+            } else if (binaryBuffer != null) {
+                byte[] copy = new byte[bodyLength];
+                binaryBuffer.get(bodyOffset, copy, 0, bodyLength);
+                body = copy;
             } else {
                 body = Arrays.copyOfRange(binaryEnvelope, bodyOffset, bodyOffset + bodyLength);
             }
@@ -185,7 +199,8 @@ public final class RequestGuardContext {
             headerCount = hCount;
             cursor = skipPairs(buf, cursor, limit, hCount);
         }
-        if (cursor < 0 || bLen < 0 || limit - cursor < bLen) {
+        int fullLimit = binaryBuffer != null ? binaryFullLength : limit;
+        if (cursor < 0 || bLen < 0 || fullLimit - cursor < bLen) {
             bodyOffset = 0;
             bodyLength = 0;
         } else {

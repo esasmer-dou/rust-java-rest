@@ -131,7 +131,7 @@ final class AsyncResponseCompletions<T> {
     }
 
     <C, R> void observeMapped(long requestId, CompletionStage<R> source, C context,
-            ContextEncoder<C, R, T> encoder) {
+            ContextEncoder<C, ? super R, T> encoder) {
         Objects.requireNonNull(source, "source");
         Objects.requireNonNull(encoder, "encoder");
         if (observeReadyMappedContext(requestId, source, context, encoder)) return;
@@ -150,7 +150,7 @@ final class AsyncResponseCompletions<T> {
 
     @SuppressWarnings("unchecked")
     private <C, R> boolean observeReadyMappedContext(long requestId, CompletionStage<R> source, C context,
-            ContextEncoder<C, R, T> encoder) {
+            ContextEncoder<C, ? super R, T> encoder) {
         if (source.getClass() != CompletableFuture.class) return false;
         if (((CompletableFuture<?>) source).isCompletedExceptionally()) return false;
         Object result;
@@ -169,7 +169,7 @@ final class AsyncResponseCompletions<T> {
     }
 
     private <C, R> void completeMappedContext(long requestId, R result, Throwable error, C context,
-            ContextEncoder<C, R, T> encoder) {
+            ContextEncoder<C, ? super R, T> encoder) {
         T frame;
         try {
             frame = encoder.apply(context, result, error);
@@ -184,11 +184,11 @@ final class AsyncResponseCompletions<T> {
         private final AsyncResponseCompletions<T> owner;
         private final long requestId;
         private final C context;
-        private final ContextEncoder<C, R, T> encoder;
+        private final ContextEncoder<C, ? super R, T> encoder;
         private final boolean swallowSinkFailure;
 
         private ContextObserver(AsyncResponseCompletions<T> owner, long requestId, C context,
-                ContextEncoder<C, R, T> encoder, boolean swallowSinkFailure) {
+                ContextEncoder<C, ? super R, T> encoder, boolean swallowSinkFailure) {
             this.owner = owner;
             this.requestId = requestId;
             this.context = context;
