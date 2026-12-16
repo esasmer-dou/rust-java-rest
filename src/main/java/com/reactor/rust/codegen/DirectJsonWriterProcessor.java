@@ -241,19 +241,31 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 writer.write("    @Override\n");
                 writer.write("    public int writeFramed(" + record.getQualifiedName()
                         + " value, com.reactor.rust.json.JsonBufferWriter json, java.nio.ByteBuffer out, int offset) {\n");
-                writer.write("        return writeInto(value, json);\n");
+                writer.write("        writeElement(value, json);\n");
+                writer.write("        return json.result();\n");
                 writer.write("    }\n\n");
-                writer.write("    private static int writeInto(" + record.getQualifiedName()
+                writer.write("    @Override\n");
+                writer.write("    public boolean supportsElementWrite() {\n");
+                writer.write("        return true;\n");
+                writer.write("    }\n\n");
+                writer.write("    @Override\n");
+                writer.write("    public void writeElement(" + record.getQualifiedName()
                         + " value, com.reactor.rust.json.JsonBufferWriter json) {\n");
                 writer.write("        if (value == null) {\n");
-                writer.write("            return json.nullValue().result();\n");
+                writer.write("            json.nullValue();\n");
+                writer.write("            return;\n");
                 writer.write("        }\n");
                 if (swarEnabled || components.isEmpty()) {
                     writer.write("        json.beginObject();\n");
                 }
                 int[] sequence = {0};
                 writeComponents(writer, components, "value", "        ", sequence, fieldTable);
-                writer.write("        return json.endObject().result();\n");
+                writer.write("        json.endObject();\n");
+                writer.write("    }\n\n");
+                writer.write("    private static int writeInto(" + record.getQualifiedName()
+                        + " value, com.reactor.rust.json.JsonBufferWriter json) {\n");
+                writer.write("        INSTANCE.writeElement(value, json);\n");
+                writer.write("        return json.result();\n");
                 writer.write("    }\n");
                 writer.write("}\n");
             }
@@ -338,6 +350,10 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (name.equals("java.util.Optional")) {
             ValueModel elementValue = genericValue(type, visiting, explicit);
             return elementValue == null ? null : ValueModel.container(ValueKind.OPTIONAL, elementValue);
+        }
+        if (name.equals("java.util.List") || name.equals("java.util.ArrayList")) {
+            ValueModel elementValue = genericValue(type, visiting, explicit);
+            return elementValue == null ? null : ValueModel.container(ValueKind.LIST, elementValue);
         }
         if (isIterable(type)) {
             ValueModel elementValue = genericValue(type, visiting, explicit);
@@ -437,7 +453,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             case BOXED_DOUBLE -> writeNullableNumber(writer, expression, indent, "doubleValue", sequence);
             case BOXED_BOOLEAN -> writeNullableBoolean(writer, expression, indent, sequence);
             case RECORD -> writeRecord(writer, model, expression, indent, sequence, fieldTable);
-            case ARRAY, ITERABLE -> writeArrayLike(writer, model, expression, indent, sequence, fieldTable);
+            case ARRAY, LIST, ITERABLE -> writeArrayLike(writer, model, expression, indent, sequence, fieldTable);
             case OPTIONAL -> writeOptional(writer, model, expression, indent, sequence, fieldTable);
         }
     }
@@ -470,19 +486,45 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             int[] sequence,
             FieldTable fieldTable) throws IOException {
         String local = "values_" + sequence[0]++;
-        String first = "first_" + sequence[0]++;
-        String item = "item_" + sequence[0]++;
         writer.write(indent + "var " + local + " = " + expression + ";\n");
         writer.write(indent + "if (" + local + " == null) {\n");
         writer.write(indent + "    json.nullValue();\n");
         writer.write(indent + "} else {\n");
         writer.write(indent + "    json.beginArray();\n");
-        writer.write(indent + "    boolean " + first + " = true;\n");
-        writer.write(indent + "    for (var " + item + " : " + local + ") {\n");
-        writer.write(indent + "        if (!" + first + ") json.comma();\n");
-        writer.write(indent + "        " + first + " = false;\n");
-        writeValue(writer, model.element(), item, indent + "        ", sequence, fieldTable);
-        writer.write(indent + "    }\n");
+        if (model.kind() == ValueKind.ARRAY) {
+            String idx = "idx_" + sequence[0]++;
+            writer.write(indent + "    for (int " + idx + " = 0; " + idx + " < " + local + ".length; " + idx + "++) {\n");
+            writer.write(indent + "        if (" + idx + " > 0) json.comma();\n");
+            writeValue(writer, model.element(), local + "[" + idx + "]", indent + "        ", sequence, fieldTable);
+            writer.write(indent + "    }\n");
+        } else if (model.kind() == ValueKind.LIST) {
+            String idx = "idx_" + sequence[0]++;
+            String len = "len_" + sequence[0]++;
+            String first = "first_" + sequence[0]++;
+            String item = "item_" + sequence[0]++;
+            writer.write(indent + "    if (" + local + " instanceof java.util.RandomAccess) {\n");
+            writer.write(indent + "        for (int " + idx + " = 0, " + len + " = " + local + ".size(); " + idx + " < " + len + "; " + idx + "++) {\n");
+            writer.write(indent + "            if (" + idx + " > 0) json.comma();\n");
+            writeValue(writer, model.element(), local + ".get(" + idx + ")", indent + "            ", sequence, fieldTable);
+            writer.write(indent + "        }\n");
+            writer.write(indent + "    } else {\n");
+            writer.write(indent + "        boolean " + first + " = true;\n");
+            writer.write(indent + "        for (var " + item + " : " + local + ") {\n");
+            writer.write(indent + "            if (!" + first + ") json.comma();\n");
+            writer.write(indent + "            " + first + " = false;\n");
+            writeValue(writer, model.element(), item, indent + "            ", sequence, fieldTable);
+            writer.write(indent + "        }\n");
+            writer.write(indent + "    }\n");
+        } else {
+            String first = "first_" + sequence[0]++;
+            String item = "item_" + sequence[0]++;
+            writer.write(indent + "    boolean " + first + " = true;\n");
+            writer.write(indent + "    for (var " + item + " : " + local + ") {\n");
+            writer.write(indent + "        if (!" + first + ") json.comma();\n");
+            writer.write(indent + "        " + first + " = false;\n");
+            writeValue(writer, model.element(), item, indent + "        ", sequence, fieldTable);
+            writer.write(indent + "    }\n");
+        }
         writer.write(indent + "    json.endArray();\n");
         writer.write(indent + "}\n");
     }
@@ -666,6 +708,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         CHARACTER,
         RECORD,
         ARRAY,
+        LIST,
         ITERABLE,
         OPTIONAL
     }

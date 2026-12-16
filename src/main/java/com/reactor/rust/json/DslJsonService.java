@@ -133,6 +133,12 @@ public final class DslJsonService {
         return serviceLoaderSkippedConfigurations;
     }
 
+    /** Resolves a cached DSL-JSON reader once at route startup for pre-bound @RequestBody slots. */
+    @SuppressWarnings("unchecked")
+    public static <T> JsonReader.ReadObject<T> findReader(Class<T> clazz) {
+        return clazz == null ? null : (JsonReader.ReadObject<T>) READER_BY_CLASS.get(clazz);
+    }
+
     /** Resolves an exact generated writer once for startup-compiled response plans. */
     public static <T> DirectJsonWriter<T> findDirectWriter(Class<T> type) {
         return DIRECT_WRITER_ENABLED ? DirectJsonWriterRegistry.findWriter(type) : null;
@@ -332,15 +338,73 @@ public final class DslJsonService {
         }
     }
 
+    private static final int PUBLIC_PARSE_SCRATCH_MAX_BYTES = 4096;
+    private static final int DIRECT_PARSE_SCRATCH_MAX_BYTES = 64 * 1024;
+
     /**
      * Deserialize directly from a ByteBuffer-backed stream.
-     * Eligible scoped DTO decoders avoid the JNI byte[] copy; DSL-JSON still refills its reader buffer.
+     * For small payloads with a cached reader, performs a single bulk copy into a reusable
+     * thread-local scratch array without allocating a stream wrapper.
      */
     public static <T> T parse(ByteBuffer buffer, int length, Class<T> clazz) {
+        return parseInternal(buffer, 0, length, clazz, null, PUBLIC_PARSE_SCRATCH_MAX_BYTES);
+    }
+
+    /** Deserializes a slice of {@code buffer} starting at {@code offset} with length {@code length}. */
+    public static <T> T parse(ByteBuffer buffer, int offset, int length, Class<T> clazz) {
+        return parseInternal(buffer, offset, length, clazz, null, DIRECT_PARSE_SCRATCH_MAX_BYTES);
+    }
+
+    /** Deserializes a ByteBuffer slice using a pre-bound reader when available. */
+    public static <T> T parse(
+            ByteBuffer buffer,
+            int offset,
+            int length,
+            Class<T> clazz,
+            JsonReader.ReadObject<?> preboundReader) {
+        return parseInternal(buffer, offset, length, clazz, preboundReader, DIRECT_PARSE_SCRATCH_MAX_BYTES);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T parseInternal(
+            ByteBuffer buffer,
+            int offset,
+            int length,
+            Class<T> clazz,
+            JsonReader.ReadObject<?> preboundReader,
+            int scratchLimit) {
         if (buffer == null || length <= 0) return null;
+        int safeLen = Math.min(length, Math.max(0, buffer.capacity() - offset));
+        if (safeLen > 0 && safeLen <= scratchLimit) {
+            JsonReader.ReadObject<T> readObject = preboundReader != null
+                    ? (JsonReader.ReadObject<T>) preboundReader
+                    : cachedReader(clazz);
+            if (readObject != null) {
+                ThreadJsonState state = THREAD_STATE.get();
+                byte[] scratch = state.parseScratch(safeLen);
+                int end = offset + safeLen;
+                ByteBuffer view = end > buffer.limit() ? buffer.duplicate().limit(end) : buffer;
+                view.get(offset, scratch, 0, safeLen);
+                JsonReader<Object> reader = state.byteArrayReader();
+                try {
+                    reader.process(scratch, safeLen);
+                    reader.getNextToken();
+                    if (reader.wasNull()) return null;
+                    return readObject.read(reader);
+                } catch (ConfigurationException e) {
+                    throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
+                } catch (IOException e) {
+                    throw new BadRequestException("Malformed JSON request body", e);
+                } catch (Exception e) {
+                    throw new RuntimeException("Failed to parse JSON: " + e.getMessage(), e);
+                } finally {
+                    reader.process(EMPTY_BYTES, 0);
+                }
+            }
+        }
         ByteBufferInputStream input = null;
         try {
-            input = new ByteBufferInputStream(buffer, Math.min(length, buffer.capacity()));
+            input = new ByteBufferInputStream(buffer, offset, safeLen);
             return DSL_JSON.deserialize(clazz, input);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
@@ -354,10 +418,57 @@ public final class DslJsonService {
         }
     }
 
+    /** Parses JSON from a byte[] using a pre-bound reader when available. */
+    @SuppressWarnings("unchecked")
+    public static <T> T parseBytesWithReader(
+            byte[] bytes,
+            int length,
+            Class<T> clazz,
+            JsonReader.ReadObject<?> preboundReader) {
+        if (bytes == null || length <= 0) return null;
+        if (length > bytes.length) {
+            throw new IllegalArgumentException("JSON byte length exceeds buffer length");
+        }
+        JsonReader.ReadObject<T> readObject = preboundReader != null
+                ? (JsonReader.ReadObject<T>) preboundReader
+                : cachedReader(clazz);
+        if (readObject == null) {
+            return parseBytes(bytes, length, clazz);
+        }
+        try {
+            JsonReader<Object> reader = THREAD_STATE.get().byteArrayReader();
+            try {
+                reader.process(bytes, length);
+                reader.getNextToken();
+                if (reader.wasNull()) return null;
+                return readObject.read(reader);
+            } finally {
+                reader.process(EMPTY_BYTES, 0);
+            }
+        } catch (ConfigurationException e) {
+            throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
+        } catch (IOException e) {
+            throw new BadRequestException("Malformed JSON request body", e);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to parse JSON: " + e.getMessage(), e);
+        }
+    }
+
     private static final class ThreadJsonState {
         private JsonWriter writer;
         // Dedicated byte[]-only reader (zero stream refill buffer retained).
         private JsonReader<Object> byteArrayReader;
+        private byte[] parseScratch;
+
+        private byte[] parseScratch(int minLength) {
+            byte[] buf = parseScratch;
+            if (buf == null || buf.length < minLength) {
+                int cap = Math.max(4096, Integer.highestOneBit(minLength - 1) << 1);
+                buf = new byte[Math.min(cap, DIRECT_PARSE_SCRATCH_MAX_BYTES)];
+                parseScratch = buf;
+            }
+            return buf;
+        }
 
         private JsonWriter writer() {
             JsonWriter current = writer;
@@ -386,19 +497,25 @@ public final class DslJsonService {
 
     private static final class ByteBufferInputStream extends InputStream {
         private ByteBuffer buffer;
-        private final int length;
+        private final int endOffset;
         private int position;
 
         private ByteBufferInputStream(ByteBuffer buffer, int length) {
+            this(buffer, 0, Math.min(Math.max(0, length), buffer.capacity()));
+        }
+
+        private ByteBufferInputStream(ByteBuffer buffer, int offset, int length) {
+            int end = offset + length;
             // Absolute reads preserve caller state; only limit expansion needs a private view.
-            this.buffer = length > buffer.limit() ? buffer.duplicate().limit(length) : buffer;
-            this.length = length;
+            this.buffer = end > buffer.limit() ? buffer.duplicate().limit(end) : buffer;
+            this.position = offset;
+            this.endOffset = end;
         }
 
         @Override
         public int read() throws IOException {
             if (buffer == null) throw new IOException("Request decode scope is closed");
-            if (position >= length) {
+            if (position >= endOffset) {
                 return -1;
             }
             int value = buffer.get(position) & 0xFF;
@@ -411,10 +528,10 @@ public final class DslJsonService {
             if (buffer == null) throw new IOException("Request decode scope is closed");
             Objects.checkFromIndexSize(off, len, bytes.length);
             if (len == 0) return 0;
-            if (position >= length) {
+            if (position >= endOffset) {
                 return -1;
             }
-            int toRead = Math.min(len, length - position);
+            int toRead = Math.min(len, endOffset - position);
             buffer.get(position, bytes, off, toRead);
             position += toRead;
             return toRead;

@@ -21,6 +21,19 @@ public interface DirectJsonWriter<T> {
         return write(value, out, offset);
     }
 
+    /**
+     * Writes this element into an already-open {@link JsonBufferWriter} (for example inside a
+     * container array) without resetting or finalizing the writer.
+     */
+    default void writeElement(T value, JsonBufferWriter json) {
+        throw new UnsupportedOperationException("DirectJsonWriter does not support writeElement");
+    }
+
+    /** Returns true when {@link #writeElement(Object, JsonBufferWriter)} is implemented. */
+    default boolean supportsElementWrite() {
+        return false;
+    }
+
     /** Framework-owned write scope; releases the reusable writer's output reference on every exit. */
     default int writeScoped(T value, ByteBuffer out, int offset) {
         try {

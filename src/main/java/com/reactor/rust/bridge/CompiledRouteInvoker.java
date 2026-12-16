@@ -491,21 +491,25 @@ final class CompiledRouteInvoker {
         int headerCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
         int bodyLen = ((buf[6] & 0xFF) << 24) | ((buf[7] & 0xFF) << 16)
                 | ((buf[8] & 0xFF) << 8) | (buf[9] & 0xFF);
+        if (bodyLen < 0 || bodyLen > inLength - 10) {
+            throw badBinaryEnvelope("Invalid binary request body bounds");
+        }
+        int metaLimit = inLength - bodyLen;
         int arity = resolvers.length;
         for (int i = 0; i < arity; i++) {
             valOff[i] = -1;
         }
         int cursor = 10;
         if (pathCount > 0) {
-            cursor = scanBinarySection(buf, cursor, inLength, pathCount, pathSlots, pathSlotsUnique, valOff, valLen);
+            cursor = scanBinarySection(buf, cursor, metaLimit, pathCount, pathSlots, pathSlotsUnique, valOff, valLen);
         }
         if (queryCount > 0) {
-            cursor = scanBinarySection(buf, cursor, inLength, queryCount, querySlots, querySlotsUnique, valOff, valLen);
+            cursor = scanBinarySection(buf, cursor, metaLimit, queryCount, querySlots, querySlotsUnique, valOff, valLen);
         }
         if (headerCount > 0) {
-            cursor = scanBinarySection(buf, cursor, inLength, headerCount, headerSlots, headerSlotsUnique, valOff, valLen);
+            cursor = scanBinarySection(buf, cursor, metaLimit, headerCount, headerSlots, headerSlotsUnique, valOff, valLen);
         }
-        if (bodyLen < 0 || inLength - cursor < bodyLen) {
+        if (inLength - cursor < bodyLen) {
             throw badBinaryEnvelope("Invalid binary request body bounds");
         }
         if (generatedBinaryArgs && binaryArgs != null) {
@@ -968,10 +972,14 @@ final class CompiledRouteInvoker {
                     );
             case COOKIE_VALUE ->
                     new CookieResolver(info.name, converterFor(info.type), info.defaultValue, info.required);
-            case REQUEST_BODY -> info.validate
-                    ? new ValidatingBodyResolver(new BodyResolver(
-                            info.type, info.required, info.maxRetainedBytes, !asynchronous))
-                    : new BodyResolver(info.type, info.required, info.maxRetainedBytes, !asynchronous);
+            case REQUEST_BODY -> {
+                    BodyResolver bodyResolver = new BodyResolver(
+                            info.type, info.required, info.maxRetainedBytes, !asynchronous,
+                            (info.type != byte[].class && info.type != ByteBuffer.class)
+                                    ? com.reactor.rust.json.DslJsonService.findReader(info.type)
+                                    : null);
+                    yield info.validate ? new ValidatingBodyResolver(bodyResolver) : bodyResolver;
+            }
             case LEGACY_BUFFER -> NullResolver.INSTANCE;
             case LEGACY_INT -> ZeroIntResolver.INSTANCE;
             default -> NullResolver.INSTANCE;
@@ -1148,35 +1156,40 @@ final class CompiledRouteInvoker {
     }
 
     private record BodyResolver(
-            Class<?> targetType, boolean required, int maxRetainedBytes, boolean allowBorrow)
+            Class<?> targetType,
+            boolean required,
+            int maxRetainedBytes,
+            boolean allowBorrow,
+            com.dslplatform.json.JsonReader.ReadObject<?> preboundReader)
             implements ArgumentResolver {
         @Override
         public Object resolve(byte[] body, RequestValueMap params, RequestValueMap queryParams,
                 RequestValueMap headers) {
-            return RequestBodyBinding.resolve(body, targetType, required, maxRetainedBytes);
+            return RequestBodyBinding.resolve(body, targetType, required, maxRetainedBytes, preboundReader);
         }
 
         @Override
         public Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params,
                 RequestValueMap queryParams, RequestValueMap headers) {
             return RequestBodyBinding.resolveDirect(
-                    body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow);
+                    body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow, preboundReader);
         }
 
         @Override
         public Object resolve(byte[] body, RequestValueMap params, RequestValueMap headers) {
-            return RequestBodyBinding.resolve(body, targetType, required, maxRetainedBytes);
+            return RequestBodyBinding.resolve(body, targetType, required, maxRetainedBytes, preboundReader);
         }
 
         @Override
         public Object resolveDirect(ByteBuffer body, int bodyLen, RequestValueMap params, RequestValueMap headers) {
             return RequestBodyBinding.resolveDirect(
-                    body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow);
+                    body, bodyLen, targetType, required, maxRetainedBytes, allowBorrow, preboundReader);
         }
 
         Object resolveBinary(byte[] envelope, int bodyOff, int bodyLen, ByteBuffer inBuffer, byte[] bodyScratch) {
             return RequestBodyBinding.resolveBinarySlice(
-                    envelope, bodyOff, bodyLen, inBuffer, bodyScratch, targetType, required, maxRetainedBytes, allowBorrow);
+                    envelope, bodyOff, bodyLen, inBuffer, bodyScratch, targetType, required,
+                    maxRetainedBytes, allowBorrow, preboundReader);
         }
     }
 

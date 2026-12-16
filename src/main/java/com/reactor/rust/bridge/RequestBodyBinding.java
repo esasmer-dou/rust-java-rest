@@ -1,5 +1,6 @@
 package com.reactor.rust.bridge;
 
+import com.dslplatform.json.JsonReader;
 import com.reactor.rust.exception.BadRequestException;
 import com.reactor.rust.json.DslJsonService;
 
@@ -26,6 +27,12 @@ final class RequestBodyBinding {
     }
 
     static Object resolve(byte[] body, Class<?> type, boolean required, int maxRetainedBytes) {
+        return resolve(body, type, required, maxRetainedBytes, null);
+    }
+
+    static Object resolve(
+            byte[] body, Class<?> type, boolean required, int maxRetainedBytes,
+            JsonReader.ReadObject<?> preboundReader) {
         int length = body == null ? 0 : body.length;
         checkBody(length, required, maxRetainedBytes);
         if (length == 0) return null;
@@ -35,17 +42,23 @@ final class RequestBodyBinding {
             ByteBuffer view = ByteBuffer.wrap(body);
             return maxRetainedBytes > 0 ? view.asReadOnlyBuffer() : view;
         }
-        return DslJsonService.parse(body, type);
+        return DslJsonService.parseBytesWithReader(body, length, type, preboundReader);
     }
 
     static Object resolveDirect(
             ByteBuffer body, int length, Class<?> type, boolean required, int maxRetainedBytes) {
-        return resolveDirect(body, length, type, required, maxRetainedBytes, true);
+        return resolveDirect(body, length, type, required, maxRetainedBytes, true, null);
     }
 
     static Object resolveDirect(
             ByteBuffer body, int length, Class<?> type, boolean required, int maxRetainedBytes,
             boolean allowBorrow) {
+        return resolveDirect(body, length, type, required, maxRetainedBytes, allowBorrow, null);
+    }
+
+    static Object resolveDirect(
+            ByteBuffer body, int length, Class<?> type, boolean required, int maxRetainedBytes,
+            boolean allowBorrow, JsonReader.ReadObject<?> preboundReader) {
         checkedLength(body, length);
         checkBody(length, required, maxRetainedBytes);
         if (length == 0) return null;
@@ -60,7 +73,7 @@ final class RequestBodyBinding {
             return readOnlyView(body, length);
         }
         if (type == byte[].class) return copy(body, length);
-        return DslJsonService.parse(body, length, type);
+        return DslJsonService.parse(body, 0, length, type, preboundReader);
     }
 
     static Object resolveBinarySlice(
@@ -73,13 +86,32 @@ final class RequestBodyBinding {
             boolean required,
             int maxRetainedBytes,
             boolean allowBorrow) {
+        return resolveBinarySlice(
+                envelope, bodyOffset, length, inBuffer, bodyScratch, type, required, maxRetainedBytes, allowBorrow, null);
+    }
+
+    static Object resolveBinarySlice(
+            byte[] envelope,
+            int bodyOffset,
+            int length,
+            ByteBuffer inBuffer,
+            byte[] bodyScratch,
+            Class<?> type,
+            boolean required,
+            int maxRetainedBytes,
+            boolean allowBorrow,
+            JsonReader.ReadObject<?> preboundReader) {
         checkBody(length, required, maxRetainedBytes);
         if (length == 0) return null;
         if (type == ByteBuffer.class) {
             if (maxRetainedBytes > 0) {
-                return ByteBuffer.wrap(
-                        java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length)
-                ).asReadOnlyBuffer();
+                byte[] copy = new byte[length];
+                if (inBuffer != null) {
+                    inBuffer.get(bodyOffset, copy, 0, length);
+                } else {
+                    System.arraycopy(envelope, bodyOffset, copy, 0, length);
+                }
+                return ByteBuffer.wrap(copy).asReadOnlyBuffer();
             }
             if (!allowBorrow) {
                 throw new IllegalStateException(
@@ -89,17 +121,26 @@ final class RequestBodyBinding {
             return inBuffer.slice(bodyOffset, length).asReadOnlyBuffer();
         }
         if (type == byte[].class) {
-            return java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length);
+            byte[] copy = new byte[length];
+            if (inBuffer != null) {
+                inBuffer.get(bodyOffset, copy, 0, length);
+            } else {
+                System.arraycopy(envelope, bodyOffset, copy, 0, length);
+            }
+            return copy;
+        }
+        if (inBuffer != null) {
+            return DslJsonService.parse(inBuffer, bodyOffset, length, type, preboundReader);
         }
         if (bodyOffset == 0) {
-            return DslJsonService.parseBytes(envelope, length, type);
+            return DslJsonService.parseBytesWithReader(envelope, length, type, preboundReader);
         }
         if (bodyScratch != null && length <= bodyScratch.length) {
             System.arraycopy(envelope, bodyOffset, bodyScratch, 0, length);
-            return DslJsonService.parseBytes(bodyScratch, length, type);
+            return DslJsonService.parseBytesWithReader(bodyScratch, length, type, preboundReader);
         }
         byte[] bodyBytes = java.util.Arrays.copyOfRange(envelope, bodyOffset, bodyOffset + length);
-        return DslJsonService.parseBytes(bodyBytes, length, type);
+        return DslJsonService.parseBytesWithReader(bodyBytes, length, type, preboundReader);
     }
 
     static int checkedLength(ByteBuffer body, int length) {
