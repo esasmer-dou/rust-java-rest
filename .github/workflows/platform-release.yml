@@ -12,6 +12,11 @@ on:
         required: false
         default: ""
         type: string
+      ffm_only:
+        description: "Publish only optional HotSpot opt-in FFM modules (rust-java-ffm-fast, rust-java-ffm-cache)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -112,9 +117,11 @@ jobs:
             -Drust-java-rest.version=${{ inputs.version }} install
 
       - name: Verify platform reactor
+        if: ${{ !inputs.ffm_only }}
         run: mvn -B -ntp -f platform/pom.xml clean verify
 
       - name: Publish BOM, parent, starters, compatibility module, and plugin
+        if: ${{ !inputs.ffm_only }}
         run: >-
           mvn -B -ntp -f platform/pom.xml -DskipTests
           -DretryFailedDeploymentCount=5
@@ -123,7 +130,20 @@ jobs:
           deploy
           -DaltDeploymentRepository=github::default::https://maven.pkg.github.com/esasmer-dou/rust-java-rest
 
+      - name: Verify optional HotSpot FFM modules
+        run: mvn -B -ntp -f platform/pom.xml -Pffm-fast -pl ffm-fast,ffm-cache clean verify
+
+      - name: Publish optional HotSpot FFM modules
+        run: >-
+          mvn -B -ntp -f platform/pom.xml -Pffm-fast -pl ffm-fast,ffm-cache -DskipTests
+          -DretryFailedDeploymentCount=5
+          -Daether.connector.basic.threads=1
+          -Dmaven.wagon.http.retryHandler.count=5
+          deploy
+          -DaltDeploymentRepository=github::default::https://maven.pkg.github.com/esasmer-dou/rust-java-rest
+
       - name: Attach platform artifact bundle to REST release
+        if: ${{ !inputs.ffm_only }}
         shell: bash
         run: |
           VERSION="${{ inputs.version }}"
