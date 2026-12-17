@@ -442,7 +442,8 @@ final class ComponentGraphScanner {
                     returnElement != null && processor.hasAnnotation(returnElement, PRIMARY),
                     method.getParameters().stream().map(this::dependencyModel).toList(),
                     exposedTypes(method.getReturnType()),
-                    conditions(method)));
+                    conditions(method),
+                    throwsCheckedException(method)));
         }
         String typeName = type.getQualifiedName().toString();
         if (fullyResolved) {
@@ -532,11 +533,16 @@ final class ComponentGraphScanner {
                 String construction = configuration == null
                         ? "new " + component.type() + "(" + constructorArguments(component.dependencies()) + ")"
                         : "new " + component.type() + "(" + processor.properties.configurationArguments(configuration) + ")";
-                writer.write("        container.registerGeneratedFactory(" + component.type()
-                        + ".class, () -> com.reactor.rust.di.GeneratedBeanFactories.create(\""
-                        + processor.escape(component.type()) + "\", () -> "
-                        + generatedLifecycleFactory(origin, component.type(), construction) + "), \""
-                        + processor.escape(component.beanName()) + "\", " + component.primary());
+                String lifecycleFactory = generatedLifecycleFactory(origin, component.type(), construction);
+                boolean needsCheckedWrapper = componentThrowsChecked(origin, configuration != null);
+                writer.write("        container.registerGeneratedFactory(" + component.type() + ".class, () -> ");
+                if (needsCheckedWrapper) {
+                    writer.write("com.reactor.rust.di.GeneratedBeanFactories.create(\""
+                            + processor.escape(component.type()) + "\", () -> " + lifecycleFactory + ")");
+                } else {
+                    writer.write(lifecycleFactory);
+                }
+                writer.write(", \"" + processor.escape(component.beanName()) + "\", " + component.primary());
                 for (String exposedType : component.exposedTypes()) {
                     writer.write(", " + exposedType + ".class");
                 }
@@ -712,6 +718,42 @@ final class ComponentGraphScanner {
         return String.join(" && ", checks);
     }
 
+    boolean componentThrowsChecked(TypeElement type, boolean configurationRecord) {
+        if (!configurationRecord) {
+            List<ExecutableElement> constructors = type.getEnclosedElements().stream()
+                    .filter(element -> element.getKind() == ElementKind.CONSTRUCTOR)
+                    .map(ExecutableElement.class::cast)
+                    .toList();
+            ExecutableElement selected = selectConstructor(type, constructors);
+            if (throwsCheckedException(selected)) {
+                return true;
+            }
+        }
+        for (ExecutableElement method : lifecycleMethods(type, POST_CONSTRUCT)) {
+            if (throwsCheckedException(method)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean throwsCheckedException(ExecutableElement executable) {
+        if (executable == null || executable.getThrownTypes().isEmpty()) {
+            return false;
+        }
+        var elements = processor.environment().getElementUtils();
+        var types = processor.environment().getTypeUtils();
+        TypeMirror runtimeException = elements.getTypeElement("java.lang.RuntimeException").asType();
+        TypeMirror error = elements.getTypeElement("java.lang.Error").asType();
+        for (TypeMirror thrown : executable.getThrownTypes()) {
+            if (!types.isAssignable(thrown, runtimeException)
+                    && !types.isAssignable(thrown, error)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void writeConfigurationBeanRegistration(Writer writer, ComponentModel component) throws IOException {
         List<BeanMethodModel> methods = configurationMethods.getOrDefault(component.type(), List.of());
         writer.write("    public static int registerConfigurationBeans("
@@ -730,11 +772,17 @@ final class ComponentGraphScanner {
             writer.write("        if ("
                     + (condition.isEmpty() ? "" : "(" + condition + ") && ")
                     + "!container.hasBean(\"" + processor.escape(method.beanName()) + "\")) {\n");
-            writer.write("            container.registerGeneratedFactory(" + method.beanType()
-                    + ".class, () -> com.reactor.rust.di.GeneratedBeanFactories.create(\""
-                    + processor.escape(component.type() + "#" + method.methodName()) + "\", () -> configuration."
-                    + method.methodName() + "(" + constructorArguments(method.dependencies()) + ")), \""
-                    + processor.escape(method.beanName()) + "\", " + method.primary());
+            String invocation = "configuration." + method.methodName()
+                    + "(" + constructorArguments(method.dependencies()) + ")";
+            writer.write("            container.registerGeneratedFactory(" + method.beanType() + ".class, () -> ");
+            if (method.throwsChecked()) {
+                writer.write("com.reactor.rust.di.GeneratedBeanFactories.create(\""
+                        + processor.escape(component.type() + "#" + method.methodName())
+                        + "\", () -> " + invocation + ")");
+            } else {
+                writer.write(invocation);
+            }
+            writer.write(", \"" + processor.escape(method.beanName()) + "\", " + method.primary());
             for (String exposedType : method.exposedTypes()) {
                 writer.write(", " + exposedType + ".class");
             }
@@ -814,7 +862,8 @@ final class ComponentGraphScanner {
             boolean primary,
             List<DependencyModel> dependencies,
             List<String> exposedTypes,
-            ConditionsModel conditions) {}
+            ConditionsModel conditions,
+            boolean throwsChecked) {}
 
     void generateDescriptor(Map<String, String> generatedValidators) {
         String packageName = processor.environment().getOptions().getOrDefault(
@@ -837,8 +886,13 @@ final class ComponentGraphScanner {
                         + " implements com.reactor.rust.startup.ApplicationDescriptor {\n");
                 if (!generatedValidators.isEmpty()) {
                     writer.write("    static {\n");
-                    for (String validatorType : generatedValidators.values()) {
-                        writer.write("        " + validatorType + ".register();\n");
+                    for (Map.Entry<String, String> entry : generatedValidators.entrySet()) {
+                        if (entry.getValue().isEmpty()) {
+                            writer.write("        com.reactor.rust.validation.GeneratedValidators.registerNoOp("
+                                    + entry.getKey() + ".class);\n");
+                        } else {
+                            writer.write("        " + entry.getValue() + ".register();\n");
+                        }
                     }
                     writer.write("    }\n\n");
                 }

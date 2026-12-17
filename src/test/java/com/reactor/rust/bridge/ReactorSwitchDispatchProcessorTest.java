@@ -62,7 +62,7 @@ class ReactorSwitchDispatchProcessorTest {
         Map<String, String> fingerprints = fingerprints(baseline.generated());
         assertEquals(Map.of(
                 "com/reactor/generated/ReactorApplicationDescriptor.java", "a12cea8c1f12d2d536474f786efd19d43d788baf8ebb4ae677ca63b31cdd03d9",
-                "dispatch/fixture/Golden__ReactorFactory.java", "951d0485599f06c08f160b07ee1c05b7b8d60ffd788fa2173628aa1b3b1be022"), fingerprints);
+                "dispatch/fixture/Golden__ReactorFactory.java", "ce87708f0818cb57c2b4c90ade9a23df469b1bb889eaaed68943f65ab5065195"), fingerprints);
     }
 
     @Test

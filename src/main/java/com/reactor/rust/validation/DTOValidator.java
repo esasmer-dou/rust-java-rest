@@ -34,8 +34,6 @@ import java.util.Map;
 public final class DTOValidator {
 
     private static final DTOValidator INSTANCE = new DTOValidator();
-    private static final java.util.regex.Pattern EMAIL_PATTERN = java.util.regex.Pattern.compile(
-            "^[a-zA-Z0-9_+&*-]+(?:\\.[a-zA-Z0-9_+&*-]+)*@(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,7}$");
     private static final ClassValue<ValidationPlan> PLANS = new ClassValue<>() {
         @Override
         protected ValidationPlan computeValue(Class<?> type) {
@@ -254,7 +252,7 @@ public final class DTOValidator {
             }
 
             if (notBlankMessage != null
-                    && (!(value instanceof String string) || string.trim().isEmpty())) {
+                    && (!(value instanceof String string) || GeneratedValidationSupport.isBlankText(string))) {
                 violations.add(name, notBlankMessage, value);
             }
             if (notEmptyMessage != null && isEmpty(value)) {
@@ -267,7 +265,7 @@ public final class DTOValidator {
                 }
             }
             if (emailMessage != null && value instanceof String string
-                    && !EMAIL_PATTERN.matcher(string).matches()) {
+                    && !GeneratedValidationSupport.isValidEmail(string)) {
                 violations.add(name, emailMessage, value);
             }
             if (pattern != null && value instanceof String string && !pattern.matcher(string).matches()) {

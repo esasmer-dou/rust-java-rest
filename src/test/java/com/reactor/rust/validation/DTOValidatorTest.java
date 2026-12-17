@@ -153,4 +153,32 @@ class DTOValidatorTest {
 
         assertEquals("first error", result.getFirstErrorMessage());
     }
+
+    @Test
+    @DisplayName("Zero-allocation email and blank checks match reference semantics")
+    void testZeroAllocEmailAndBlankSemantics() {
+        java.util.regex.Pattern reference = java.util.regex.Pattern.compile(
+                "^[a-zA-Z0-9_+&*-]+(?:\\.[a-zA-Z0-9_+&*-]+)*@(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,7}$");
+        String[] candidates = {
+                "", " ", "a@b.c", "a@b.co", "user.name+tag_1&x*y-z@sub-1.example.com",
+                "user@domain.abcdefg", "user@domain.abcdefgh", ".a@b.co", "a.@b.co",
+                "a..b@b.co", "a@.b.co", "a@b..co", "a@b.c1", "a@b_c.co", "a@b.co\n",
+                "a@b.co@d.co", "UPPER_123@HOST-9.ORG", "no-at-sign.com", "@b.co", "a@.co"
+        };
+        for (String candidate : candidates) {
+            assertEquals(
+                    reference.matcher(candidate).matches(),
+                    GeneratedValidationSupport.isEmail(candidate),
+                    "Email mismatch for: " + candidate);
+            assertEquals(
+                    !reference.matcher(candidate).matches(),
+                    GeneratedValidationSupport.invalidEmailIfString(candidate),
+                    "Invalid-email mismatch for: " + candidate);
+        }
+        for (String text : new String[]{"", " ", "\t\r\n", "\u0000\u0020", "a", " a ", "\u0021"}) {
+            assertEquals(text.trim().isEmpty(), GeneratedValidationSupport.isBlank(text));
+        }
+        assertTrue(GeneratedValidationSupport.isBlank(null));
+        assertTrue(GeneratedValidationSupport.isBlank(123));
+    }
 }

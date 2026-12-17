@@ -9,9 +9,6 @@ import java.util.regex.Pattern;
 /** Allocation-aware helpers used by generated validators. */
 public final class GeneratedValidationSupport {
 
-    private static final Pattern EMAIL_PATTERN = Pattern.compile(
-            "^[a-zA-Z0-9_+&*-]+(?:\\.[a-zA-Z0-9_+&*-]+)*@(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,7}$");
-
     private GeneratedValidationSupport() {}
 
     public static ArrayList<ConstraintViolation> add(
@@ -32,7 +29,17 @@ public final class GeneratedValidationSupport {
     }
 
     public static boolean isBlank(Object value) {
-        return !(value instanceof String text) || text.trim().isEmpty();
+        return !(value instanceof String text) || isBlankText(text);
+    }
+
+    static boolean isBlankText(String text) {
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            if (text.charAt(i) > ' ') {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static boolean isBlankString(Object value) {
@@ -54,11 +61,75 @@ public final class GeneratedValidationSupport {
     }
 
     public static boolean isEmail(Object value) {
-        return value instanceof String text && EMAIL_PATTERN.matcher(text).matches();
+        return value instanceof String text && isValidEmail(text);
     }
 
     public static boolean invalidEmailIfString(Object value) {
-        return value instanceof String text && !EMAIL_PATTERN.matcher(text).matches();
+        return value instanceof String text && !isValidEmail(text);
+    }
+
+    static boolean isValidEmail(String text) {
+        int len = text.length();
+        if (len < 6) {
+            return false;
+        }
+        int pos = 0;
+        while (true) {
+            int segStart = pos;
+            while (pos < len && isEmailLocalChar(text.charAt(pos))) {
+                pos++;
+            }
+            if (pos == segStart || pos == len) {
+                return false;
+            }
+            char separator = text.charAt(pos++);
+            if (separator == '@') {
+                break;
+            }
+            if (separator != '.') {
+                return false;
+            }
+        }
+        int lastDot = text.lastIndexOf('.');
+        if (lastDot <= pos) {
+            return false;
+        }
+        int tldLen = len - (lastDot + 1);
+        if (tldLen < 2 || tldLen > 7) {
+            return false;
+        }
+        for (int i = lastDot + 1; i < len; i++) {
+            if (!isAsciiLetter(text.charAt(i))) {
+                return false;
+            }
+        }
+        int segLen = 0;
+        for (int i = pos; i < lastDot; i++) {
+            char c = text.charAt(i);
+            if (c == '.') {
+                if (segLen == 0) {
+                    return false;
+                }
+                segLen = 0;
+            } else if (isEmailDomainLabelChar(c)) {
+                segLen++;
+            } else {
+                return false;
+            }
+        }
+        return segLen > 0;
+    }
+
+    private static boolean isAsciiLetter(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    }
+
+    private static boolean isEmailDomainLabelChar(char c) {
+        return isAsciiLetter(c) || (c >= '0' && c <= '9') || c == '-';
+    }
+
+    private static boolean isEmailLocalChar(char c) {
+        return isEmailDomainLabelChar(c) || c == '_' || c == '+' || c == '&' || c == '*';
     }
 
     public static boolean matches(Pattern pattern, Object value) {

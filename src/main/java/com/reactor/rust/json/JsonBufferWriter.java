@@ -35,6 +35,10 @@ public final class JsonBufferWriter {
     }
 
     private static final char[] HEX = "0123456789abcdef".toCharArray();
+    private static final byte[] HEX_BYTES = {
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    };
     private static final byte[] DIGIT_TENS = new byte[100];
     private static final byte[] DIGIT_ONES = new byte[100];
     private static final boolean[] SAFE_ASCII = new boolean[128];
@@ -1029,6 +1033,127 @@ public final class JsonBufferWriter {
     public JsonBufferWriter nullValue() {
         writeBytes(NULL_BYTES);
         return this;
+    }
+
+    /** Writes a {@link java.util.UUID} directly as a quoted RFC 4122 lowercase string without allocating. */
+    public JsonBufferWriter uuid(java.util.UUID value) {
+        if (value == null) {
+            nullValue();
+            return this;
+        }
+        long msb = value.getMostSignificantBits();
+        long lsb = value.getLeastSignificantBits();
+        byte[] buf = stage;
+        if (buf != null) {
+            if (stagePos + 38 > buf.length) {
+                flushStage();
+            }
+            writeUuidQuoted(buf, stagePos, msb, lsb);
+            stagePos += 38;
+            required += 38;
+            return this;
+        }
+        byte[] scratch = scratchState().stringScratch().bytes;
+        writeUuidQuoted(scratch, 0, msb, lsb);
+        writeBytes(scratch, 0, 38);
+        return this;
+    }
+
+    private static void writeUuidQuoted(byte[] dst, int pos, long msb, long lsb) {
+        byte[] hex = HEX_BYTES;
+        dst[pos] = '"';
+        dst[pos + 1] = hex[(int) ((msb >>> 60) & 0xF)];
+        dst[pos + 2] = hex[(int) ((msb >>> 56) & 0xF)];
+        dst[pos + 3] = hex[(int) ((msb >>> 52) & 0xF)];
+        dst[pos + 4] = hex[(int) ((msb >>> 48) & 0xF)];
+        dst[pos + 5] = hex[(int) ((msb >>> 44) & 0xF)];
+        dst[pos + 6] = hex[(int) ((msb >>> 40) & 0xF)];
+        dst[pos + 7] = hex[(int) ((msb >>> 36) & 0xF)];
+        dst[pos + 8] = hex[(int) ((msb >>> 32) & 0xF)];
+        dst[pos + 9] = '-';
+        dst[pos + 10] = hex[(int) ((msb >>> 28) & 0xF)];
+        dst[pos + 11] = hex[(int) ((msb >>> 24) & 0xF)];
+        dst[pos + 12] = hex[(int) ((msb >>> 20) & 0xF)];
+        dst[pos + 13] = hex[(int) ((msb >>> 16) & 0xF)];
+        dst[pos + 14] = '-';
+        dst[pos + 15] = hex[(int) ((msb >>> 12) & 0xF)];
+        dst[pos + 16] = hex[(int) ((msb >>> 8) & 0xF)];
+        dst[pos + 17] = hex[(int) ((msb >>> 4) & 0xF)];
+        dst[pos + 18] = hex[(int) (msb & 0xF)];
+        dst[pos + 19] = '-';
+        dst[pos + 20] = hex[(int) ((lsb >>> 60) & 0xF)];
+        dst[pos + 21] = hex[(int) ((lsb >>> 56) & 0xF)];
+        dst[pos + 22] = hex[(int) ((lsb >>> 52) & 0xF)];
+        dst[pos + 23] = hex[(int) ((lsb >>> 48) & 0xF)];
+        dst[pos + 24] = '-';
+        dst[pos + 25] = hex[(int) ((lsb >>> 44) & 0xF)];
+        dst[pos + 26] = hex[(int) ((lsb >>> 40) & 0xF)];
+        dst[pos + 27] = hex[(int) ((lsb >>> 36) & 0xF)];
+        dst[pos + 28] = hex[(int) ((lsb >>> 32) & 0xF)];
+        dst[pos + 29] = hex[(int) ((lsb >>> 28) & 0xF)];
+        dst[pos + 30] = hex[(int) ((lsb >>> 24) & 0xF)];
+        dst[pos + 31] = hex[(int) ((lsb >>> 20) & 0xF)];
+        dst[pos + 32] = hex[(int) ((lsb >>> 16) & 0xF)];
+        dst[pos + 33] = hex[(int) ((lsb >>> 12) & 0xF)];
+        dst[pos + 34] = hex[(int) ((lsb >>> 8) & 0xF)];
+        dst[pos + 35] = hex[(int) ((lsb >>> 4) & 0xF)];
+        dst[pos + 36] = hex[(int) (lsb & 0xF)];
+        dst[pos + 37] = '"';
+    }
+
+    /** Writes a {@link java.time.LocalDate} directly as a quoted ISO-8601 date without allocating for 4-digit years. */
+    public JsonBufferWriter localDate(java.time.LocalDate value) {
+        if (value == null) {
+            nullValue();
+            return this;
+        }
+        int year = value.getYear();
+        if (year >= 0 && year <= 9999) {
+            int month = value.getMonthValue();
+            int day = value.getDayOfMonth();
+            int century = year / 100;
+            int yearInCentury = year - century * 100;
+            byte[] buf = stage;
+            if (buf != null) {
+                if (stagePos + 12 > buf.length) {
+                    flushStage();
+                }
+                writeIsoDateQuoted(buf, stagePos, century, yearInCentury, month, day);
+                stagePos += 12;
+                required += 12;
+                return this;
+            }
+            byte[] scratch = scratchState().numberBuffer;
+            writeIsoDateQuoted(scratch, 0, century, yearInCentury, month, day);
+            writeBytes(scratch, 0, 12);
+            return this;
+        }
+        return string(value.toString());
+    }
+
+    private static void writeIsoDateQuoted(
+            byte[] dst, int pos, int century, int yearInCentury, int month, int day) {
+        dst[pos] = '"';
+        dst[pos + 1] = DIGIT_TENS[century];
+        dst[pos + 2] = DIGIT_ONES[century];
+        dst[pos + 3] = DIGIT_TENS[yearInCentury];
+        dst[pos + 4] = DIGIT_ONES[yearInCentury];
+        dst[pos + 5] = '-';
+        dst[pos + 6] = DIGIT_TENS[month];
+        dst[pos + 7] = DIGIT_ONES[month];
+        dst[pos + 8] = '-';
+        dst[pos + 9] = DIGIT_TENS[day];
+        dst[pos + 10] = DIGIT_ONES[day];
+        dst[pos + 11] = '"';
+    }
+
+    /** Writes an enum's canonical {@link Enum#name()} without virtual {@code toString()} dispatch. */
+    public JsonBufferWriter enumName(Enum<?> value) {
+        if (value == null) {
+            nullValue();
+            return this;
+        }
+        return string(value.name());
     }
 
     public JsonBufferWriter rawAscii(String value) {

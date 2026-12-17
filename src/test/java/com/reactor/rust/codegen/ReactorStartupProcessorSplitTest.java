@@ -193,15 +193,15 @@ class ReactorStartupProcessorSplitTest {
             Map.entry("source/generated/split/Catalog__ReactorHttpClient.java",
                     "ca48499e6f833738521324631aea87f2ba68d3b9fb9fed710e8b7123b2b27f97"),
             Map.entry("source/generated/split/Fixture__ReactorFactory.java",
-                    "cb97be3c5d647a3cc8f95dc608f870baaa61e376bccce41d3508512f878f4b77"),
+                    "5b028dfcaf5b9898ac90fdb845fc79c34f215ad752673cfed33b10a212a38807"),
             Map.entry("source/generated/split/Payload__ReactorValidator.java",
                     "a564c37b978411b4d3ccb834a1d4374257356558e6befdac5b5e15a9a220bd50"),
             Map.entry("source/generated/split/Repository__ReactorFactory.java",
-                    "df0861008e13e82122632475d3744ad5c452b885f91274c48f48aed26196c46f"),
+                    "30fe072d0682bbab84e05b3c3ab90c8c1cbb80c3b788e25fb53c8b913307b37e"),
             Map.entry("source/generated/split/Settings__ReactorFactory.java",
-                    "48efae74aad8aa0d9b4ba2af062f41df88a0eb59f976073499a27b7a59d7aec1"),
+                    "ee915896c3e7b0d50b1851277a0e2ad7e2b0585ebbc6f31fdaf5a4b9a419eae7"),
             Map.entry("source/generated/split/Wiring__ReactorFactory.java",
-                    "cede5b5cdda67599a9d44950a9b4ddd2dd60fec3ebae6cafc1c6ff2a632e1fb5"));
+                    "146d88561b9a0977967e92dde3cffc95e74f2a164bdd4cead28c7baf592cca0c"));
 
     private static final Map<String, String> LEGACY_GOLDEN = Map.ofEntries(
             Map.entry("resource/META-INF/reactor/components.idx",
@@ -223,13 +223,13 @@ class ReactorStartupProcessorSplitTest {
             Map.entry("source/generated/split/Catalog__ReactorHttpClient.java",
                     "ca48499e6f833738521324631aea87f2ba68d3b9fb9fed710e8b7123b2b27f97"),
             Map.entry("source/generated/split/Fixture__ReactorFactory.java",
-                    "b78ac03631594b95ef270e3106834280ada2fbe80330e62d888390a09ca3f3ae"),
+                    "be94361950b9331752db3ba80048a1c471edfa41308a68bfb1c3ee4aa529e30b"),
             Map.entry("source/generated/split/Payload__ReactorValidator.java",
                     "a564c37b978411b4d3ccb834a1d4374257356558e6befdac5b5e15a9a220bd50"),
             Map.entry("source/generated/split/Repository__ReactorFactory.java",
-                    "df0861008e13e82122632475d3744ad5c452b885f91274c48f48aed26196c46f"),
+                    "30fe072d0682bbab84e05b3c3ab90c8c1cbb80c3b788e25fb53c8b913307b37e"),
             Map.entry("source/generated/split/Settings__ReactorFactory.java",
-                    "48efae74aad8aa0d9b4ba2af062f41df88a0eb59f976073499a27b7a59d7aec1"),
+                    "ee915896c3e7b0d50b1851277a0e2ad7e2b0585ebbc6f31fdaf5a4b9a419eae7"),
             Map.entry("source/generated/split/Wiring__ReactorFactory.java",
-                    "790791ea495b81c15c55bf94a6b86a736dd3d2183f6026497c260af894cd3b8a"));
+                    "d7669f858d1bfa1117eeecd126c98ddb4821f16b4996cd9f3cf675d6f666fc91"));
 }
