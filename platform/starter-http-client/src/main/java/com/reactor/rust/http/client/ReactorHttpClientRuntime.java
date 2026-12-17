@@ -662,12 +662,20 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                 if (type == byte[].class) return BYTE_ARRAY_DECODER;
                 if (type == String.class) return STRING_DECODER;
                 if (type == Void.class || type == void.class) return VOID_DECODER;
+                var prebound = DslJsonService.findReader(type);
+                if (prebound != null) {
+                    return bytes -> decodeWithReader(bytes, type, prebound);
+                }
                 return bytes -> decode(bytes, type);
             }
         };
         private static final ClassValue<ResponseDecoder<List<?>>> LIST_DECODERS = new ClassValue<>() {
             @Override
             protected ResponseDecoder<List<?>> computeValue(Class<?> elementType) {
+                var prebound = DslJsonService.findReader(elementType);
+                if (prebound != null) {
+                    return bytes -> decodeListWithReader(bytes, elementType, prebound);
+                }
                 return bytes -> decodeList(bytes, elementType);
             }
         };
@@ -697,9 +705,27 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             }
         }
 
+        static <T> T decodeWithReader(byte[] bytes, Class<T> responseType,
+                                      com.dslplatform.json.JsonReader.ReadObject<?> prebound) {
+            try {
+                return DslJsonService.parseBytesWithReader(bytes, bytes.length, responseType, prebound);
+            } catch (RuntimeException invalidBody) {
+                throw new HttpClientException("Outbound HTTP response body is invalid", 502, invalidBody);
+            }
+        }
+
         static <T> List<T> decodeList(byte[] bytes, Class<T> elementType) {
             try {
                 return DslJsonService.parseList(bytes, elementType);
+            } catch (RuntimeException invalidBody) {
+                throw new HttpClientException("Outbound HTTP response body is invalid", 502, invalidBody);
+            }
+        }
+
+        static <T> List<T> decodeListWithReader(byte[] bytes, Class<T> elementType,
+                                                com.dslplatform.json.JsonReader.ReadObject<?> prebound) {
+            try {
+                return DslJsonService.parseListWithReader(bytes, elementType, prebound);
             } catch (RuntimeException invalidBody) {
                 throw new HttpClientException("Outbound HTTP response body is invalid", 502, invalidBody);
             }
@@ -742,7 +768,17 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         private static String encode(Object value) {
-            return URLEncoder.encode(String.valueOf(value), StandardCharsets.UTF_8).replace("+", "%20");
+            String text = String.valueOf(value);
+            int len = text.length();
+            for (int i = 0; i < len; i++) {
+                char ch = text.charAt(i);
+                if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+                        || (ch >= '0' && ch <= '9')
+                        || ch == '-' || ch == '_' || ch == '.' || ch == '*')) {
+                    return URLEncoder.encode(text, StandardCharsets.UTF_8).replace("+", "%20");
+                }
+            }
+            return text;
         }
 
         private static byte[] encodeBody(Object value) {

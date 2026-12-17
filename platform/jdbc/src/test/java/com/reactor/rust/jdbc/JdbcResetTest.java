@@ -4,9 +4,15 @@ import org.junit.jupiter.api.Test;
 import javax.sql.DataSource;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcResetTest {
@@ -94,5 +100,108 @@ class JdbcResetTest {
                 .execute(JdbcTransactions.Options.write(1), session -> 1));
         assertTrue(events.stream().anyMatch(e -> e.startsWith("abort:")));
         assertEquals("close",events.getLast());
+    }
+
+    @Test void updateBatchChunksLargeListsAndQueryOneSetsMaxRows() throws Exception {
+        var batchSizes = new ArrayList<Integer>();
+        var pending = new AtomicInteger();
+        var maxRows = new AtomicInteger(-1);
+        var prepareCount = new AtomicInteger();
+        ResultSet emptyRs = (ResultSet) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{ResultSet.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "next" -> false;
+                    case "close" -> null;
+                    default -> null;
+                });
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{PreparedStatement.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "setMaxRows" -> { maxRows.set((Integer) a[0]); yield null; }
+                    case "addBatch" -> { pending.incrementAndGet(); yield null; }
+                    case "executeBatch" -> {
+                        int n = pending.getAndSet(0);
+                        batchSizes.add(n);
+                        int[] counts = new int[n];
+                        Arrays.fill(counts, 1);
+                        if (n > 0) counts[0] = Statement.SUCCESS_NO_INFO;
+                        yield counts;
+                    }
+                    case "executeQuery" -> emptyRs;
+                    default -> null;
+                });
+        Connection conn = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{Connection.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "getAutoCommit" -> true;
+                    case "isReadOnly" -> false;
+                    case "getTransactionIsolation" -> Connection.TRANSACTION_READ_COMMITTED;
+                    case "prepareStatement" -> { prepareCount.incrementAndGet(); yield ps; }
+                    default -> null;
+                });
+        DataSource ds = (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{DataSource.class},
+                (p, m, a) -> m.getName().equals("getConnection") ? conn : null);
+        var tx = JdbcTransactions.withDefaultIsolation(ds, Connection.TRANSACTION_READ_COMMITTED);
+
+        var items = new ArrayList<Integer>(300);
+        for (int i = 0; i < 300; i++) items.add(i);
+        int updated = tx.execute(JdbcTransactions.Options.write(2), s -> {
+            assertEquals(0, s.updateBatch("DELETE FROM t WHERE id=?", List.of(), (st, v) -> {}));
+            assertEquals(-1, s.queryOne("SELECT id FROM t WHERE id=?", JdbcSession.Binder.NONE, r -> r.getInt(1), -1));
+            return s.updateBatch("DELETE FROM t WHERE id=?", items, (st, v) -> st.setInt(1, v));
+        });
+        assertEquals(300, updated);
+        assertEquals(List.of(256, 44), batchSizes);
+        assertEquals(1, maxRows.get());
+        assertEquals(2, prepareCount.get());
+    }
+
+    @Test void outboxDrainCoalescesMultipleAcksIntoSingleBatchedTransaction() throws Exception {
+        var commits = new AtomicInteger();
+        var batchCalls = new AtomicInteger();
+        var batchEntries = new AtomicInteger();
+        var rowIndex = new AtomicInteger(-1);
+        var rows = List.of(
+                new Object[]{"p1", 10L},
+                new Object[]{"p2", 20L},
+                new Object[]{"p3", 30L},
+                new Object[]{"p4", 40L});
+        ResultSet rs = (ResultSet) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{ResultSet.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "next" -> rowIndex.incrementAndGet() < rows.size();
+                    case "getString" -> (String) rows.get(rowIndex.get())[0];
+                    case "getLong" -> (Long) rows.get(rowIndex.get())[1];
+                    default -> null;
+                });
+        var pending = new AtomicInteger();
+        PreparedStatement ps = (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{PreparedStatement.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "executeQuery" -> rs;
+                    case "addBatch" -> { pending.incrementAndGet(); batchEntries.incrementAndGet(); yield null; }
+                    case "executeBatch" -> {
+                        batchCalls.incrementAndGet();
+                        int n = pending.getAndSet(0);
+                        int[] counts = new int[n];
+                        Arrays.fill(counts, 1);
+                        yield counts;
+                    }
+                    default -> null;
+                });
+        Connection conn = (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{Connection.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "getAutoCommit" -> true;
+                    case "isReadOnly" -> false;
+                    case "getTransactionIsolation" -> Connection.TRANSACTION_READ_COMMITTED;
+                    case "prepareStatement" -> ps;
+                    case "commit" -> { commits.incrementAndGet(); yield null; }
+                    default -> null;
+                });
+        DataSource ds = (DataSource) Proxy.newProxyInstance(getClass().getClassLoader(), new Class[]{DataSource.class},
+                (p, m, a) -> m.getName().equals("getConnection") ? conn : null);
+        var tx = JdbcTransactions.withDefaultIsolation(ds, Connection.TRANSACTION_READ_COMMITTED);
+        var outbox = new PostgresRefreshOutbox(tx, Set.of("p1", "p2", "p3", "p4"), 2);
+
+        int acked = outbox.drain(8, projection -> true);
+        assertEquals(4, acked);
+        assertEquals(2, commits.get(), "1 read tx + 1 coalesced batch ACK tx");
+        assertEquals(1, batchCalls.get());
+        assertEquals(4, batchEntries.get());
     }
 }

@@ -46,12 +46,41 @@ public final class PostgresRefreshOutbox {
                     st.setInt(index,batchSize);
                 }, r -> new Notice(r.getString(1), r.getLong(2)), batchSize));
         int acknowledged = 0;
-        for (Notice notice : notices) {
-            if (!projections.contains(notice.projection)) continue;
-            if (refresh.publish(notice.projection)) {
-                acknowledged += transactions.execute(options, s -> s.update(
-                        "DELETE FROM reactor_refresh_outbox WHERE projection=? AND revision=?",
-                        st -> { st.setString(1, notice.projection); st.setLong(2, notice.revision); }));
+        java.util.ArrayList<Notice> acked = null;
+        Throwable primary = null;
+        try {
+            for (Notice notice : notices) {
+                if (!projections.contains(notice.projection)) continue;
+                if (refresh.publish(notice.projection)) {
+                    if (acked == null) acked = new java.util.ArrayList<>(notices.size());
+                    acked.add(notice);
+                }
+            }
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            if (acked != null && !acked.isEmpty()) {
+                final java.util.List<Notice> toAck = acked;
+                try {
+                    if (toAck.size() == 1) {
+                        Notice single = toAck.getFirst();
+                        acknowledged += transactions.execute(options, s -> s.update(
+                                "DELETE FROM reactor_refresh_outbox WHERE projection=? AND revision=?",
+                                st -> { st.setString(1, single.projection); st.setLong(2, single.revision); }));
+                    } else {
+                        acknowledged += transactions.execute(options, s -> s.updateBatch(
+                                "DELETE FROM reactor_refresh_outbox WHERE projection=? AND revision=?",
+                                toAck,
+                                (st, n) -> { st.setString(1, n.projection); st.setLong(2, n.revision); }));
+                    }
+                } catch (Throwable ackFailure) {
+                    if (primary != null) {
+                        primary.addSuppressed(ackFailure);
+                    } else {
+                        throw ackFailure;
+                    }
+                }
             }
         }
         return acknowledged;

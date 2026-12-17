@@ -153,10 +153,44 @@ public final class WebSocketBroadcaster {
      * @return Number of sessions the message was sent to
      */
     public int broadcast(String message, long excludeSessionId) {
-        int count = 0;
+        if (message == null) {
+            return 0;
+        }
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
-
-        for (WebSocketSession session : registry.activeSessions()) {
+        Collection<WebSocketSession> active = registry.activeSessions();
+        if (active.isEmpty()) {
+            return 0;
+        }
+        long[] ids = new long[active.size()];
+        int targetCount = 0;
+        boolean hasCustomSession = false;
+        for (WebSocketSession session : active) {
+            if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
+                if (session.getClass() != WebSocketSession.class) {
+                    hasCustomSession = true;
+                    break;
+                }
+                if (targetCount == ids.length) {
+                    ids = Arrays.copyOf(ids, ids.length * 2 + 1);
+                }
+                ids[targetCount++] = session.getId();
+            }
+        }
+        if (!hasCustomSession) {
+            if (targetCount == 0) {
+                return 0;
+            }
+            int sent = NativeBridge.tryBroadcastWebSocketText(ids, targetCount, message);
+            if (sent >= 0) {
+                return sent;
+            }
+            if (sent != Integer.MIN_VALUE) {
+                debugError("[WebSocketBroadcaster] Native batch broadcast failed with status " + sent);
+                return 0;
+            }
+        }
+        int count = 0;
+        for (WebSocketSession session : active) {
             if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
                 try {
                     session.sendText(message);
@@ -202,14 +236,48 @@ public final class WebSocketBroadcaster {
      * @return Number of sessions the message was sent to
      */
     public int broadcastToRoom(String roomName, String message, long excludeSessionId) {
+        if (message == null) {
+            return 0;
+        }
         Set<Long> roomSessions = rooms.get(roomName);
         if (roomSessions == null || roomSessions.isEmpty()) {
             return 0;
         }
 
-        int count = 0;
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
-
+        long[] ids = new long[roomSessions.size()];
+        int targetCount = 0;
+        boolean hasCustomSession = false;
+        for (Long sessionId : roomSessions) {
+            long sid = sessionId;
+            if (sid != excludeSessionId) {
+                WebSocketSession session = registry.getSession(sid);
+                if (session != null && session.isOpen()) {
+                    if (session.getClass() != WebSocketSession.class) {
+                        hasCustomSession = true;
+                        break;
+                    }
+                    if (targetCount == ids.length) {
+                        ids = Arrays.copyOf(ids, ids.length * 2 + 1);
+                    }
+                    ids[targetCount++] = sid;
+                }
+            }
+        }
+        if (!hasCustomSession) {
+            if (targetCount == 0) {
+                return 0;
+            }
+            int sent = NativeBridge.tryBroadcastWebSocketText(ids, targetCount, message);
+            if (sent >= 0) {
+                return sent;
+            }
+            if (sent != Integer.MIN_VALUE) {
+                debugError("[WebSocketBroadcaster] Native room broadcast failed with status " + sent);
+                return 0;
+            }
+        }
+        int count = 0;
         for (Long sessionId : roomSessions) {
             if (sessionId != excludeSessionId) {
                 WebSocketSession session = registry.getSession(sessionId);
@@ -244,10 +312,44 @@ public final class WebSocketBroadcaster {
      * @return Number of sessions the message was sent to
      */
     public int broadcastBinary(byte[] data, long excludeSessionId) {
-        int count = 0;
+        if (data == null) {
+            return 0;
+        }
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
-
-        for (WebSocketSession session : registry.activeSessions()) {
+        Collection<WebSocketSession> active = registry.activeSessions();
+        if (active.isEmpty()) {
+            return 0;
+        }
+        long[] ids = new long[active.size()];
+        int targetCount = 0;
+        boolean hasCustomSession = false;
+        for (WebSocketSession session : active) {
+            if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
+                if (session.getClass() != WebSocketSession.class) {
+                    hasCustomSession = true;
+                    break;
+                }
+                if (targetCount == ids.length) {
+                    ids = Arrays.copyOf(ids, ids.length * 2 + 1);
+                }
+                ids[targetCount++] = session.getId();
+            }
+        }
+        if (!hasCustomSession) {
+            if (targetCount == 0) {
+                return 0;
+            }
+            int sent = NativeBridge.tryBroadcastWebSocketBinary(ids, targetCount, data, data.length);
+            if (sent >= 0) {
+                return sent;
+            }
+            if (sent != Integer.MIN_VALUE) {
+                debugError("[WebSocketBroadcaster] Native batch binary broadcast failed with status " + sent);
+                return 0;
+            }
+        }
+        int count = 0;
+        for (WebSocketSession session : active) {
             if (session != null && session.getId() != excludeSessionId && session.isOpen()) {
                 try {
                     session.sendBinary(data);
@@ -280,14 +382,48 @@ public final class WebSocketBroadcaster {
      * @return Number of sessions the message was sent to
      */
     public int broadcastBinaryToRoom(String roomName, byte[] data, long excludeSessionId) {
+        if (data == null) {
+            return 0;
+        }
         Set<Long> roomSessions = rooms.get(roomName);
         if (roomSessions == null || roomSessions.isEmpty()) {
             return 0;
         }
 
-        int count = 0;
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
-
+        long[] ids = new long[roomSessions.size()];
+        int targetCount = 0;
+        boolean hasCustomSession = false;
+        for (Long sessionId : roomSessions) {
+            long sid = sessionId;
+            if (sid != excludeSessionId) {
+                WebSocketSession session = registry.getSession(sid);
+                if (session != null && session.isOpen()) {
+                    if (session.getClass() != WebSocketSession.class) {
+                        hasCustomSession = true;
+                        break;
+                    }
+                    if (targetCount == ids.length) {
+                        ids = Arrays.copyOf(ids, ids.length * 2 + 1);
+                    }
+                    ids[targetCount++] = sid;
+                }
+            }
+        }
+        if (!hasCustomSession) {
+            if (targetCount == 0) {
+                return 0;
+            }
+            int sent = NativeBridge.tryBroadcastWebSocketBinary(ids, targetCount, data, data.length);
+            if (sent >= 0) {
+                return sent;
+            }
+            if (sent != Integer.MIN_VALUE) {
+                debugError("[WebSocketBroadcaster] Native room binary broadcast failed with status " + sent);
+                return 0;
+            }
+        }
+        int count = 0;
         for (Long sessionId : roomSessions) {
             if (sessionId != excludeSessionId) {
                 WebSocketSession session = registry.getSession(sessionId);
@@ -312,10 +448,44 @@ public final class WebSocketBroadcaster {
      * @return Number of sessions the message was sent to
      */
     public int broadcastFiltered(String message, Predicate<WebSocketSession> filter) {
-        int count = 0;
+        if (message == null) {
+            return 0;
+        }
         WebSocketRegistry registry = WebSocketRegistry.getInstance();
-
-        for (WebSocketSession session : registry.activeSessions()) {
+        Collection<WebSocketSession> active = registry.activeSessions();
+        if (active.isEmpty()) {
+            return 0;
+        }
+        long[] ids = new long[active.size()];
+        int targetCount = 0;
+        boolean hasCustomSession = false;
+        for (WebSocketSession session : active) {
+            if (session != null && session.isOpen() && filter.test(session)) {
+                if (session.getClass() != WebSocketSession.class) {
+                    hasCustomSession = true;
+                    break;
+                }
+                if (targetCount == ids.length) {
+                    ids = Arrays.copyOf(ids, ids.length * 2 + 1);
+                }
+                ids[targetCount++] = session.getId();
+            }
+        }
+        if (!hasCustomSession) {
+            if (targetCount == 0) {
+                return 0;
+            }
+            int sent = NativeBridge.tryBroadcastWebSocketText(ids, targetCount, message);
+            if (sent >= 0) {
+                return sent;
+            }
+            if (sent != Integer.MIN_VALUE) {
+                debugError("[WebSocketBroadcaster] Native filtered broadcast failed with status " + sent);
+                return 0;
+            }
+        }
+        int count = 0;
+        for (WebSocketSession session : active) {
             if (session != null && session.isOpen() && filter.test(session)) {
                 try {
                     session.sendText(message);
