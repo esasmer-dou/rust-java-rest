@@ -333,9 +333,66 @@ public final class DslJsonService {
         }
     }
 
+    /** Deserializes a JSON array using a pre-bound element reader when available. */
+    @SuppressWarnings("unchecked")
+    public static <T> java.util.List<T> parseListWithReader(
+            byte[] bytes,
+            Class<T> elementType,
+            JsonReader.ReadObject<?> preboundReader) {
+        if (bytes == null || bytes.length == 0) return java.util.List.of();
+        JsonReader.ReadObject<T> readObject = preboundReader != null
+                ? (JsonReader.ReadObject<T>) preboundReader
+                : cachedReader(elementType);
+        if (readObject == null) {
+            return parseList(bytes, elementType);
+        }
+        try {
+            JsonReader<Object> reader = THREAD_STATE.get().byteArrayReader();
+            try {
+                reader.process(bytes, bytes.length);
+                reader.getNextToken();
+                if (reader.wasNull()) return null;
+                return reader.readCollection(readObject);
+            } finally {
+                reader.process(EMPTY_BYTES, 0);
+            }
+        } catch (ConfigurationException e) {
+            throw new IllegalStateException("No JSON reader registered for " + elementType.getName(), e);
+        } catch (IOException e) {
+            throw new BadRequestException("Malformed JSON array", e);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to parse JSON array: " + e.getMessage(), e);
+        }
+    }
+
     public static byte[] toBytes(Object obj) {
         if (obj == null) {
             return NULL_BYTES;
+        }
+
+        if (DIRECT_WRITER_ENABLED) {
+            @SuppressWarnings("unchecked")
+            DirectJsonWriter<Object> directWriter =
+                    (DirectJsonWriter<Object>) findDirectWriter(obj.getClass());
+            if (directWriter != null) {
+                ThreadJsonState state = THREAD_STATE.get();
+                ByteBuffer staging = state.directBytesBuffer();
+                int written = directWriter.writeScoped(obj, staging, 0);
+                if (written >= 0) {
+                    return Arrays.copyOf(staging.array(), written);
+                }
+                int needed = -written;
+                if (needed > 0) {
+                    byte[] exact = new byte[needed];
+                    int retry = directWriter.writeScoped(obj, ByteBuffer.wrap(exact), 0);
+                    if (retry == needed) {
+                        return exact;
+                    }
+                    if (retry >= 0) {
+                        return Arrays.copyOf(exact, retry);
+                    }
+                }
+            }
         }
 
         try {
@@ -478,8 +535,20 @@ public final class DslJsonService {
         // Dedicated byte[]-only reader (zero stream refill buffer retained).
         private JsonReader<Object> byteArrayReader;
         private byte[] parseScratch;
+        private ByteBuffer directBytesBuffer;
 
         private static final int PARSE_SCRATCH_RETAIN_MAX_BYTES = 16 * 1024;
+
+        private ByteBuffer directBytesBuffer() {
+            ByteBuffer current = directBytesBuffer;
+            if (current == null) {
+                current = ByteBuffer.wrap(new byte[WRITER_INITIAL_BYTES]);
+                directBytesBuffer = current;
+            } else {
+                current.clear();
+            }
+            return current;
+        }
 
         private byte[] parseScratch(int minLength) {
             byte[] buf = parseScratch;

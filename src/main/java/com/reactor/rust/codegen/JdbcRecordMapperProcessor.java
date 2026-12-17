@@ -63,16 +63,27 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
 
         List<ComponentModel> components = new ArrayList<>();
         int ordinalIndex = 0;
+        boolean needsInstant = false;
+        boolean needsEnum = false;
         for (RecordComponentElement component : record.getRecordComponents()) {
             String column = columnName(component);
             String quoted = "\"" + escape(column) + "\"";
-            String expression = readExpression(component.asType(), quoted);
+            TypeMirror type = component.asType();
+            String expression = readExpression(type, quoted);
             if (expression == null) {
-                error(component, "Unsupported generated JDBC component type: " + component.asType());
+                error(component, "Unsupported generated JDBC component type: " + type);
                 return;
             }
+            if ("java.time.Instant".equals(type.toString())) {
+                needsInstant = true;
+            } else if (type.getKind() == TypeKind.DECLARED) {
+                Element el = processingEnv.getTypeUtils().asElement(type);
+                if (el != null && el.getKind() == ElementKind.ENUM) {
+                    needsEnum = true;
+                }
+            }
             String ordinalField = "c" + ordinalIndex++;
-            String ordinalExpression = readExpression(component.asType(), ordinalField);
+            String ordinalExpression = readExpression(type, ordinalField);
             components.add(new ComponentModel(quoted, ordinalField, expression, ordinalExpression));
         }
 
@@ -124,27 +135,31 @@ public final class JdbcRecordMapperProcessor extends AbstractProcessor {
                 }
                 writer.write("            );\n");
                 writer.write("        }\n");
-                writer.write("    }\n\n");
-                writer.write("    private static java.time.Instant instant(java.sql.ResultSet row, String column)"
-                        + " throws java.sql.SQLException {\n");
-                writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
-                writer.write("        return value == null ? null : value.toInstant();\n");
-                writer.write("    }\n\n");
-                writer.write("    private static java.time.Instant instant(java.sql.ResultSet row, int column)"
-                        + " throws java.sql.SQLException {\n");
-                writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
-                writer.write("        return value == null ? null : value.toInstant();\n");
-                writer.write("    }\n\n");
-                writer.write("    private static <E extends java.lang.Enum<E>> E enumValue("
-                        + "java.sql.ResultSet row, String column, Class<E> type) throws java.sql.SQLException {\n");
-                writer.write("        String value = row.getString(column);\n");
-                writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
-                writer.write("    }\n\n");
-                writer.write("    private static <E extends java.lang.Enum<E>> E enumValue("
-                        + "java.sql.ResultSet row, int column, Class<E> type) throws java.sql.SQLException {\n");
-                writer.write("        String value = row.getString(column);\n");
-                writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
                 writer.write("    }\n");
+                if (needsInstant) {
+                    writer.write("\n    private static java.time.Instant instant(java.sql.ResultSet row, String column)"
+                            + " throws java.sql.SQLException {\n");
+                    writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
+                    writer.write("        return value == null ? null : value.toInstant();\n");
+                    writer.write("    }\n\n");
+                    writer.write("    private static java.time.Instant instant(java.sql.ResultSet row, int column)"
+                            + " throws java.sql.SQLException {\n");
+                    writer.write("        java.sql.Timestamp value = row.getTimestamp(column);\n");
+                    writer.write("        return value == null ? null : value.toInstant();\n");
+                    writer.write("    }\n");
+                }
+                if (needsEnum) {
+                    writer.write("\n    private static <E extends java.lang.Enum<E>> E enumValue("
+                            + "java.sql.ResultSet row, String column, Class<E> type) throws java.sql.SQLException {\n");
+                    writer.write("        String value = row.getString(column);\n");
+                    writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
+                    writer.write("    }\n\n");
+                    writer.write("    private static <E extends java.lang.Enum<E>> E enumValue("
+                            + "java.sql.ResultSet row, int column, Class<E> type) throws java.sql.SQLException {\n");
+                    writer.write("        String value = row.getString(column);\n");
+                    writer.write("        return value == null ? null : java.lang.Enum.valueOf(type, value);\n");
+                    writer.write("    }\n");
+                }
                 writer.write("}\n");
             }
         } catch (IOException failure) {

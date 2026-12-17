@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -71,6 +72,8 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private boolean clientPermit;
     private boolean nativeResponses;
     private boolean reusableEmptyBody;
+    private boolean headerlessBody;
+    private boolean directMetadataPoll;
 
     int maxRequestBytes() { return maxRequest; }
     int maxResponseBytes() { return maxResponse; }
@@ -104,6 +107,8 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         NativeOutboundHttp.loadAndProbe();
         nativeResponses = NativeOutboundHttp.supportsNativeResponses();
         reusableEmptyBody = NativeOutboundHttp.supportsReusableEmptyBody();
+        headerlessBody = NativeOutboundHttp.supportsHeaderlessBody();
+        directMetadataPoll = NativeOutboundHttp.supportsDirectMetadataPoll();
         if (!CLIENTS.tryAcquire()) throw new IllegalStateException("At most 8 native outbound runtimes may be live");
         clientPermit = true;
         try {
@@ -416,12 +421,24 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         try {
             metric("reactor_http_client_requests_total");
             RequestMetadata metadata = call.metadata;
-            if (metadata.preparedId != 0) NativeOutboundHttp.sendPrepared(handle, id, metadata.preparedId,
-                    call.body, metadata.timeoutMs, delay, call.ownedResponse);
-            else if (call.ownedResponse) NativeOutboundHttp.sendOwned(handle, id, metadata.method, metadata.uri,
-                    metadata.headers, call.body, metadata.timeoutMs, delay);
-            else NativeOutboundHttp.send(handle, id, metadata.method, metadata.uri, metadata.headers, call.body,
-                    metadata.timeoutMs, delay);
+            if (metadata.preparedId != 0) {
+                if (headerlessBody && !call.materializeHeaders && !call.ownedResponse) {
+                    NativeOutboundHttp.sendPreparedBody(handle, id, metadata.preparedId,
+                            call.body, metadata.timeoutMs, delay);
+                } else {
+                    NativeOutboundHttp.sendPrepared(handle, id, metadata.preparedId,
+                            call.body, metadata.timeoutMs, delay, call.ownedResponse);
+                }
+            } else if (call.ownedResponse) {
+                NativeOutboundHttp.sendOwned(handle, id, metadata.method, metadata.uri,
+                        metadata.headers, call.body, metadata.timeoutMs, delay);
+            } else if (headerlessBody && !call.materializeHeaders) {
+                NativeOutboundHttp.sendBody(handle, id, metadata.method, metadata.uri, metadata.headers, call.body,
+                        metadata.timeoutMs, delay);
+            } else {
+                NativeOutboundHttp.send(handle, id, metadata.method, metadata.uri, metadata.headers, call.body,
+                        metadata.timeoutMs, delay);
+            }
             wakeCompletions();
             // Cancellation before native registration is harmless: recheck after registration.
             if (closed() || call.cancelled()) NativeOutboundHttp.cancel(handle, id);
@@ -458,6 +475,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private void completeLoop(int workerIndex) {
         Object[] metadata = null;
         CompletionMetadata bytes = null;
+        ByteBuffer directMeta = directMetadataPoll ? ByteBuffer.allocateDirect(4096) : null;
         try {
             bytes = new CompletionMetadata();
             metadata = new Object[1];
@@ -474,6 +492,21 @@ final class NativeHttpTransport implements HttpExchangeTransport {
                 recentCompletion = false;
                 // cancel() signals JNI directly; submit() rechecks after native registration.
                 // Scanning every slot here adds capacity-sized work to every completion.
+                if (directMeta != null) {
+                    byte[] body = NativeOutboundHttp.pollNativeBodyInto(handle, directMeta, metadata, EMPTY, 50);
+                    if (body == null) continue;
+                    recentCompletion = true;
+                    int directLen = directMeta.getInt(0);
+                    if (directLen > 0) {
+                        bytes.resetDirect(directMeta, Integer.BYTES, directLen);
+                        dispatchCompletion(bytes, body);
+                    } else {
+                        Object header = metadata[0];
+                        metadata[0] = null;
+                        dispatchCompletion(bytes, header, body);
+                    }
+                    continue;
+                }
                 byte[] body = reusableEmptyBody
                         ? NativeOutboundHttp.pollNativeBodyReusable(handle, metadata, EMPTY, 50)
                         : nativeResponses ? NativeOutboundHttp.pollNativeBody(handle, metadata, 50)
@@ -496,6 +529,10 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private void dispatchCompletion(CompletionMetadata bytes, Object header, byte[] body) {
         if (!(header instanceof byte[] event)) throw new IllegalStateException("Missing native completion metadata");
         bytes.reset(event);
+        dispatchCompletion(bytes, body);
+    }
+
+    private void dispatchCompletion(CompletionMetadata bytes, byte[] body) {
         int nativeId = nativeResponses ? bytes.getInt() : 0;
         boolean handedOff = false;
         try {
@@ -753,7 +790,18 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private static String text(CompletionMetadata bytes, java.nio.charset.Charset charset) {
         int length = bytes.getInt();
         if (length < 0 || length > bytes.remaining()) throw new IllegalStateException("Invalid native header size");
-        String value = new String(bytes.data, bytes.position, length, charset);
+        String value;
+        if (bytes.direct != null) {
+            if (length == 0) {
+                value = "";
+            } else {
+                byte[] tmp = length <= bytes.scratch.length ? bytes.scratch : new byte[length];
+                bytes.direct.get(bytes.position, tmp, 0, length);
+                value = new String(tmp, 0, length, charset);
+            }
+        } else {
+            value = new String(bytes.data, bytes.position, length, charset);
+        }
         bytes.skip(length);
         return value;
     }
@@ -762,11 +810,30 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     // generations and failures, so an idle worker never pins a JNI byte array.
     static final class CompletionMetadata {
         private byte[] data = EMPTY;
+        private ByteBuffer direct;
+        private final byte[] scratch = new byte[256];
         private int position;
+        private int limit;
 
-        void reset(byte[] frame) { data = java.util.Objects.requireNonNull(frame); position = 0; }
-        void clear() { data = EMPTY; position = 0; }
-        int remaining() { return data.length - position; }
+        void reset(byte[] frame) {
+            direct = null;
+            data = java.util.Objects.requireNonNull(frame);
+            position = 0;
+            limit = data.length;
+        }
+
+        void resetDirect(ByteBuffer buffer, int offset, int length) {
+            if (offset < 0 || length < 0 || offset > buffer.capacity() - length) {
+                throw new IllegalStateException("Invalid native direct metadata bounds");
+            }
+            direct = buffer;
+            data = EMPTY;
+            position = offset;
+            limit = offset + length;
+        }
+
+        void clear() { direct = null; data = EMPTY; position = 0; limit = 0; }
+        int remaining() { return limit - position; }
         boolean hasRemaining() { return remaining() != 0; }
 
         HttpHeaders readHeaders(int maxHeaders, boolean materialize) {
@@ -801,6 +868,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (remaining() < Integer.BYTES) throw new java.nio.BufferUnderflowException();
             int offset = position;
             position += Integer.BYTES;
+            if (direct != null) return direct.getInt(offset);
             return (data[offset] & 255) << 24 | (data[offset + 1] & 255) << 16
                     | (data[offset + 2] & 255) << 8 | data[offset + 3] & 255;
         }

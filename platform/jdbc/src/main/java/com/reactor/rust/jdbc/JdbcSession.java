@@ -25,9 +25,45 @@ public final class JdbcSession {
         }
     }
 
+    /** Executes batched DML on a single PreparedStatement in chunks of up to 256 rows. */
+    public <T> int updateBatch(String sql, List<T> items, BatchBinder<T> binder) throws SQLException {
+        if (items == null || items.isEmpty()) return 0;
+        if (!active || owner != Thread.currentThread())
+            throw new IllegalStateException("JdbcSession is valid only on its transaction callback thread");
+        int total = 0;
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setQueryTimeout(timeoutSeconds);
+            int pending = 0;
+            for (int i = 0; i < items.size(); i++) {
+                binder.bind(statement, items.get(i));
+                statement.addBatch();
+                if (++pending == 256) {
+                    total += sumBatchCounts(statement.executeBatch());
+                    pending = 0;
+                }
+            }
+            if (pending > 0) {
+                total += sumBatchCounts(statement.executeBatch());
+            }
+        }
+        return total;
+    }
+
+    private static int sumBatchCounts(int[] counts) {
+        int sum = 0;
+        for (int count : counts) {
+            if (count > 0) sum += count;
+            else if (count == java.sql.Statement.SUCCESS_NO_INFO) sum += 1;
+        }
+        return sum;
+    }
+
     public <T> T queryOne(String sql, Binder binder, Mapper<T> mapper, T missing) throws SQLException {
-        try (PreparedStatement statement = prepare(sql, binder); ResultSet rows = statement.executeQuery()) {
-            return rows.next() ? mapper.map(rows) : missing;
+        try (PreparedStatement statement = prepare(sql, binder)) {
+            statement.setMaxRows(1);
+            try (ResultSet rows = statement.executeQuery()) {
+                return rows.next() ? mapper.map(rows) : missing;
+            }
         }
     }
 
@@ -115,6 +151,9 @@ public final class JdbcSession {
     @FunctionalInterface public interface Binder {
         Binder NONE = statement -> {};
         void bind(PreparedStatement statement) throws SQLException;
+    }
+    @FunctionalInterface public interface BatchBinder<T> {
+        void bind(PreparedStatement statement, T item) throws SQLException;
     }
     @FunctionalInterface public interface Mapper<T> { T map(ResultSet row) throws SQLException; }
     @FunctionalInterface public interface MapperFactory<T> { Mapper<T> bind(ResultSet rows) throws SQLException; }

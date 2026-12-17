@@ -337,6 +337,47 @@ public class NativeBridge {
 
     public static native int sendWebSocketBinary(long sessionId, byte[] data, int len);
 
+    /** Additive batch broadcast JNI export (zero-copy Arc<str> fan-out inside Rust). */
+    public static native int broadcastWebSocketText(long[] sessionIds, int count, String message);
+
+    /** Additive batch broadcast JNI export (zero-copy Bytes fan-out inside Rust). */
+    public static native int broadcastWebSocketBinary(long[] sessionIds, int count, byte[] data, int len);
+
+    private static volatile boolean wsBatchBroadcastAvailable = true;
+
+    /**
+     * Broadcasts text to {@code sessionIds[0..count)} in a single JNI call.
+     * Returns {@code >= 0} sent count on success, or {@code Integer.MIN_VALUE} when the loaded
+     * native library predates additive batch broadcast exports so callers can fall back cleanly.
+     */
+    public static int tryBroadcastWebSocketText(long[] sessionIds, int count, String message) {
+        if (!wsBatchBroadcastAvailable) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return broadcastWebSocketText(sessionIds, count, message);
+        } catch (UnsatisfiedLinkError olderNative) {
+            wsBatchBroadcastAvailable = false;
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    /**
+     * Broadcasts binary bytes to {@code sessionIds[0..count)} in a single JNI call.
+     * Returns {@code >= 0} sent count on success, or {@code Integer.MIN_VALUE} when unavailable.
+     */
+    public static int tryBroadcastWebSocketBinary(long[] sessionIds, int count, byte[] data, int len) {
+        if (!wsBatchBroadcastAvailable) {
+            return Integer.MIN_VALUE;
+        }
+        try {
+            return broadcastWebSocketBinary(sessionIds, count, data, len);
+        } catch (UnsatisfiedLinkError olderNative) {
+            wsBatchBroadcastAvailable = false;
+            return Integer.MIN_VALUE;
+        }
+    }
+
     public static native int sendWebSocketBinaryBuffer(
             long sessionId,
             ByteBuffer data,
