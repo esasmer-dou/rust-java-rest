@@ -29,6 +29,9 @@ final class ValidationCodeEmitter {
     final Map<String, TypeElement> validationTypes = new TreeMap<>();
 
     String generateValidator(TypeElement type) {
+        if (!hasConstraintsOrDefaults(type)) {
+            return "";
+        }
         String packageName = processor.environment().getElementUtils().getPackageOf(type)
                 .getQualifiedName().toString();
         String localTypeName = type.getQualifiedName().toString();
@@ -65,7 +68,10 @@ final class ValidationCodeEmitter {
                 writer.write("        java.util.ArrayList<com.reactor.rust.validation.ConstraintViolation> violations = null;\n");
                 int fieldIndex = 0;
                 for (RecordComponentElement component : type.getRecordComponents()) {
-                    writeFieldValidation(writer, type, component, fieldIndex++, patterns);
+                    if (hasFieldConstraints(type, component)) {
+                        writeFieldValidation(writer, type, component, fieldIndex, patterns);
+                    }
+                    fieldIndex++;
                 }
                 writer.write("        return com.reactor.rust.validation.GeneratedValidationSupport.result(violations);\n");
                 writer.write("    }\n");
@@ -79,6 +85,44 @@ final class ValidationCodeEmitter {
                     type);
             return null;
         }
+    }
+
+    boolean hasConstraintsOrDefaults(TypeElement type) {
+        for (RecordComponentElement component : type.getRecordComponents()) {
+            if (hasFieldConstraints(type, component)) {
+                return true;
+            }
+            AnnotationMirror field = validationAnnotation(type, component, FIELD);
+            if (field != null && !processor.annotationString(field, "defaultValue", "").isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    boolean hasFieldConstraints(TypeElement owner, RecordComponentElement component) {
+        if (validationAnnotation(owner, component, NOT_NULL) != null
+                || validationAnnotation(owner, component, NOT_BLANK) != null
+                || validationAnnotation(owner, component, NOT_EMPTY) != null
+                || validationAnnotation(owner, component, SIZE) != null
+                || validationAnnotation(owner, component, EMAIL) != null
+                || validationAnnotation(owner, component, PATTERN) != null
+                || validationAnnotation(owner, component, MIN) != null
+                || validationAnnotation(owner, component, MAX) != null
+                || validationAnnotation(owner, component, POSITIVE) != null
+                || validationAnnotation(owner, component, NEGATIVE) != null
+                || validationAnnotation(owner, component, DECIMAL_MIN) != null
+                || validationAnnotation(owner, component, DECIMAL_MAX) != null) {
+            return true;
+        }
+        AnnotationMirror field = validationAnnotation(owner, component, FIELD);
+        if (field == null) {
+            return false;
+        }
+        return processor.annotationBoolean(field, "required", false)
+                || !processor.annotationString(field, "pattern", "").isEmpty()
+                || Double.compare(processor.annotationDouble(field, "min", Double.MIN_VALUE), Double.MIN_VALUE) != 0
+                || Double.compare(processor.annotationDouble(field, "max", Double.MAX_VALUE), Double.MAX_VALUE) != 0;
     }
 
     Map<String, String> validatorPatterns(TypeElement type) {

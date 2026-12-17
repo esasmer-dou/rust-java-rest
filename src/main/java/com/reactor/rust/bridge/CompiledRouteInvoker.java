@@ -1008,7 +1008,12 @@ final class CompiledRouteInvoker {
                             (info.type != byte[].class && info.type != ByteBuffer.class)
                                     ? com.reactor.rust.json.DslJsonService.findReader(info.type)
                                     : null);
-                    yield info.validate ? new ValidatingBodyResolver(bodyResolver) : bodyResolver;
+                    yield info.validate
+                            ? new ValidatingBodyResolver(
+                                    bodyResolver,
+                                    info.type,
+                                    com.reactor.rust.validation.GeneratedValidators.findValidator(info.type))
+                            : bodyResolver;
             }
             case LEGACY_BUFFER -> NullResolver.INSTANCE;
             case LEGACY_INT -> ZeroIntResolver.INSTANCE;
@@ -1237,7 +1242,10 @@ final class CompiledRouteInvoker {
         }
     }
 
-    private record ValidatingBodyResolver(BodyResolver delegate) implements ArgumentResolver {
+    private record ValidatingBodyResolver(
+            BodyResolver delegate,
+            Class<?> targetType,
+            com.reactor.rust.validation.GeneratedValidator preboundValidator) implements ArgumentResolver {
         Object resolveBinary(byte[] envelope, int bodyOff, int bodyLen, ByteBuffer inBuffer, byte[] bodyScratch) {
             return validate(delegate.resolveBinary(envelope, bodyOff, bodyLen, inBuffer, bodyScratch));
         }
@@ -1267,11 +1275,13 @@ final class CompiledRouteInvoker {
             return validate(delegate.resolveDirect(body, bodyLen, params, headers));
         }
 
-        private static Object validate(Object value) {
+        private Object validate(Object value) {
             if (value == null) {
                 return null;
             }
-            ValidationResult result = DTOValidator.getInstance().validate(value);
+            ValidationResult result = (preboundValidator != null && value.getClass() == targetType)
+                    ? preboundValidator.validate(value)
+                    : DTOValidator.getInstance().validate(value);
             if (result.hasErrors()) {
                 throw new ValidationException(result);
             }

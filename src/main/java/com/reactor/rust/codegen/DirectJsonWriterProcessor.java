@@ -49,6 +49,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
 
     private final List<WriterModel> writers = new ArrayList<>();
     private final Set<String> generated = new HashSet<>();
+    private final Map<String, String> generatedWriterTypes = new LinkedHashMap<>();
     private boolean providerGenerated;
     private boolean swarEnabled;
 
@@ -77,6 +78,8 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
 
     @Override
     public boolean process(Set<? extends TypeElement> annotations, RoundEnvironment roundEnv) {
+        List<CandidateRecord> candidates = new ArrayList<>();
+        Set<String> seenInRound = new HashSet<>();
         TypeElement marker = processingEnv.getElementUtils().getTypeElement(ANNOTATION);
         if (marker != null) {
             for (Element element : roundEnv.getElementsAnnotatedWith(marker)) {
@@ -84,16 +87,35 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                     error(element, "@GenerateDirectJsonWriter requires a record");
                     continue;
                 }
-                generateWriter(record, true);
+                if (seenInRound.add(record.getQualifiedName().toString())) {
+                    candidates.add(new CandidateRecord(record, true));
+                }
             }
         }
         TypeElement compiledJson = processingEnv.getElementUtils().getTypeElement(COMPILED_JSON);
         if (compiledJson != null) {
             for (Element element : roundEnv.getElementsAnnotatedWith(compiledJson)) {
                 if (element instanceof TypeElement record && isAutoEligibleCompiledJsonRecord(record)) {
-                    generateWriter(record, false);
+                    if (seenInRound.add(record.getQualifiedName().toString())) {
+                        candidates.add(new CandidateRecord(record, false));
+                    }
                 }
             }
+        }
+        List<PreparedWriter> prepared = new ArrayList<>(candidates.size());
+        for (CandidateRecord candidate : candidates) {
+            PreparedWriter ready = prepareWriter(candidate.record(), candidate.explicit());
+            if (ready != null) {
+                prepared.add(ready);
+                if (isAccessibleFromPackage(candidate.record())) {
+                    generatedWriterTypes.put(
+                            candidate.record().getQualifiedName().toString(),
+                            ready.generatedName());
+                }
+            }
+        }
+        for (PreparedWriter ready : prepared) {
+            emitWriter(ready);
         }
         if (roundEnv.processingOver() && !providerGenerated && !writers.isEmpty()) {
             providerGenerated = true;
@@ -197,13 +219,13 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         return name.append("DirectJsonWriter").toString();
     }
 
-    private void generateWriter(TypeElement record, boolean explicit) {
+    private PreparedWriter prepareWriter(TypeElement record, boolean explicit) {
         String packageName = processingEnv.getElementUtils().getPackageOf(record)
                 .getQualifiedName().toString();
         String simpleName = writerSimpleName(record);
         String generatedName = packageName.isEmpty() ? simpleName : packageName + "." + simpleName;
         if (!generated.add(generatedName)) {
-            return;
+            return null;
         }
 
         LinkedHashSet<String> visiting = new LinkedHashSet<>();
@@ -215,11 +237,21 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                         + "Supported values are scalars, nested records, Optional, arrays and Iterable values. "
                         + "Use an explicit business writer for maps, byte arrays or cyclic graphs.");
             }
-            return;
+            return null;
         }
+        return new PreparedWriter(record, packageName, simpleName, generatedName, components);
+    }
+
+    private void emitWriter(PreparedWriter ready) {
+        TypeElement record = ready.record();
+        String packageName = ready.packageName();
+        String simpleName = ready.simpleName();
+        String generatedName = ready.generatedName();
+        List<ComponentModel> components = ready.components();
+        String rootRecordName = record.getQualifiedName().toString();
 
         try {
-            FieldTable fieldTable = fieldTable(components, swarEnabled);
+            FieldTable fieldTable = fieldTable(components, swarEnabled, rootRecordName);
             JavaFileObject source = processingEnv.getFiler().createSourceFile(generatedName, record);
             try (Writer writer = source.openWriter()) {
                 if (!packageName.isEmpty()) {
@@ -259,7 +291,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                     writer.write("        json.beginObject();\n");
                 }
                 int[] sequence = {0};
-                writeComponents(writer, components, "value", "        ", sequence, fieldTable);
+                writeComponents(writer, components, "value", "        ", sequence, fieldTable, rootRecordName);
                 writer.write("        json.endObject();\n");
                 writer.write("    }\n\n");
                 writer.write("    private static int writeInto(" + record.getQualifiedName()
@@ -269,7 +301,8 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 writer.write("    }\n");
                 writer.write("}\n");
             }
-            writers.add(new WriterModel(record.getQualifiedName().toString(), generatedName));
+            String binaryName = processingEnv.getElementUtils().getBinaryName(record).toString();
+            writers.add(new WriterModel(record.getQualifiedName().toString(), binaryName, generatedName));
         } catch (IOException failure) {
             error(record, "Failed to generate direct JSON writer: " + failure.getMessage());
         }
@@ -339,12 +372,21 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (name.equals("java.math.BigDecimal") || name.equals("java.math.BigInteger")) {
             return ValueModel.scalar(ValueKind.DECIMAL);
         }
-        if (name.equals("java.util.UUID") || (explicit && name.startsWith("java.time."))) {
+        if (name.equals("java.util.UUID")) {
+            return ValueModel.scalar(ValueKind.UUID);
+        }
+        if (explicit && name.equals("java.time.LocalDate")) {
+            return ValueModel.scalar(ValueKind.LOCAL_DATE);
+        }
+        if (explicit && name.startsWith("java.time.")) {
             return ValueModel.scalar(ValueKind.TO_STRING);
         }
 
         Element element = processingEnv.getTypeUtils().asElement(type);
         if (element != null && element.getKind() == ElementKind.ENUM) {
+            if (element instanceof TypeElement enumType && !enumOverridesToString(enumType)) {
+                return ValueModel.scalar(ValueKind.ENUM_NAME);
+            }
             return ValueModel.scalar(ValueKind.TO_STRING);
         }
         if (name.equals("java.util.Optional")) {
@@ -370,7 +412,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             }
             List<ComponentModel> nestedComponents = components(nestedRecord, visiting, explicit);
             visiting.remove(recordName);
-            return nestedComponents == null ? null : ValueModel.record(nestedComponents);
+            return nestedComponents == null ? null : ValueModel.record(recordName, nestedComponents);
         }
         return null;
     }
@@ -393,13 +435,34 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 processingEnv.getTypeUtils().erasure(iterable.asType()));
     }
 
+    private static boolean enumOverridesToString(TypeElement enumType) {
+        for (Element enclosed : enumType.getEnclosedElements()) {
+            if (enclosed.getKind() == ElementKind.METHOD
+                    && enclosed.getSimpleName().contentEquals("toString")
+                    && ((javax.lang.model.element.ExecutableElement) enclosed).getParameters().isEmpty()) {
+                return true;
+            }
+            if (enclosed.getKind() == ElementKind.ENUM_CONSTANT) {
+                for (Element member : enclosed.getEnclosedElements()) {
+                    if (member.getKind() == ElementKind.METHOD
+                            && member.getSimpleName().contentEquals("toString")
+                            && ((javax.lang.model.element.ExecutableElement) member).getParameters().isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     private void writeComponents(
             Writer writer,
             List<ComponentModel> components,
             String owner,
             String indent,
             int[] sequence,
-            FieldTable fieldTable) throws IOException {
+            FieldTable fieldTable,
+            String rootRecordName) throws IOException {
         for (int index = 0; index < components.size(); index++) {
             ComponentModel component = components.get(index);
             if (swarEnabled && index > 0) {
@@ -411,7 +474,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                     : (index == 0 ? "{" : ",") + component.name();
             FieldSlice field = fieldTable.fields().get(fieldKey);
             writeFieldPrefix(writer, field, indent);
-            writeValue(writer, component.value(), accessor, indent, sequence, fieldTable);
+            writeValue(writer, component.value(), accessor, indent, sequence, fieldTable, rootRecordName);
         }
     }
 
@@ -438,7 +501,8 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             String expression,
             String indent,
             int[] sequence,
-            FieldTable fieldTable) throws IOException {
+            FieldTable fieldTable,
+            String rootRecordName) throws IOException {
         switch (model.kind()) {
             case INT -> writer.write(indent + "json.number(" + expression + ");\n");
             case LONG -> writer.write(indent + "json.number(" + expression + ");\n");
@@ -446,16 +510,27 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             case BOOLEAN -> writer.write(indent + "json.bool(" + expression + ");\n");
             case CHARACTER -> writer.write(indent + "json.string(String.valueOf(" + expression + "));\n");
             case STRING -> writer.write(indent + "json.string(" + expression + ");\n");
+            case UUID -> writer.write(indent + "json.uuid(" + expression + ");\n");
+            case LOCAL_DATE -> writer.write(indent + "json.localDate(" + expression + ");\n");
+            case ENUM_NAME -> writer.write(indent + "json.enumName(" + expression + ");\n");
             case TO_STRING -> writeNullableToString(writer, expression, indent, false, sequence);
             case DECIMAL -> writeNullableToString(writer, expression, indent, true, sequence);
             case BOXED_INT -> writeNullableNumber(writer, expression, indent, "intValue", sequence);
             case BOXED_LONG -> writeNullableNumber(writer, expression, indent, "longValue", sequence);
             case BOXED_DOUBLE -> writeNullableNumber(writer, expression, indent, "doubleValue", sequence);
             case BOXED_BOOLEAN -> writeNullableBoolean(writer, expression, indent, sequence);
-            case RECORD -> writeRecord(writer, model, expression, indent, sequence, fieldTable);
-            case ARRAY, LIST, ITERABLE -> writeArrayLike(writer, model, expression, indent, sequence, fieldTable);
-            case OPTIONAL -> writeOptional(writer, model, expression, indent, sequence, fieldTable);
+            case RECORD -> writeRecord(writer, model, expression, indent, sequence, fieldTable, rootRecordName);
+            case ARRAY, LIST, ITERABLE -> writeArrayLike(writer, model, expression, indent, sequence, fieldTable, rootRecordName);
+            case OPTIONAL -> writeOptional(writer, model, expression, indent, sequence, fieldTable, rootRecordName);
         }
+    }
+
+    private String delegateWriterFor(ValueModel model, String rootRecordName) {
+        String recordType = model.recordType();
+        if (recordType == null || recordType.equals(rootRecordName)) {
+            return null;
+        }
+        return generatedWriterTypes.get(recordType);
     }
 
     private void writeRecord(
@@ -464,7 +539,13 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             String expression,
             String indent,
             int[] sequence,
-            FieldTable fieldTable) throws IOException {
+            FieldTable fieldTable,
+            String rootRecordName) throws IOException {
+        String delegate = delegateWriterFor(model, rootRecordName);
+        if (delegate != null) {
+            writer.write(indent + delegate + ".INSTANCE.writeElement(" + expression + ", json);\n");
+            return;
+        }
         String local = "nested_" + sequence[0]++;
         writer.write(indent + "var " + local + " = " + expression + ";\n");
         writer.write(indent + "if (" + local + " == null) {\n");
@@ -473,7 +554,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         if (swarEnabled || model.components().isEmpty()) {
             writer.write(indent + "    json.beginObject();\n");
         }
-        writeComponents(writer, model.components(), local, indent + "    ", sequence, fieldTable);
+        writeComponents(writer, model.components(), local, indent + "    ", sequence, fieldTable, rootRecordName);
         writer.write(indent + "    json.endObject();\n");
         writer.write(indent + "}\n");
     }
@@ -484,7 +565,8 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             String expression,
             String indent,
             int[] sequence,
-            FieldTable fieldTable) throws IOException {
+            FieldTable fieldTable,
+            String rootRecordName) throws IOException {
         String local = "values_" + sequence[0]++;
         writer.write(indent + "var " + local + " = " + expression + ";\n");
         writer.write(indent + "if (" + local + " == null) {\n");
@@ -495,7 +577,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             String idx = "idx_" + sequence[0]++;
             writer.write(indent + "    for (int " + idx + " = 0; " + idx + " < " + local + ".length; " + idx + "++) {\n");
             writer.write(indent + "        if (" + idx + " > 0) json.comma();\n");
-            writeValue(writer, model.element(), local + "[" + idx + "]", indent + "        ", sequence, fieldTable);
+            writeValue(writer, model.element(), local + "[" + idx + "]", indent + "        ", sequence, fieldTable, rootRecordName);
             writer.write(indent + "    }\n");
         } else if (model.kind() == ValueKind.LIST) {
             String idx = "idx_" + sequence[0]++;
@@ -505,14 +587,14 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             writer.write(indent + "    if (" + local + " instanceof java.util.RandomAccess) {\n");
             writer.write(indent + "        for (int " + idx + " = 0, " + len + " = " + local + ".size(); " + idx + " < " + len + "; " + idx + "++) {\n");
             writer.write(indent + "            if (" + idx + " > 0) json.comma();\n");
-            writeValue(writer, model.element(), local + ".get(" + idx + ")", indent + "            ", sequence, fieldTable);
+            writeValue(writer, model.element(), local + ".get(" + idx + ")", indent + "            ", sequence, fieldTable, rootRecordName);
             writer.write(indent + "        }\n");
             writer.write(indent + "    } else {\n");
             writer.write(indent + "        boolean " + first + " = true;\n");
             writer.write(indent + "        for (var " + item + " : " + local + ") {\n");
             writer.write(indent + "            if (!" + first + ") json.comma();\n");
             writer.write(indent + "            " + first + " = false;\n");
-            writeValue(writer, model.element(), item, indent + "            ", sequence, fieldTable);
+            writeValue(writer, model.element(), item, indent + "            ", sequence, fieldTable, rootRecordName);
             writer.write(indent + "        }\n");
             writer.write(indent + "    }\n");
         } else {
@@ -522,7 +604,7 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             writer.write(indent + "    for (var " + item + " : " + local + ") {\n");
             writer.write(indent + "        if (!" + first + ") json.comma();\n");
             writer.write(indent + "        " + first + " = false;\n");
-            writeValue(writer, model.element(), item, indent + "        ", sequence, fieldTable);
+            writeValue(writer, model.element(), item, indent + "        ", sequence, fieldTable, rootRecordName);
             writer.write(indent + "    }\n");
         }
         writer.write(indent + "    json.endArray();\n");
@@ -535,13 +617,14 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
             String expression,
             String indent,
             int[] sequence,
-            FieldTable fieldTable) throws IOException {
+            FieldTable fieldTable,
+            String rootRecordName) throws IOException {
         String local = "optional_" + sequence[0]++;
         writer.write(indent + "var " + local + " = " + expression + ";\n");
         writer.write(indent + "if (" + local + " == null || " + local + ".isEmpty()) {\n");
         writer.write(indent + "    json.nullValue();\n");
         writer.write(indent + "} else {\n");
-        writeValue(writer, model.element(), local + ".get()", indent + "    ", sequence, fieldTable);
+        writeValue(writer, model.element(), local + ".get()", indent + "    ", sequence, fieldTable, rootRecordName);
         writer.write(indent + "}\n");
     }
 
@@ -573,9 +656,9 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                 + local + ".booleanValue());\n");
     }
 
-    private static FieldTable fieldTable(List<ComponentModel> components, boolean swarEnabled) {
+    private FieldTable fieldTable(List<ComponentModel> components, boolean swarEnabled, String rootRecordName) {
         LinkedHashSet<String> keys = new LinkedHashSet<>();
-        collectFieldNames(components, keys, swarEnabled);
+        collectFieldNames(components, keys, swarEnabled, rootRecordName);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         Map<String, FieldSlice> fields = new LinkedHashMap<>();
         for (String key : keys) {
@@ -614,20 +697,22 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         return word;
     }
 
-    private static void collectFieldNames(List<ComponentModel> components, Set<String> names, boolean swarEnabled) {
+    private void collectFieldNames(
+            List<ComponentModel> components, Set<String> names, boolean swarEnabled, String rootRecordName) {
         for (int index = 0; index < components.size(); index++) {
             ComponentModel component = components.get(index);
             names.add(swarEnabled ? component.name() : (index == 0 ? "{" : ",") + component.name());
-            collectNestedFieldNames(component.value(), names, swarEnabled);
+            collectNestedFieldNames(component.value(), names, swarEnabled, rootRecordName);
         }
     }
 
-    private static void collectNestedFieldNames(ValueModel value, Set<String> names, boolean swarEnabled) {
-        if (value.kind() == ValueKind.RECORD) {
-            collectFieldNames(value.components(), names, swarEnabled);
+    private void collectNestedFieldNames(
+            ValueModel value, Set<String> names, boolean swarEnabled, String rootRecordName) {
+        if (value.kind() == ValueKind.RECORD && delegateWriterFor(value, rootRecordName) == null) {
+            collectFieldNames(value.components(), names, swarEnabled, rootRecordName);
         }
         if (value.element() != null) {
-            collectNestedFieldNames(value.element(), names, swarEnabled);
+            collectNestedFieldNames(value.element(), names, swarEnabled, rootRecordName);
         }
     }
 
@@ -654,11 +739,21 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
                         + " implements com.reactor.rust.json.DirectJsonWriterProvider {\n");
                 writer.write("    @Override\n");
                 writer.write("    public com.reactor.rust.json.DirectJsonWriter<?> findWriter(Class<?> type) {\n");
-                for (WriterModel model : writers) {
-                    writer.write("        if (type == " + model.recordType() + ".class) return "
-                            + model.writerType() + ".INSTANCE;\n");
+                if (writers.size() <= 8) {
+                    for (WriterModel model : writers) {
+                        writer.write("        if (type == " + model.recordType() + ".class) return "
+                                + model.writerType() + ".INSTANCE;\n");
+                    }
+                    writer.write("        return null;\n");
+                } else {
+                    writer.write("        return switch (type.getName()) {\n");
+                    for (WriterModel model : writers) {
+                        writer.write("            case \"" + model.binaryName() + "\" -> type == "
+                                + model.recordType() + ".class ? " + model.writerType() + ".INSTANCE : null;\n");
+                    }
+                    writer.write("            default -> null;\n");
+                    writer.write("        };\n");
                 }
-                writer.write("        return null;\n");
                 writer.write("    }\n");
                 writer.write("}\n");
             }
@@ -703,6 +798,9 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
         BOXED_DOUBLE,
         BOXED_BOOLEAN,
         STRING,
+        UUID,
+        LOCAL_DATE,
+        ENUM_NAME,
         TO_STRING,
         DECIMAL,
         CHARACTER,
@@ -716,20 +814,30 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
     private record ValueModel(
             ValueKind kind,
             ValueModel element,
+            String recordType,
             List<ComponentModel> components) {
 
         static ValueModel scalar(ValueKind kind) {
-            return new ValueModel(kind, null, List.of());
+            return new ValueModel(kind, null, null, List.of());
         }
 
         static ValueModel container(ValueKind kind, ValueModel element) {
-            return new ValueModel(kind, element, List.of());
+            return new ValueModel(kind, element, null, List.of());
         }
 
-        static ValueModel record(List<ComponentModel> components) {
-            return new ValueModel(ValueKind.RECORD, null, List.copyOf(components));
+        static ValueModel record(String recordType, List<ComponentModel> components) {
+            return new ValueModel(ValueKind.RECORD, null, recordType, List.copyOf(components));
         }
     }
+
+    private record CandidateRecord(TypeElement record, boolean explicit) {}
+
+    private record PreparedWriter(
+            TypeElement record,
+            String packageName,
+            String simpleName,
+            String generatedName,
+            List<ComponentModel> components) {}
 
     private record ComponentModel(String name, ValueModel value) {}
 
@@ -737,5 +845,5 @@ public final class DirectJsonWriterProcessor extends AbstractProcessor {
 
     private record FieldTable(byte[] bytes, Map<String, FieldSlice> fields) {}
 
-    private record WriterModel(String recordType, String writerType) {}
+    private record WriterModel(String recordType, String binaryName, String writerType) {}
 }

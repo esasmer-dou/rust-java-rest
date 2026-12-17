@@ -965,6 +965,76 @@ class ReactorCodegenProcessorsTest {
         assertTrue(diagnostics.contains("Legacy Middleware is not connected to the native request path"));
     }
 
+    @Test
+    void collapsesUnconstrainedDtoValidatorsAndDelegatesDirectJsonNestedWriters() throws Exception {
+        Path childSource = source("generated/fixture/ChildItem.java", """
+                package generated.fixture;
+
+                import com.reactor.rust.annotations.GenerateDirectJsonWriter;
+
+                @GenerateDirectJsonWriter
+                public record ChildItem(long sku, String label) {}
+                """);
+        Path dtoSource = source("generated/fixture/UnconstrainedResponse.java", """
+                package generated.fixture;
+
+                import com.reactor.rust.annotations.GenerateDirectJsonWriter;
+                import com.reactor.rust.annotations.Response;
+                import java.time.LocalDate;
+                import java.util.UUID;
+
+                @Response
+                @GenerateDirectJsonWriter
+                public record UnconstrainedResponse(UUID id, LocalDate createdOn, Status status, ChildItem child) {
+                    public enum Status { ACTIVE, ARCHIVED }
+                }
+                """);
+
+        List<Path> dtoSources = List.of(childSource, dtoSource);
+        Compilation startupOut = compile(dtoSources, new ReactorStartupProcessor());
+        assertFalse(Files.exists(startupOut.generated().resolve(
+                "generated/fixture/UnconstrainedResponse__ReactorValidator.java")));
+        String descriptor = Files.readString(startupOut.generated().resolve(
+                "com/reactor/generated/ReactorValidationDescriptor_"
+                        + ReactorStartupProcessor.stableSuffix(List.of("generated.fixture.UnconstrainedResponse"))
+                        + ".java"));
+        assertTrue(descriptor.contains(
+                "GeneratedValidators.registerNoOp(generated.fixture.UnconstrainedResponse.class)"));
+
+        Compilation jsonOut = compile(dtoSources, new DirectJsonWriterProcessor());
+        String parentWriter = Files.readString(jsonOut.generated().resolve(
+                "generated/fixture/UnconstrainedResponseDirectJsonWriter.java"));
+        assertTrue(parentWriter.contains("json.uuid(value.id())"));
+        assertTrue(parentWriter.contains("json.localDate(value.createdOn())"));
+        assertTrue(parentWriter.contains("json.enumName(value.status())"));
+        assertTrue(parentWriter.contains(
+                "generated.fixture.ChildItemDirectJsonWriter.INSTANCE.writeElement(value.child(), json)"));
+
+        try (URLClassLoader loader = new URLClassLoader(
+                new java.net.URL[]{jsonOut.classes().toUri().toURL()},
+                getClass().getClassLoader())) {
+            Class<?> statusEnum = loader.loadClass("generated.fixture.UnconstrainedResponse$Status");
+            Object active = java.lang.Enum.valueOf((Class<Enum>) statusEnum, "ACTIVE");
+            Class<?> childClass = loader.loadClass("generated.fixture.ChildItem");
+            Object child = childClass.getConstructors()[0].newInstance(42L, "bolt");
+            Class<?> parentClass = loader.loadClass("generated.fixture.UnconstrainedResponse");
+            java.util.UUID uuid = java.util.UUID.fromString("123e4567-e89b-12d3-a456-426614174000");
+            java.time.LocalDate date = java.time.LocalDate.of(2026, 12, 17);
+            Object parent = parentClass.getConstructors()[0].newInstance(uuid, date, active, child);
+
+            Class<?> writerClass = loader.loadClass("generated.fixture.UnconstrainedResponseDirectJsonWriter");
+            @SuppressWarnings("unchecked")
+            com.reactor.rust.json.DirectJsonWriter<Object> writer =
+                    (com.reactor.rust.json.DirectJsonWriter<Object>) writerClass.getField("INSTANCE").get(null);
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocate(256);
+            int written = writer.write(parent, buf, 0);
+            String json = new String(buf.array(), 0, written, StandardCharsets.UTF_8);
+            assertEquals(
+                    "{\"id\":\"123e4567-e89b-12d3-a456-426614174000\",\"createdOn\":\"2026-12-17\",\"status\":\"ACTIVE\",\"child\":{\"sku\":42,\"label\":\"bolt\"}}",
+                    json);
+        }
+    }
+
     private Path source(String relativePath, String content) throws Exception {
         Path source = tempDir.resolve(relativePath);
         Files.createDirectories(source.getParent());
