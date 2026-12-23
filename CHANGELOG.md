@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.17.0 - 2026-12-23
+
+Hardens Prometheus/OpenMetrics observability, per-request allocation gates, and clean-room release verification for 16 starters.
+
+- **Observability:** Fixes Prometheus `# TYPE` headers and adds JVM GC pause, buffer pool, and Redis pool diagnostics.
+- **Performance Budgets:** Enforces hot-path `bytes/req` allocation tests, `p99.9` tail latency, and OpenJ9 GC pause gates.
+- **Release Gate & Native:** Adds a 46-artifact clean-room consumer gate and bundles `rust-spring v4.17.0` (ABI 29).
+
+16 starter ve çekirdekte Prometheus/OpenMetrics gözlemlenebilirliğini, istek başı allocation bütçelerini ve temiz release doğrulamasını ekler.
+
+- **Gözlemlenebilirlik:** Prometheus `# TYPE` başlıkları düzeltildi; JVM GC duraklama, buffer ve Redis havuz metrikleri eklendi.
+- **Performans Bütçeleri:** Hot-path `bytes/req` allocation testleri, `p99.9` gecikme ve OpenJ9 GC pause sınırları eklendi.
+- **Release Kapısı ve Native:** 46 paketlik temiz tüketici kapısı eklendi ve `rust-spring v4.17.0` (ABI 29) paketlendi.
+
 ## 4.16.0 - 2026-12-17
 
 Performance and memory release across validation, security, outbound HTTP, WebSocket, and JDBC for 16 starters.

@@ -1,0 +1,63 @@
+name: Ecosystem Release Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      rest_version:
+        description: "REST platform & rust-spring version (empty = manifest default)"
+        required: false
+        default: ""
+        type: string
+      cache_version:
+        description: "java-rust-cache version (empty = manifest default)"
+        required: false
+        default: ""
+        type: string
+      dubbo_version:
+        description: "java-rust-dubbo version (empty = manifest default)"
+        required: false
+        default: ""
+        type: string
+      dubbo_spring_boot_version:
+        description: "java-rust-dubbo-spring-boot version (empty = manifest default)"
+        required: false
+        default: ""
+        type: string
+      glowroot_version:
+        description: "java-rust-glowroot-agent version (empty = manifest default)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  cleanroom-gate:
+    name: Verify 46/46 GitHub Packages & 7/7 Releases (Clean-Room)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout rust-java-rest
+        uses: actions/checkout@v4
+
+      - name: Set up Semeru OpenJ9 Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: semeru
+          java-version: "21"
+
+      - name: Run Ecosystem Release Gate
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+        run: |
+          ./scripts/release-gate/Test-EcosystemReleaseGate.ps1 `
+            -RestVersion "${{ inputs.rest_version }}" `
+            -CacheVersion "${{ inputs.cache_version }}" `
+            -DubboVersion "${{ inputs.dubbo_version }}" `
+            -DubboSpringBootVersion "${{ inputs.dubbo_spring_boot_version }}" `
+            -GlowrootVersion "${{ inputs.glowroot_version }}" `
+            -SkipLocalWorkspaceCheck

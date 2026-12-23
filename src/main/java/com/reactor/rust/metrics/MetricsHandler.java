@@ -17,6 +17,7 @@ import java.lang.reflect.Method;
 
 import java.lang.management.BufferPoolMXBean;
 import java.lang.management.ClassLoadingMXBean;
+import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryPoolMXBean;
 import java.lang.management.MemoryUsage;
@@ -119,6 +120,14 @@ public class MetricsHandler implements GeneratedRouteContributor {
         if (nativeDubboMetrics == null || nativeDubboMetrics.isBlank()) {
             nativeDubboMetrics = "{}";
         }
+        String nativeRedisMetrics = invokeOptionalStaticString(
+                "com.reactor.rust.cache.internal.nativebridge.NativeRedisBridge",
+                "metricsJson",
+                "{}"
+        );
+        if (nativeRedisMetrics == null || nativeRedisMetrics.isBlank()) {
+            nativeRedisMetrics = "{}";
+        }
 
         StringBuilder json = new StringBuilder(12288);
         boolean first;
@@ -171,9 +180,24 @@ public class MetricsHandler implements GeneratedRouteContributor {
                     .append('}');
         }
         json.append("],");
+        json.append("\"gc\":[");
+        first = true;
+        for (GarbageCollectorMXBean gc : ManagementFactory.getGarbageCollectorMXBeans()) {
+            if (!first) {
+                json.append(',');
+            }
+            first = false;
+            json.append('{')
+                    .append("\"name\":").append(jsonString(gc.getName())).append(',')
+                    .append("\"collection_count\":").append(gc.getCollectionCount()).append(',')
+                    .append("\"collection_time_ms\":").append(gc.getCollectionTime())
+                    .append('}');
+        }
+        json.append("],");
         json.append("\"runtime_gate\":").append(RuntimeFootprintGate.lastReportJson()).append(',');
         json.append("\"native\":").append(nativeDiagnostics).append(',');
         json.append("\"native_dubbo\":").append(nativeDubboMetrics).append(',');
+        json.append("\"native_redis\":").append(nativeRedisMetrics).append(',');
         json.append("\"java_async_frame_pool\":")
                 .append(HandlerRegistry.getInstance().asyncFramePoolDiagnosticsJson()).append(',');
         json.append("\"native_metrics_prometheus\":").append(jsonString(nativeMetrics));

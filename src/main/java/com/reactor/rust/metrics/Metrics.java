@@ -1,5 +1,8 @@
 package com.reactor.rust.metrics;
 
+import java.lang.management.BufferPoolMXBean;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -260,32 +263,82 @@ public final class Metrics {
         sb.append("# TYPE jvm_memory_max_bytes gauge\n");
         sb.append("jvm_memory_max_bytes ").append(runtime.maxMemory()).append("\n\n");
 
-        // Counters
-        sb.append("# HELP http_requests_total Total HTTP requests\n");
-        sb.append("# TYPE http_requests_total counter\n");
+        // JVM GC pause & collection metrics (scrape-only; zero hot-path cost)
+        var collectors = ManagementFactory.getGarbageCollectorMXBeans();
+        if (!collectors.isEmpty()) {
+            sb.append("# HELP jvm_gc_collection_count_total Total JVM garbage collections\n");
+            sb.append("# TYPE jvm_gc_collection_count_total counter\n");
+            for (GarbageCollectorMXBean gc : collectors) {
+                long count = gc.getCollectionCount();
+                if (count >= 0) {
+                    sb.append("jvm_gc_collection_count_total{gc=\"")
+                            .append(escapeLabel(gc.getName())).append("\"} ")
+                            .append(count).append('\n');
+                }
+            }
+            sb.append("# HELP jvm_gc_collection_time_ms_total Total JVM garbage collection pause time in milliseconds\n");
+            sb.append("# TYPE jvm_gc_collection_time_ms_total counter\n");
+            for (GarbageCollectorMXBean gc : collectors) {
+                long timeMs = gc.getCollectionTime();
+                if (timeMs >= 0) {
+                    sb.append("jvm_gc_collection_time_ms_total{gc=\"")
+                            .append(escapeLabel(gc.getName())).append("\"} ")
+                            .append(timeMs).append('\n');
+                }
+            }
+            sb.append('\n');
+        }
+
+        // JVM direct & mapped buffer pool metrics (scrape-only)
+        var bufferPools = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class);
+        if (!bufferPools.isEmpty()) {
+            sb.append("# HELP jvm_buffer_pool_used_bytes Estimated memory used by JVM buffer pools\n");
+            sb.append("# TYPE jvm_buffer_pool_used_bytes gauge\n");
+            for (BufferPoolMXBean pool : bufferPools) {
+                sb.append("jvm_buffer_pool_used_bytes{pool=\"")
+                        .append(escapeLabel(pool.getName())).append("\"} ")
+                        .append(pool.getMemoryUsed()).append('\n');
+            }
+            sb.append("# HELP jvm_buffer_pool_capacity_bytes Total capacity of JVM buffer pools\n");
+            sb.append("# TYPE jvm_buffer_pool_capacity_bytes gauge\n");
+            for (BufferPoolMXBean pool : bufferPools) {
+                sb.append("jvm_buffer_pool_capacity_bytes{pool=\"")
+                        .append(escapeLabel(pool.getName())).append("\"} ")
+                        .append(pool.getTotalCapacity()).append('\n');
+            }
+            sb.append('\n');
+        }
+
+        // Counters (individual # TYPE lines for strict OpenMetrics / Prometheus 0.0.4 compliance)
         if (current != null) {
             for (int i = 0; i < KNOWN_COUNTER_NAMES.length; i++) {
                 long value = current.knownCounters[i].get();
                 if (value != 0) {
-                    sb.append(KNOWN_COUNTER_NAMES[i]).append(' ').append(value).append('\n');
+                    String name = KNOWN_COUNTER_NAMES[i];
+                    sb.append("# TYPE ").append(name).append(" counter\n");
+                    sb.append(name).append(' ').append(value).append('\n');
                 }
             }
             for (Map.Entry<String, AtomicLong> entry : current.counters.entrySet()) {
-                sb.append(entry.getKey().replace(".", "_")).append(' ').append(entry.getValue().get()).append('\n');
+                String name = entry.getKey().replace(".", "_");
+                sb.append("# TYPE ").append(name).append(" counter\n");
+                sb.append(name).append(' ').append(entry.getValue().get()).append('\n');
             }
         }
         sb.append('\n');
 
-        // Gauges
+        // Gauges (individual # TYPE lines)
         boolean hasKnownGauge = current != null && current.connectionsActiveTracked;
         boolean hasCustomGauges = current != null && !current.gauges.isEmpty();
         if (hasKnownGauge || hasCustomGauges) {
-            sb.append("# TYPE gauge gauge\n");
             if (hasKnownGauge) {
+                sb.append("# TYPE ").append(HTTP_CONNECTIONS_ACTIVE).append(" gauge\n");
                 sb.append(HTTP_CONNECTIONS_ACTIVE).append(' ').append(current.httpConnectionsActive.get()).append('\n');
             }
             for (Map.Entry<String, AtomicLong> entry : current.gauges.entrySet()) {
-                sb.append(entry.getKey().replace(".", "_")).append(' ').append(entry.getValue().get()).append('\n');
+                String name = entry.getKey().replace(".", "_");
+                sb.append("# TYPE ").append(name).append(" gauge\n");
+                sb.append(name).append(' ').append(entry.getValue().get()).append('\n');
             }
             sb.append('\n');
         }
@@ -314,6 +367,21 @@ public final class Metrics {
             // Swap in a fresh Registry so both maps and fixed hot-path counters stay consistent.
             registry = new Registry();
         }
+    }
+
+    private static String escapeLabel(String value) {
+        if (value == null || value.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (ch == '\\') sb.append("\\\\");
+            else if (ch == '"') sb.append("\\\"");
+            else if (ch == '\n') sb.append("\\n");
+            else sb.append(ch);
+        }
+        return sb.toString();
     }
 
     private static int knownCounterIndex(String name) {

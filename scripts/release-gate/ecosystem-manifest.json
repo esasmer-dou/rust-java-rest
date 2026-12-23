@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "owner": "esasmer-dou",
+  "groupId": "com.reactor",
+  "versions": {
+    "rest": "4.17.0",
+    "cache": "0.17.0",
+    "dubbo": "0.17.0",
+    "dubboSpringBoot": "0.16.0",
+    "glowroot": "0.11.0"
+  },
+  "releases": [
+    { "repo": "esasmer-dou/rust-spring", "versionKey": "rest", "minAssets": 3 },
+    { "repo": "esasmer-dou/rust-java-rest", "versionKey": "rest", "minAssets": 1 },
+    { "repo": "esasmer-dou/java-rust-cache", "versionKey": "cache", "minAssets": 1 },
+    { "repo": "esasmer-dou/java-rust-dubbo", "versionKey": "dubbo", "minAssets": 1 },
+    { "repo": "esasmer-dou/java-rust-dubbo-spring-boot", "versionKey": "dubboSpringBoot", "minAssets": 3 },
+    { "repo": "esasmer-dou/java-rust-dubbo-spring-boot-source", "versionKey": "dubboSpringBoot", "minAssets": 3 },
+    { "repo": "esasmer-dou/java-rust-glowroot-agent", "versionKey": "glowroot", "minAssets": 2 }
+  ],
+  "mavenRepositories": [
+    { "id": "github-rust-java-rest", "url": "https://maven.pkg.github.com/esasmer-dou/rust-java-rest" },
+    { "id": "github-java-rust-cache", "url": "https://maven.pkg.github.com/esasmer-dou/java-rust-cache" },
+    { "id": "github-java-rust-dubbo", "url": "https://maven.pkg.github.com/esasmer-dou/java-rust-dubbo" },
+    { "id": "github-java-rust-dubbo-spring-boot", "url": "https://maven.pkg.github.com/esasmer-dou/java-rust-dubbo-spring-boot" },
+    { "id": "github-java-rust-glowroot-agent", "url": "https://maven.pkg.github.com/esasmer-dou/java-rust-glowroot-agent" }
+  ],
+  "artifacts": [
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-platform-parent", "versionKey": "rest", "type": "pom" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-platform-bom", "versionKey": "rest", "type": "pom" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-rest", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-rest-compat", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-rest", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-websocket", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-openapi", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-security", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-tracing", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-scheduler", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-http-client", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-dubbo", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-cache-reader", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-cache-writer", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-starter-test", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-jdbc", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-maven-plugin", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-ffm-fast", "versionKey": "rest", "type": "jar" },
+    { "group": "Platform & REST Core", "repo": "rust-java-rest", "artifactId": "rust-java-ffm-cache", "versionKey": "rest", "type": "jar" },
+
+    { "group": "Cache", "repo": "java-rust-cache", "artifactId": "java-rust-cache", "versionKey": "cache", "type": "jar" },
+
+    { "group": "Plain Dubbo", "repo": "java-rust-dubbo", "artifactId": "java-rust-dubbo", "versionKey": "dubbo", "type": "jar" },
+    { "group": "Plain Dubbo", "repo": "java-rust-dubbo", "artifactId": "java-rust-dubbo-native-provider", "versionKey": "dubbo", "type": "jar" },
+    { "group": "Plain Dubbo", "repo": "java-rust-dubbo", "artifactId": "java-rust-dubbo-native-provider-codegen", "versionKey": "dubbo", "type": "jar" },
+
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-spring-boot-parent", "versionKey": "dubboSpringBoot", "type": "pom" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-spring-boot-starter", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-annotations", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-apache-compat-annotations", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-runtime", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-rest-adapter", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-codegen", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-enhancer-maven-plugin", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-native-linux-x64", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-native-windows-x64", "versionKey": "dubboSpringBoot", "type": "jar" },
+    { "group": "Spring Boot Dubbo", "repo": "java-rust-dubbo-spring-boot", "artifactId": "java-rust-dubbo-native-macos-aarch64", "versionKey": "dubboSpringBoot", "type": "jar" },
+
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-parent", "versionKey": "glowroot", "type": "pom" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-boot-starter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-agent", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-runtime", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-cache-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-mvc-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-tomcat-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-jetty-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-undertow-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-webflux-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-dubbo-adapter", "versionKey": "glowroot", "type": "jar" },
+    { "group": "Glowroot Telemetry Agent", "repo": "java-rust-glowroot-agent", "artifactId": "java-rust-glowroot-spring-native-dubbo-adapter", "versionKey": "glowroot", "type": "jar" }
+  ]
+}

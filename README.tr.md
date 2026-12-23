@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Sürüm](https://img.shields.io/badge/release-4.16.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.16.0)
+[![Sürüm](https://img.shields.io/badge/release-4.17.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.17.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 [![Native Motor](https://img.shields.io/badge/engine-Rust%20Hyper%20%2B%20JNI-green.svg)](https://github.com/esasmer-dou/rust-spring)
 [![Lisans: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -52,7 +52,7 @@ Handler, servis ve iş mantığınızı alışkın olduğunuz sade Java koduyla 
   <parent>
     <groupId>com.reactor</groupId>
     <artifactId>rust-java-platform-parent</artifactId>
-    <version>4.16.0</version>
+    <version>4.17.0</version>
   </parent>
 
   <groupId>com.example</groupId>
@@ -250,20 +250,20 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 
 ---
 
-## Ekosistem ve Starter Modülleri (`4.16.0`)
+## Ekosistem ve Starter Modülleri (`4.17.0`)
 
 | Starter / Kütüphane | Sürüm | Görevi |
 | --- | --- | --- |
-| `rust-java-starter-rest` | `4.16.0` | Çekirdek HTTP sunucusu, routing, JSON, DI |
-| `rust-java-starter-security` | `4.16.0` | Native HS256 JWT ve JCA RS256/ES256/Ed25519 |
-| `rust-java-starter-http-client` | `4.16.0` | Sınırlı native outbound HTTP/1.1 istemcisi ve circuit breaker |
-| `rust-java-starter-websocket` | `4.16.0` | Sınırlı WebSocket aktarımı ve binary forwarding |
-| `rust-java-starter-openapi` | `4.16.0` | Derleme zamanı OpenAPI üretimi |
-| `rust-java-starter-tracing` | `4.16.0` | W3C trace yayılımı |
-| `rust-java-starter-scheduler` | `4.16.0` | Sınırlı zamanlayıcı yaşam döngüsü |
-| `rust-java-starter-cache-reader` / `writer` | `4.16.0` (`cache 0.16.0`) | Native Redis CQRS okuyucu/yazıcı ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
-| `rust-java-starter-dubbo` | `4.16.0` (`dubbo 0.16.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
-| `java-rust-dubbo-spring-boot-starter` | `0.15.0` | Spring Boot 3 için reflection-free Dubbo ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
+| `rust-java-starter-rest` | `4.17.0` | Çekirdek HTTP sunucusu, routing, JSON, DI |
+| `rust-java-starter-security` | `4.17.0` | Native HS256 JWT ve JCA RS256/ES256/Ed25519 |
+| `rust-java-starter-http-client` | `4.17.0` | Sınırlı native outbound HTTP/1.1 istemcisi ve circuit breaker |
+| `rust-java-starter-websocket` | `4.17.0` | Sınırlı WebSocket aktarımı ve binary forwarding |
+| `rust-java-starter-openapi` | `4.17.0` | Derleme zamanı OpenAPI üretimi |
+| `rust-java-starter-tracing` | `4.17.0` | W3C trace yayılımı |
+| `rust-java-starter-scheduler` | `4.17.0` | Sınırlı zamanlayıcı yaşam döngüsü |
+| `rust-java-starter-cache-reader` / `writer` | `4.17.0` (`cache 0.17.0`) | Native Redis CQRS okuyucu/yazıcı ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
+| `rust-java-starter-dubbo` | `4.17.0` (`dubbo 0.17.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
+| `java-rust-dubbo-spring-boot-starter` | `0.16.0` | Spring Boot 3 için reflection-free Dubbo ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
 | `java-rust-glowroot-spring-boot-starter` | `0.7.1` | Düşük RSS'li Glowroot telemetri ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
 
 ---
@@ -278,5 +278,5 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 
 - [Platform ve Starter Rehberi](platform/README.tr.md) · [Yapılandırma Referansı](docs/configuration.tr.md) · [Operasyon Rehberi](docs/operations.tr.md)
 - [Native Edge Cache ve Rate Limit](NATIVE_EDGE.tr.md) · [Native JWT Güvenliği](NATIVE_JWT.tr.md) · [Sorun Giderme](docs/troubleshooting.tr.md)
-- [Sürüm Notları (v4.16.0)](docs/release-notes/v4.16.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.md)
+- [Sürüm Notları (v4.17.0)](docs/release-notes/v4.17.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.md)
 - **Çalışır Örnek Projeler:** [Cache Reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [Cache Writer](https://github.com/esasmer-dou/rest-sample-cache-writer) · [Dubbo Consumer](https://github.com/esasmer-dou/rest-sample-dubbo-consumer) · [Dubbo Provider](https://github.com/esasmer-dou/rest-sample-dubbo-provider)

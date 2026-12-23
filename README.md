@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Release](https://img.shields.io/badge/release-4.16.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.16.0)
+[![Release](https://img.shields.io/badge/release-4.17.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.17.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 [![Native Engine](https://img.shields.io/badge/engine-Rust%20Hyper%20%2B%20JNI-green.svg)](https://github.com/esasmer-dou/rust-spring)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -52,7 +52,7 @@ Use `rust-java-platform-parent` and add only the starters you need:
   <parent>
     <groupId>com.reactor</groupId>
     <artifactId>rust-java-platform-parent</artifactId>
-    <version>4.16.0</version>
+    <version>4.17.0</version>
   </parent>
 
   <groupId>com.example</groupId>
@@ -250,20 +250,20 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 
 ---
 
-## Ecosystem & Starters (`4.16.0`)
+## Ecosystem & Starters (`4.17.0`)
 
 | Starter / Library | Version | Purpose |
 | --- | --- | --- |
-| `rust-java-starter-rest` | `4.16.0` | Core HTTP server, routing, JSON, DI |
-| `rust-java-starter-security` | `4.16.0` | Native HS256 JWT & JCA RS256/ES256/Ed25519 |
-| `rust-java-starter-http-client` | `4.16.0` | Bounded native outbound HTTP/1.1 client & circuit breakers |
-| `rust-java-starter-websocket` | `4.16.0` | Bounded WebSocket transport & binary forwarding |
-| `rust-java-starter-openapi` | `4.16.0` | Build-time OpenAPI generation |
-| `rust-java-starter-tracing` | `4.16.0` | W3C trace propagation |
-| `rust-java-starter-scheduler` | `4.16.0` | Bounded background scheduler |
-| `rust-java-starter-cache-reader` / `writer` | `4.16.0` (`cache 0.16.0`) | Native Redis CQRS reader/writer ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
-| `rust-java-starter-dubbo` | `4.16.0` (`dubbo 0.16.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
-| `java-rust-dubbo-spring-boot-starter` | `0.15.0` | Reflection-free Dubbo for Spring Boot 3 ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
+| `rust-java-starter-rest` | `4.17.0` | Core HTTP server, routing, JSON, DI |
+| `rust-java-starter-security` | `4.17.0` | Native HS256 JWT & JCA RS256/ES256/Ed25519 |
+| `rust-java-starter-http-client` | `4.17.0` | Bounded native outbound HTTP/1.1 client & circuit breakers |
+| `rust-java-starter-websocket` | `4.17.0` | Bounded WebSocket transport & binary forwarding |
+| `rust-java-starter-openapi` | `4.17.0` | Build-time OpenAPI generation |
+| `rust-java-starter-tracing` | `4.17.0` | W3C trace propagation |
+| `rust-java-starter-scheduler` | `4.17.0` | Bounded background scheduler |
+| `rust-java-starter-cache-reader` / `writer` | `4.17.0` (`cache 0.17.0`) | Native Redis CQRS reader/writer ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
+| `rust-java-starter-dubbo` | `4.17.0` (`dubbo 0.17.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
+| `java-rust-dubbo-spring-boot-starter` | `0.16.0` | Reflection-free Dubbo for Spring Boot 3 ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
 | `java-rust-glowroot-spring-boot-starter` | `0.7.1` | Low-RSS Glowroot telemetry ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
 
 ---
@@ -278,5 +278,5 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 
 - [Platform & Starters Guide](platform/README.md) · [Configuration Reference](docs/configuration.md) · [Operations Guide](docs/operations.md)
 - [Native Edge Cache & Rate Limit](NATIVE_EDGE.md) · [Native JWT Security](NATIVE_JWT.md) · [Troubleshooting](docs/troubleshooting.md)
-- [Release Notes (v4.16.0)](docs/release-notes/v4.16.0.md) · [Changelog](CHANGELOG.md)
+- [Release Notes (v4.17.0)](docs/release-notes/v4.17.0.md) · [Changelog](CHANGELOG.md)
 - **Live Sample Projects:** [Cache Reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [Cache Writer](https://github.com/esasmer-dou/rest-sample-cache-writer) · [Dubbo Consumer](https://github.com/esasmer-dou/rest-sample-dubbo-consumer) · [Dubbo Provider](https://github.com/esasmer-dou/rest-sample-dubbo-provider)

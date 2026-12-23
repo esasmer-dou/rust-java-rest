@@ -78,4 +78,6 @@ test-output/
 !/scripts/release-gate/Invoke-FrozenComparison.ps1
 !/scripts/release-gate/Test-Comparison.ps1
 !/scripts/release-gate/Test-ConsumerCohorts.ps1
+!/scripts/release-gate/Test-EcosystemReleaseGate.ps1
+!/scripts/release-gate/ecosystem-manifest.json
 /platform/ffm-fast/packaging/README*.md

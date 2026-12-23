@@ -780,12 +780,19 @@ public class HandlerRegistry {
 
     public String asyncFramePoolMetricsPrometheus() {
         AsyncFrameBufferPool.Snapshot snapshot = asyncFramePool.snapshot();
-        return "reactor_java_async_frame_pool_capacity " + snapshot.capacity() + '\n'
+        return "# TYPE reactor_java_async_frame_pool_capacity gauge\n"
+                + "reactor_java_async_frame_pool_capacity " + snapshot.capacity() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_size gauge\n"
                 + "reactor_java_async_frame_pool_size " + snapshot.size() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_retain_max_bytes gauge\n"
                 + "reactor_java_async_frame_pool_retain_max_bytes " + snapshot.retainMaxBytes() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_hit_total counter\n"
                 + "reactor_java_async_frame_pool_hit_total " + snapshot.hits() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_miss_total counter\n"
                 + "reactor_java_async_frame_pool_miss_total " + snapshot.misses() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_return_total counter\n"
                 + "reactor_java_async_frame_pool_return_total " + snapshot.returned() + '\n'
+                + "# TYPE reactor_java_async_frame_pool_drop_total counter\n"
                 + "reactor_java_async_frame_pool_drop_total " + snapshot.dropped() + '\n';
     }
 
