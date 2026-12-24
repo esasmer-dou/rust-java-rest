@@ -1,0 +1,889 @@
+{
+  "uid": "reactor-platform-overview",
+  "title": "Reactor Platform \u2014 Native REST, Cache, Dubbo & JVM",
+  "description": "Production dashboard for rust-java-rest, rust-spring, java-rust-cache, and java-rust-dubbo (4.17.x+).",
+  "tags": [
+    "reactor",
+    "rust-java-rest",
+    "openmetrics",
+    "jvm"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values(reactor_native_http_requests_total, instance)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "HTTP Golden Signals",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "JNI Panics Caught",
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_native_jni_panics_caught_total{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "JNI Invalid Args",
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_native_jni_invalid_args_total{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "HTTP p99.9 Latency",
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 50
+              },
+              {
+                "color": "red",
+                "value": 100
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(reactor_native_http_request_duration_p999_us{instance=~\"$instance\"}) / 1000"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "JNI Queue Saturation",
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 85
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * max(reactor_native_jni_queue_depth{instance=~\"$instance\"} / clamp_min(reactor_native_jni_queue_capacity{instance=~\"$instance\"}, 1))"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Active HTTP Requests",
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_native_http_requests_active{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Active Connections",
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_native_http_connections_active{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "HTTP Throughput (RPS)",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_native_http_requests_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "total rps"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reactor_native_http_user_requests_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "user rps"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_native_http_status_2xx_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "2xx rps"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_native_http_status_4xx_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "4xx rps"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_native_http_status_5xx_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "5xx rps"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "HTTP Native Latency Percentiles (p50 / p95 / p99 / p99.9)",
+      "gridPos": {
+        "x": 12,
+        "y": 5,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(reactor_native_http_request_duration_p50_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "max(reactor_native_http_request_duration_p95_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "max(reactor_native_http_request_duration_p99_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "p99"
+        },
+        {
+          "refId": "D",
+          "expr": "max(reactor_native_http_request_duration_p999_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "p99.9"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "JNI Boundary, Queues & Backpressure",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "JNI Queue Latency & Depth",
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max(reactor_native_jni_queue_duration_p99_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "queue p99 (ms)"
+        },
+        {
+          "refId": "B",
+          "expr": "max(reactor_native_jni_queue_duration_p999_us{instance=~\"$instance\"}) / 1000",
+          "legendFormat": "queue p99.9 (ms)"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(reactor_native_jni_queue_depth{instance=~\"$instance\"})",
+          "legendFormat": "queue depth"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(reactor_native_jni_priority_queue_depth{instance=~\"$instance\"})",
+          "legendFormat": "priority depth"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Admission, Queue & Connection Rejections (/s)",
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_native_jni_queue_full_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "jni queue full"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reactor_native_http_connections_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "conn rejected"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_native_jni_admission_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "jni admission rejected"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_native_route_admission_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "route admission rejected"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_native_http_jni_worker_failed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "jni worker failed"
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "type": "row",
+      "title": "Native Buffer Pools, Response Cache & JVM GC",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 31,
+      "type": "timeseries",
+      "title": "Native & Java Buffer Pools",
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_native_response_pool_staging_retained_bytes{instance=~\"$instance\"})",
+          "legendFormat": "native staging bytes"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(reactor_native_response_cache_bytes{instance=~\"$instance\"})",
+          "legendFormat": "response cache bytes"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(jvm_buffer_pool_used_bytes{instance=~\"$instance\"})",
+          "legendFormat": "jvm buffer pool bytes"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(jvm_memory_used_bytes{instance=~\"$instance\"})",
+          "legendFormat": "jvm memory used bytes"
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "type": "timeseries",
+      "title": "JVM GC Pause Budget & Pool Fill",
+      "gridPos": {
+        "x": 12,
+        "y": 23,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(jvm_gc_collection_time_ms_total{instance=~\"$instance\"}[5m])) / clamp_min(sum(rate(jvm_gc_collection_count_total{instance=~\"$instance\"}[5m])), 1e-9)",
+          "legendFormat": "mean gc pause (ms)"
+        },
+        {
+          "refId": "B",
+          "expr": "100 * sum(rate(jvm_gc_collection_time_ms_total{instance=~\"$instance\"}[1m])) / 1000",
+          "legendFormat": "gc time overhead (%)"
+        },
+        {
+          "refId": "C",
+          "expr": "100 * max(reactor_native_sync_inline_pool_len{instance=~\"$instance\"} / clamp_min(reactor_native_sync_inline_pool_capacity{instance=~\"$instance\"}, 1))",
+          "legendFormat": "sync inline pool (%)"
+        },
+        {
+          "refId": "D",
+          "expr": "100 * max(reactor_java_async_frame_pool_size{instance=~\"$instance\"} / clamp_min(reactor_java_async_frame_pool_capacity{instance=~\"$instance\"}, 1))",
+          "legendFormat": "async frame pool (%)"
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "type": "row",
+      "title": "Native Redis, Plain Dubbo, WebSocket & Edge-JWT",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 31,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 41,
+      "type": "timeseries",
+      "title": "Native Redis Calls & Errors (/s)",
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_native_redis_calls_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "redis calls/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reactor_native_redis_errors_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "redis errors/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_native_redis_timeouts_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "redis timeouts/s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_native_redis_pool_exhausted_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "pool exhausted/s"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Plain Dubbo, Edge-JWT & WebSocket",
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_native_dubbo_calls_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "dubbo calls/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(reactor_native_dubbo_inflight{instance=~\"$instance\"})",
+          "legendFormat": "dubbo inflight"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_native_dubbo_errors_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "dubbo errors/s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_native_edge_jwt_proof_accepted_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "jwt accepted/s"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_native_websocket_outbound_queue_full_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "ws queue full/s"
+        }
+      ]
+    }
+  ]
+}

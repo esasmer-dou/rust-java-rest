@@ -264,7 +264,7 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 | `rust-java-starter-cache-reader` / `writer` | `4.17.0` (`cache 0.17.0`) | Native Redis CQRS okuyucu/yazıcı ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
 | `rust-java-starter-dubbo` | `4.17.0` (`dubbo 0.17.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
 | `java-rust-dubbo-spring-boot-starter` | `0.16.0` | Spring Boot 3 için reflection-free Dubbo ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
-| `java-rust-glowroot-spring-boot-starter` | `0.7.1` | Düşük RSS'li Glowroot telemetri ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
+| `java-rust-glowroot-spring-boot-starter` | `0.11.0` | Düşük RSS'li Glowroot telemetri ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
 
 ---
 
@@ -277,6 +277,7 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 ## Dokümantasyon ve Örnek Projeler
 
 - [Platform ve Starter Rehberi](platform/README.tr.md) · [Yapılandırma Referansı](docs/configuration.tr.md) · [Operasyon Rehberi](docs/operations.tr.md)
+- [Gözlemlenebilirlik Paketi (Grafana, Alarmlar ve SRE Runbook)](ops/observability/RUNBOOK.tr.md) · [Stabilizasyon Politikası ve Pilot Rehberi](SUPPORT.tr.md)
 - [Native Edge Cache ve Rate Limit](NATIVE_EDGE.tr.md) · [Native JWT Güvenliği](NATIVE_JWT.tr.md) · [Sorun Giderme](docs/troubleshooting.tr.md)
 - [Sürüm Notları (v4.17.0)](docs/release-notes/v4.17.0.tr.md) · [Değişiklik Kaydı](CHANGELOG.md)
 - **Çalışır Örnek Projeler:** [Cache Reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [Cache Writer](https://github.com/esasmer-dou/rest-sample-cache-writer) · [Dubbo Consumer](https://github.com/esasmer-dou/rest-sample-dubbo-consumer) · [Dubbo Provider](https://github.com/esasmer-dou/rest-sample-dubbo-provider)

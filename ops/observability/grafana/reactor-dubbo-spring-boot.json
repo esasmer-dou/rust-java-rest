@@ -1,0 +1,635 @@
+{
+  "uid": "reactor-dubbo-spring-boot",
+  "title": "Reactor Dubbo Spring Boot \u2014 Native Transport & JNI",
+  "description": "Production dashboard for java-rust-dubbo-spring-boot Micrometer MeterBinder metrics (0.16.x+).",
+  "tags": [
+    "reactor",
+    "dubbo",
+    "micrometer",
+    "spring-boot"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "editable": true,
+  "templating": {
+    "list": [
+      {
+        "name": "DS_PROMETHEUS",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {}
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${DS_PROMETHEUS}"
+        },
+        "query": "label_values(reactor_dubbo_native_providers, instance)",
+        "includeAll": true,
+        "multi": true,
+        "refresh": 2
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "row",
+      "title": "Dubbo Native JNI Safety & Saturation",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Dubbo JNI Panics",
+      "gridPos": {
+        "x": 0,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_jni_panics_caught_total{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Dubbo JNI Invalid Args",
+      "gridPos": {
+        "x": 4,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 10
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_jni_invalid_args_total{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Provider Wire Budget %",
+      "gridPos": {
+        "x": 8,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 70
+              },
+              {
+                "color": "red",
+                "value": 85
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * max(reactor_dubbo_native_provider_wire_bytes_used{instance=~\"$instance\"} / clamp_min(reactor_dubbo_native_provider_wire_bytes_limit{instance=~\"$instance\"}, 1))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Provider In-Flight",
+      "gridPos": {
+        "x": 12,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_provider_in_flight{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "Client In-Flight",
+      "gridPos": {
+        "x": 16,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_client_in_flight{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "stat",
+      "title": "Active Provider Conns",
+      "gridPos": {
+        "x": 20,
+        "y": 1,
+        "w": 4,
+        "h": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_provider_active_connections{instance=~\"$instance\"})"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "row",
+      "title": "Consumer & Provider Throughput",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Client Invocations & Failures (/s)",
+      "gridPos": {
+        "x": 0,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_dubbo_native_client_invocations_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "invocations/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reactor_dubbo_native_client_completed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "completed/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_dubbo_native_client_failed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "failed/s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_dubbo_native_client_response_timeouts_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "response timeouts/s"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_dubbo_native_client_permit_timeouts_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "permit timeouts/s"
+        },
+        {
+          "refId": "F",
+          "expr": "sum(rate(reactor_dubbo_native_client_queue_timeouts_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "queue timeouts/s"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Provider Accepted, Completed & Rejected (/s)",
+      "gridPos": {
+        "x": 12,
+        "y": 6,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(reactor_dubbo_native_provider_accepted_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "accepted/s"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(rate(reactor_dubbo_native_provider_completed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "completed/s"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(rate(reactor_dubbo_native_provider_failed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "failed/s"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_dubbo_native_provider_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "rejected/s"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_dubbo_native_provider_lane_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "lane rejected/s"
+        },
+        {
+          "refId": "F",
+          "expr": "sum(rate(reactor_dubbo_native_provider_wire_rejections_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "wire rejected/s"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "type": "row",
+      "title": "Native Memory Handles & Async Callbacks",
+      "collapsed": false,
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 24,
+        "h": 1
+      }
+    },
+    {
+      "id": 21,
+      "type": "timeseries",
+      "title": "Retained Native Wire & Response Bytes",
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_provider_wire_bytes_used{instance=~\"$instance\"})",
+          "legendFormat": "provider wire bytes"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(reactor_dubbo_native_provider_output_bytes{instance=~\"$instance\"})",
+          "legendFormat": "provider output bytes"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(reactor_dubbo_native_response_bytes{instance=~\"$instance\"})",
+          "legendFormat": "native response bytes"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "type": "timeseries",
+      "title": "Queues, Handles & Async Callbacks",
+      "gridPos": {
+        "x": 12,
+        "y": 15,
+        "w": 12,
+        "h": 8
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(reactor_dubbo_native_client_queued_commands{instance=~\"$instance\"})",
+          "legendFormat": "client queued cmds"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(reactor_dubbo_native_provider_pending_responses{instance=~\"$instance\"})",
+          "legendFormat": "provider pending resp"
+        },
+        {
+          "refId": "C",
+          "expr": "sum(reactor_dubbo_native_provider_output_handles{instance=~\"$instance\"})",
+          "legendFormat": "output handles"
+        },
+        {
+          "refId": "D",
+          "expr": "sum(rate(reactor_dubbo_native_async_callback_completed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "async cb completed/s"
+        },
+        {
+          "refId": "E",
+          "expr": "sum(rate(reactor_dubbo_native_async_callback_failed_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "async cb failed/s"
+        },
+        {
+          "refId": "F",
+          "expr": "sum(rate(reactor_dubbo_native_async_callback_rejected_total{instance=~\"$instance\"}[1m]))",
+          "legendFormat": "async cb rejected/s"
+        }
+      ]
+    }
+  ]
+}

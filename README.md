@@ -264,7 +264,7 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 | `rust-java-starter-cache-reader` / `writer` | `4.17.0` (`cache 0.17.0`) | Native Redis CQRS reader/writer ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
 | `rust-java-starter-dubbo` | `4.17.0` (`dubbo 0.17.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
 | `java-rust-dubbo-spring-boot-starter` | `0.16.0` | Reflection-free Dubbo for Spring Boot 3 ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
-| `java-rust-glowroot-spring-boot-starter` | `0.7.1` | Low-RSS Glowroot telemetry ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
+| `java-rust-glowroot-spring-boot-starter` | `0.11.0` | Low-RSS Glowroot telemetry ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
 
 ---
 
@@ -277,6 +277,7 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 ## Documentation & Samples
 
 - [Platform & Starters Guide](platform/README.md) · [Configuration Reference](docs/configuration.md) · [Operations Guide](docs/operations.md)
+- [Observability Pack (Grafana, Alerts & SRE Runbook)](ops/observability/RUNBOOK.md) · [Stabilization Policy & Pilot Guide](SUPPORT.md)
 - [Native Edge Cache & Rate Limit](NATIVE_EDGE.md) · [Native JWT Security](NATIVE_JWT.md) · [Troubleshooting](docs/troubleshooting.md)
 - [Release Notes (v4.17.0)](docs/release-notes/v4.17.0.md) · [Changelog](CHANGELOG.md)
 - **Live Sample Projects:** [Cache Reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [Cache Writer](https://github.com/esasmer-dou/rest-sample-cache-writer) · [Dubbo Consumer](https://github.com/esasmer-dou/rest-sample-dubbo-consumer) · [Dubbo Provider](https://github.com/esasmer-dou/rest-sample-dubbo-provider)

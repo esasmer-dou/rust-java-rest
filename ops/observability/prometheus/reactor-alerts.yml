@@ -1,0 +1,141 @@
+groups:
+  - name: reactor-platform-critical
+    interval: 30s
+    rules:
+      - alert: ReactorNativeJniPanicDetected
+        expr: increase(reactor_native_jni_panics_caught_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: rust-spring
+        annotations:
+          summary: "Native Rust JNI panic caught on {{ $labels.instance }}"
+          description: "{{ $value }} panic(s) caught at the Rust JNI boundary in the last 5m. Inspect stderr logs and /diagnostics/memory immediately."
+          runbook_section: "RUNBOOK.md#1-jni-panic-or-invalid-argument-alerts"
+
+      - alert: ReactorDubboJniPanicDetected
+        expr: increase(reactor_dubbo_native_jni_panics_caught_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+          component: java-rust-dubbo-spring-boot
+        annotations:
+          summary: "Rust Dubbo JNI panic caught on {{ $labels.instance }}"
+          description: "{{ $value }} panic(s) caught at the Dubbo native JNI boundary in the last 5m."
+          runbook_section: "RUNBOOK.md#1-jni-panic-or-invalid-argument-alerts"
+
+      - alert: ReactorHttp5xxErrorRatioHigh
+        expr: |
+          sum by (instance) (rate(reactor_native_http_status_5xx_total[5m]))
+            / clamp_min(sum by (instance) (rate(reactor_native_http_requests_total[5m])), 1) > 0.01
+        for: 3m
+        labels:
+          severity: critical
+          component: rust-java-rest
+        annotations:
+          summary: "HTTP 5xx error ratio above 1% on {{ $labels.instance }}"
+          description: "5xx ratio is {{ $value | humanizePercentage }} over the last 5m."
+          runbook_section: "RUNBOOK.md#2-http-5xx-or-p999-tail-latency-breach"
+
+  - name: reactor-platform-warning
+    interval: 30s
+    rules:
+      - alert: ReactorNativeJniInvalidArgsSpike
+        expr: increase(reactor_native_jni_invalid_args_total[5m]) > 10
+        for: 1m
+        labels:
+          severity: warning
+          component: rust-spring
+        annotations:
+          summary: "JNI invalid arguments spike on {{ $labels.instance }}"
+          description: "{{ $value }} invalid JNI boundary arguments rejected in the last 5m."
+          runbook_section: "RUNBOOK.md#1-jni-panic-or-invalid-argument-alerts"
+
+      - alert: ReactorHttpP999LatencyHigh
+        expr: reactor_native_http_request_duration_p999_us > 100000
+        for: 5m
+        labels:
+          severity: warning
+          component: rust-java-rest
+        annotations:
+          summary: "HTTP native p99.9 latency above 100ms on {{ $labels.instance }}"
+          description: "Observed p99.9 latency is {{ $value }}us (> 100ms) for 5m."
+          runbook_section: "RUNBOOK.md#2-http-5xx-or-p999-tail-latency-breach"
+
+      - alert: ReactorJniQueueSaturationHigh
+        expr: |
+          (reactor_native_jni_queue_depth / clamp_min(reactor_native_jni_queue_capacity, 1) > 0.85)
+          or (increase(reactor_native_jni_queue_full_total[5m]) > 0)
+        for: 3m
+        labels:
+          severity: warning
+          component: rust-spring
+        annotations:
+          summary: "JNI worker queue saturation or rejection on {{ $labels.instance }}"
+          description: "JNI queue depth exceeded 85% capacity or rejected incoming requests."
+          runbook_section: "RUNBOOK.md#3-jni-queue-or-pool-saturation"
+
+      - alert: ReactorJvmGcPauseBudgetExceeded
+        expr: |
+          (
+            sum by (instance) (rate(jvm_gc_collection_time_ms_total[5m]))
+            / clamp_min(sum by (instance) (rate(jvm_gc_collection_count_total[5m])), 1e-9)
+          ) > 50
+          or (sum by (instance) (rate(jvm_gc_collection_time_ms_total[5m])) / 1000 > 0.05)
+        for: 5m
+        labels:
+          severity: warning
+          component: jvm
+        annotations:
+          summary: "JVM GC pause budget exceeded on {{ $labels.instance }}"
+          description: "Mean GC pause exceeded 50ms or GC overhead exceeded 5% of wall time for 5m."
+          runbook_section: "RUNBOOK.md#4-jvm-gc-pause-or-memory-drift"
+
+      - alert: ReactorRedisPoolExhausted
+        expr: increase(reactor_native_redis_pool_exhausted_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: java-rust-cache
+        annotations:
+          summary: "Native Redis connection pool exhausted on {{ $labels.instance }}"
+          description: "Redis native pool exhaustion events detected in the last 5m."
+          runbook_section: "RUNBOOK.md#5-redis-or-dubbo-transport-backpressure"
+
+      - alert: ReactorPlainDubboPoolExhausted
+        expr: increase(reactor_native_dubbo_pool_exhausted_total[5m]) > 0
+        for: 2m
+        labels:
+          severity: warning
+          component: java-rust-dubbo
+        annotations:
+          summary: "Native Plain Dubbo pool exhausted on {{ $labels.instance }}"
+          description: "Plain Dubbo native connection pool exhaustion detected in the last 5m."
+          runbook_section: "RUNBOOK.md#5-redis-or-dubbo-transport-backpressure"
+
+      - alert: ReactorDubboSpringBootWireBudgetHigh
+        expr: |
+          (reactor_dubbo_native_provider_wire_bytes_used / clamp_min(reactor_dubbo_native_provider_wire_bytes_limit, 1) > 0.85)
+          or (increase(reactor_dubbo_native_provider_wire_rejections_total[5m]) > 0)
+        for: 3m
+        labels:
+          severity: warning
+          component: java-rust-dubbo-spring-boot
+        annotations:
+          summary: "Dubbo Spring Boot provider wire budget saturated on {{ $labels.instance }}"
+          description: "In-flight native provider wire bytes exceeded 85% of limit or rejected requests."
+          runbook_section: "RUNBOOK.md#5-redis-or-dubbo-transport-backpressure"
+
+      - alert: ReactorDubboSpringBootTimeoutSpike
+        expr: |
+          increase(reactor_dubbo_native_client_permit_timeouts_total[5m]) > 0
+          or increase(reactor_dubbo_native_client_queue_timeouts_total[5m]) > 0
+          or increase(reactor_dubbo_native_client_response_timeouts_total[5m]) > 0
+        for: 3m
+        labels:
+          severity: warning
+          component: java-rust-dubbo-spring-boot
+        annotations:
+          summary: "Dubbo Spring Boot native client timeouts on {{ $labels.instance }}"
+          description: "Client permit, queue, or response timeouts observed over the last 5m."
+          runbook_section: "RUNBOOK.md#5-redis-or-dubbo-transport-backpressure"

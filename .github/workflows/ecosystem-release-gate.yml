@@ -1,6 +1,11 @@
 name: Ecosystem Release Gate
 
 on:
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_run:
+    workflows: ["Platform Package Release"]
+    types: [completed]
   workflow_dispatch:
     inputs:
       rest_version:
@@ -36,6 +41,7 @@ permissions:
 jobs:
   cleanroom-gate:
     name: Verify 46/46 GitHub Packages & 7/7 Releases (Clean-Room)
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
