@@ -10,12 +10,23 @@ public final class HttpClientBootstrapFeature implements ApplicationBootstrapFea
         if (context.beans().hasBean(ReactorHttpClientRuntime.class)) return;
         context.beans().registerGeneratedOnDemandFactory(
                 ReactorHttpClientRuntime.class,
-                () -> {
-                    ReactorHttpClientRuntime runtime = ReactorHttpClientRuntime.fromProperties();
-                    context.manage(runtime);
-                    return runtime;
-                },
+                new RuntimeFactory(context),
                 "reactorHttpClientRuntime",
                 true);
+    }
+
+    private static final class RuntimeFactory implements java.util.function.Supplier<ReactorHttpClientRuntime> {
+        private final ApplicationBootstrapFeatureContext context;
+
+        RuntimeFactory(ApplicationBootstrapFeatureContext context) {
+            this.context = context;
+        }
+
+        @Override
+        public ReactorHttpClientRuntime get() {
+            ReactorHttpClientRuntime runtime = ReactorHttpClientRuntime.fromProperties();
+            context.manage(runtime);
+            return runtime;
+        }
     }
 }

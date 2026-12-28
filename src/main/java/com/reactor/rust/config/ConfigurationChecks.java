@@ -12,8 +12,18 @@ public final class ConfigurationChecks {
 
     public static List<String> unknownKeys(Collection<String> supplied, Set<String> known, String ownedPrefix) {
         if (ownedPrefix == null || ownedPrefix.isBlank()) throw new IllegalArgumentException("An owned key prefix is required");
-        return supplied.stream().filter(key -> key.startsWith(ownedPrefix) && !known.contains(key))
-                .sorted().map(key -> "Unknown property: " + key).toList();
+        ArrayList<String> matches = new ArrayList<>();
+        for (String key : supplied) {
+            if (key.startsWith(ownedPrefix) && !known.contains(key)) {
+                matches.add(key);
+            }
+        }
+        if (matches.isEmpty()) return List.of();
+        java.util.Collections.sort(matches);
+        for (int i = 0; i < matches.size(); i++) {
+            matches.set(i, "Unknown property: " + matches.get(i));
+        }
+        return List.copyOf(matches);
     }
 
     /** Both keys must use the same unit. Missing optional values are not errors. */

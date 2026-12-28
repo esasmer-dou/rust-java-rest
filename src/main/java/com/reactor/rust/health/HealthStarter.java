@@ -57,9 +57,10 @@ public final class HealthStarter {
             if (metricName.isEmpty()) {
                 throw new IllegalArgumentException("name must contain a letter or digit");
             }
-            if (dependencies.stream().anyMatch(value ->
-                    HealthEndpoint.metricName(value.name()).equals(metricName))) {
-                throw new IllegalArgumentException("Dependency already declared: " + normalized);
+            for (int i = 0; i < dependencies.size(); i++) {
+                if (HealthEndpoint.metricName(dependencies.get(i).name()).equals(metricName)) {
+                    throw new IllegalArgumentException("Dependency already declared: " + normalized);
+                }
             }
             dependencies.add(new HealthEndpoint.Dependency(
                     normalized,

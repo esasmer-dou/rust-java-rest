@@ -3,7 +3,9 @@ package com.reactor.rust.config;
 import com.reactor.rust.logging.FrameworkLogger;
 import com.reactor.rust.startup.StartupIndex;
 
-import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -72,19 +74,20 @@ public final class RuntimeFootprintGate {
             if (PropertiesLoader.getBoolean("reactor.static-files.enabled", true)) {
                 warnings.add("reactor.static-files.enabled=true; static file scanner may run");
             }
-            if (!hasJvmArgument("-XX:-TransparentHugePage")) {
+            List<String> jvmArgs = readJvmArguments();
+            if (!hasJvmArgument(jvmArgs, "-XX:-TransparentHugePage")) {
                 warnings.add("-XX:-TransparentHugePage is not set; Linux transparent huge pages can inflate "
                         + "anonymous RSS for memory-first profiles");
             }
-            if (!hasJvmArgument("-XX:ActiveProcessorCount=1")
-                    && ManagementFactory.getOperatingSystemMXBean().getAvailableProcessors() > 1) {
+            if (!hasJvmArgument(jvmArgs, "-XX:ActiveProcessorCount=1")
+                    && Runtime.getRuntime().availableProcessors() > 1) {
                 warnings.add("-XX:ActiveProcessorCount=1 is not set; OpenJ9 may size internal runtime work "
                         + "for more CPU than the small-pod memory budget expects");
             }
-            if (!hasJvmArgument("-Xgc:threads=1")) {
+            if (!hasJvmArgument(jvmArgs, "-Xgc:threads=1")) {
                 warnings.add("-Xgc:threads=1 is not set; GC helper threads can increase native/thread RSS");
             }
-            if (!hasJvmArgumentPrefix("-Xss")) {
+            if (!hasJvmArgumentPrefix(jvmArgs, "-Xss")) {
                 warnings.add("-Xss is not set; default Java thread stacks can inflate anonymous RSS");
             }
         }
@@ -223,33 +226,122 @@ public final class RuntimeFootprintGate {
         }
     }
 
-    private static boolean hasJvmArgument(String expected) {
-        for (String argument : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-            if (expected.equals(argument)) {
+    private static boolean hasJvmArgument(List<String> arguments, String expected) {
+        for (int i = 0; i < arguments.size(); i++) {
+            if (expected.equals(arguments.get(i))) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasJvmArgumentPrefix(String expectedPrefix) {
-        for (String argument : ManagementFactory.getRuntimeMXBean().getInputArguments()) {
-            if (argument.startsWith(expectedPrefix)) {
+    private static boolean hasJvmArgumentPrefix(List<String> arguments, String expectedPrefix) {
+        for (int i = 0; i < arguments.size(); i++) {
+            if (arguments.get(i).startsWith(expectedPrefix)) {
                 return true;
             }
         }
         return false;
     }
 
-    private record Report(
-            String mode,
-            String profile,
-            boolean memoryProfile,
-            boolean componentIndexPresent,
-            boolean scanFallbackEnabled,
-            List<String> warnings,
-            List<String> violations
-    ) {
+    /** Reads JVM flags from /proc/self/cmdline, ProcessHandle, and JVM option env vars without loading JMX. */
+    private static List<String> readJvmArguments() {
+        List<String> args = new ArrayList<>(16);
+        boolean readProc = false;
+        Path cmdline = Path.of("/proc/self/cmdline");
+        if (Files.isReadable(cmdline)) {
+            try {
+                byte[] raw = Files.readAllBytes(cmdline);
+                int start = 0;
+                for (int i = 0; i <= raw.length; i++) {
+                    if (i == raw.length || raw[i] == 0) {
+                        if (i > start) {
+                            String token = new String(raw, start, i - start, StandardCharsets.UTF_8);
+                            if (token.startsWith("-")) {
+                                args.add(token);
+                            }
+                        }
+                        start = i + 1;
+                    }
+                }
+                readProc = true;
+            } catch (Exception ignored) {
+                // Fall back to ProcessHandle below.
+            }
+        }
+        if (!readProc) {
+            java.util.Optional<String[]> procArgs = ProcessHandle.current().info().arguments();
+            if (procArgs.isPresent()) {
+                for (String token : procArgs.get()) {
+                    if (token != null && token.startsWith("-")) {
+                        args.add(token);
+                    }
+                }
+            }
+        }
+        appendEnvOptions(args, "IBM_JAVA_OPTIONS");
+        appendEnvOptions(args, "OPENJ9_JAVA_OPTIONS");
+        appendEnvOptions(args, "JAVA_TOOL_OPTIONS");
+        appendEnvOptions(args, "_JAVA_OPTIONS");
+        return args;
+    }
+
+    private static void appendEnvOptions(List<String> target, String envKey) {
+        String raw = System.getenv(envKey);
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        int len = raw.length();
+        int i = 0;
+        while (i < len) {
+            while (i < len && raw.charAt(i) <= ' ') i++;
+            int start = i;
+            while (i < len && raw.charAt(i) > ' ') i++;
+            if (i > start) {
+                String token = raw.substring(start, i);
+                if (token.startsWith("-")) {
+                    target.add(token);
+                }
+            }
+        }
+    }
+
+    private static final class JvmManagementStats {
+        static int loadedClassCount() {
+            return java.lang.management.ManagementFactory.getClassLoadingMXBean().getLoadedClassCount();
+        }
+
+        static int threadCount() {
+            return java.lang.management.ManagementFactory.getThreadMXBean().getThreadCount();
+        }
+    }
+
+    private static final class Report {
+        private final String mode;
+        private final String profile;
+        private final boolean memoryProfile;
+        private final boolean componentIndexPresent;
+        private final boolean scanFallbackEnabled;
+        private final List<String> warnings;
+        private final List<String> violations;
+
+        private Report(
+                String mode,
+                String profile,
+                boolean memoryProfile,
+                boolean componentIndexPresent,
+                boolean scanFallbackEnabled,
+                List<String> warnings,
+                List<String> violations) {
+            this.mode = mode;
+            this.profile = profile;
+            this.memoryProfile = memoryProfile;
+            this.componentIndexPresent = componentIndexPresent;
+            this.scanFallbackEnabled = scanFallbackEnabled;
+            this.warnings = warnings;
+            this.violations = violations;
+        }
+
         static Report empty() {
             return new Report("off", "unknown", false, false, false, List.of(), List.of());
         }
@@ -263,9 +355,9 @@ public final class RuntimeFootprintGate {
                     .append("\"component_index_present\":").append(componentIndexPresent).append(',')
                     .append("\"scan_fallback_enabled\":").append(scanFallbackEnabled).append(',')
                     .append("\"loaded_class_count\":")
-                    .append(ManagementFactory.getClassLoadingMXBean().getLoadedClassCount()).append(',')
+                    .append(JvmManagementStats.loadedClassCount()).append(',')
                     .append("\"thread_count\":")
-                    .append(ManagementFactory.getThreadMXBean().getThreadCount()).append(',')
+                    .append(JvmManagementStats.threadCount()).append(',')
                     .append("\"warnings\":").append(jsonArray(warnings)).append(',')
                     .append("\"violations\":").append(jsonArray(violations))
                     .append('}')

@@ -1,5 +1,6 @@
 package com.reactor.rust.http;
 
+import com.reactor.rust.bridge.NativeArtifactDigest;
 import com.reactor.rust.bridge.NativeBridge;
 
 import java.io.IOException;
@@ -8,11 +9,8 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.DigestInputStream;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.zip.GZIPOutputStream;
@@ -28,23 +26,39 @@ public final class PackagedAsset {
     private static long inlineBytes;
     private static int entries;
 
-    private record Variant(long size, String hash) {
+    private static final class Variant {
+        final long size;
+        final String hash;
+
+        private Variant(long size, String hash) {
+            this.size = size;
+            this.hash = hash;
+        }
+
         String etag() { return '"' + hash + '"'; }
 
         static Variant parse(String line) throws IOException {
-            if (!line.matches("[0-9]{1,8} [0-9a-f]{64}")) {
+            int split = line.indexOf(' ');
+            if (split < 1 || split > 8 || line.length() != split + 1 + 64) {
                 throw new IOException("Invalid packaged asset size or SHA-256");
             }
-            int split = line.indexOf(' ');
+            for (int i = 0; i < split; i++) {
+                char c = line.charAt(i);
+                if (c < '0' || c > '9') {
+                    throw new IOException("Invalid packaged asset size or SHA-256");
+                }
+            }
+            for (int i = split + 1; i < line.length(); i++) {
+                char c = line.charAt(i);
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                    throw new IOException("Invalid packaged asset size or SHA-256");
+                }
+            }
             return new Variant(Long.parseLong(line.substring(0, split)), line.substring(split + 1));
         }
 
         static Variant describe(Path file) throws IOException {
-            var digest = sha256();
-            try (var in = new DigestInputStream(Files.newInputStream(file), digest)) {
-                in.transferTo(java.io.OutputStream.nullOutputStream());
-            }
-            return new Variant(Files.size(file), HexFormat.of().formatHex(digest.digest()));
+            return new Variant(Files.size(file), NativeArtifactDigest.sha256Hex(file));
         }
 
         String serialize() { return size + " " + hash; }
@@ -90,13 +104,20 @@ public final class PackagedAsset {
 
     static synchronized PackagedAsset extract(Class<?> anchor, String resource) {
         Objects.requireNonNull(anchor, "anchor");
-        if (resource == null || !resource.matches("/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+")) {
+        if (!isValidResourcePath(resource)) {
             throw new IllegalArgumentException("Packaged asset requires an absolute classpath resource name");
         }
-        for (String part : resource.split("/")) {
-            if (part.equals(".") || part.equals("..")) {
+        int segStart = 1;
+        while (segStart <= resource.length()) {
+            int slash = resource.indexOf('/', segStart);
+            int segEnd = slash < 0 ? resource.length() : slash;
+            int segLen = segEnd - segStart;
+            if ((segLen == 1 && resource.charAt(segStart) == '.')
+                    || (segLen == 2 && resource.charAt(segStart) == '.' && resource.charAt(segStart + 1) == '.')) {
                 throw new IllegalArgumentException("Traversal in packaged asset name: " + resource);
             }
+            if (slash < 0) break;
+            segStart = slash + 1;
         }
         Path directory = null;
         Path identityFile = null;
@@ -141,6 +162,27 @@ public final class PackagedAsset {
         }
     }
 
+    private static boolean isValidResourcePath(String resource) {
+        if (resource == null || resource.length() < 2 || resource.charAt(0) != '/'
+                || resource.charAt(resource.length() - 1) == '/') {
+            return false;
+        }
+        boolean prevSlash = true;
+        for (int i = 1; i < resource.length(); i++) {
+            char c = resource.charAt(i);
+            if (c == '/') {
+                if (prevSlash) return false;
+                prevSlash = true;
+            } else if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') {
+                prevSlash = false;
+            } else {
+                return false;
+            }
+        }
+        return !prevSlash;
+    }
+
     private static void remove(Path path, IOException failure) {
         if (path != null) {
             try {
@@ -155,7 +197,9 @@ public final class PackagedAsset {
         var headers = new StringBuilder("Content-Type: ").append(type)
                 .append("\nVary: Accept-Encoding\nAccept-Ranges: none\n");
         // Representation headers come only from the validated manifest.
-        response.getHeaders().forEach((name, value) -> {
+        for (Map.Entry<String, String> entry : response.getHeaders().entrySet()) {
+            String name = entry.getKey();
+            String value = entry.getValue();
             if (name != null && value != null && !REPRESENTATION_HEADERS.contains(name.trim().toLowerCase(Locale.ROOT))) {
                 if (name.indexOf(':') >= 0 || name.indexOf('\n') >= 0 || name.indexOf('\r') >= 0
                         || value.indexOf('\n') >= 0 || value.indexOf('\r') >= 0) {
@@ -163,7 +207,7 @@ public final class PackagedAsset {
                 }
                 headers.append(name).append(": ").append(value).append('\n');
             }
-        });
+        }
         int identityId = registerVariant(identityFile, identity, headers.toString(), inlineLimit);
         int gzipId = gzip == null ? 0 : registerVariant(gzipFile, gzip, headers + "Content-Encoding: gzip\n", inlineLimit);
         if (identityId <= 0 || (gzip != null && gzipId <= 0)
@@ -184,9 +228,14 @@ public final class PackagedAsset {
     }
 
     private static String checkedType(String value) throws IOException {
-        if (value.isBlank() || value.length() > 128 || !value.contains("/")
-                || !value.chars().allMatch(c -> c >= 32 && c <= 126)) {
+        if (value.isBlank() || value.length() > 128 || value.indexOf('/') < 0) {
             throw new IOException("Invalid packaged asset content type");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 32 || c > 126) {
+                throw new IOException("Invalid packaged asset content type");
+            }
         }
         return value;
     }
@@ -200,8 +249,8 @@ public final class PackagedAsset {
     }
 
     private static void copyVerified(Class<?> anchor, String name, Path target, Variant variant) throws IOException {
-        var digest = sha256();
-        try (var in = new DigestInputStream(open(anchor, name), digest);
+        NativeArtifactDigest.Stream digest = new NativeArtifactDigest.Stream();
+        try (var in = open(anchor, name);
                 var out = Files.newOutputStream(target)) {
             byte[] buffer = new byte[8 * 1024];
             long remaining = variant.size;
@@ -210,20 +259,13 @@ public final class PackagedAsset {
                 if (count < 0) {
                     break;
                 }
+                digest.update(buffer, 0, count);
                 out.write(buffer, 0, count);
                 remaining -= count;
             }
-            if (remaining != 0 || in.read() != -1 || !variant.hash.equals(HexFormat.of().formatHex(digest.digest()))) {
+            if (remaining != 0 || in.read() != -1 || !variant.hash.equals(digest.finishHex())) {
                 throw new IOException("Packaged asset does not match manifest: " + name);
             }
-        }
-    }
-
-    private static MessageDigest sha256() {
-        try {
-            return MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException impossible) {
-            throw new IllegalStateException(impossible);
         }
     }
 }

@@ -22,8 +22,8 @@ public final class ApplicationContext implements AutoCloseable {
     private final BeanContainer beans;
     private final ExceptionHandlerRegistry exceptionHandlers;
     private final HandlerRegistry handlers;
-    private final MiddlewareRegistry middlewares;
-    private final WebSocketRegistry webSockets;
+    private volatile MiddlewareRegistry middlewares;
+    private volatile WebSocketRegistry webSockets;
     private volatile NativeCapabilityPlan capabilities;
     private final AtomicBoolean active = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -32,8 +32,6 @@ public final class ApplicationContext implements AutoCloseable {
         this.beans = Objects.requireNonNull(beans, "beans");
         this.exceptionHandlers = ExceptionHandlerRegistry.create();
         this.handlers = HandlerRegistry.create(exceptionHandlers);
-        this.middlewares = MiddlewareRegistry.create();
-        this.webSockets = WebSocketRegistry.create();
     }
 
     public static ApplicationContext create() {
@@ -57,11 +55,37 @@ public final class ApplicationContext implements AutoCloseable {
     }
 
     public MiddlewareRegistry middlewares() {
-        return middlewares;
+        MiddlewareRegistry current = middlewares;
+        if (current == null) {
+            synchronized (this) {
+                current = middlewares;
+                if (current == null) {
+                    current = MiddlewareRegistry.create();
+                    middlewares = current;
+                    if (active.get() && !closed.get()) {
+                        MiddlewareRegistry.activate(current);
+                    }
+                }
+            }
+        }
+        return current;
     }
 
     public WebSocketRegistry webSockets() {
-        return webSockets;
+        WebSocketRegistry current = webSockets;
+        if (current == null) {
+            synchronized (this) {
+                current = webSockets;
+                if (current == null) {
+                    current = WebSocketRegistry.create();
+                    webSockets = current;
+                    if (active.get() && !closed.get()) {
+                        WebSocketRegistry.activate(current);
+                    }
+                }
+            }
+        }
+        return current;
     }
 
     public NativeCapabilityPlan capabilities() {
@@ -84,8 +108,14 @@ public final class ApplicationContext implements AutoCloseable {
         BeanContainer.activate(beans);
         ExceptionHandlerRegistry.activate(exceptionHandlers);
         HandlerRegistry.activate(handlers);
-        MiddlewareRegistry.activate(middlewares);
-        WebSocketRegistry.activate(webSockets);
+        MiddlewareRegistry mw = middlewares;
+        if (mw != null) {
+            MiddlewareRegistry.activate(mw);
+        }
+        WebSocketRegistry ws = webSockets;
+        if (ws != null) {
+            WebSocketRegistry.activate(ws);
+        }
     }
 
     @Override
@@ -94,8 +124,14 @@ public final class ApplicationContext implements AutoCloseable {
             return;
         }
         if (active.compareAndSet(true, false)) {
-            WebSocketRegistry.deactivate(webSockets);
-            MiddlewareRegistry.deactivate(middlewares);
+            WebSocketRegistry ws = webSockets;
+            if (ws != null) {
+                WebSocketRegistry.deactivate(ws);
+            }
+            MiddlewareRegistry mw = middlewares;
+            if (mw != null) {
+                MiddlewareRegistry.deactivate(mw);
+            }
             HandlerRegistry.deactivate(handlers);
             ExceptionHandlerRegistry.deactivate(exceptionHandlers);
             BeanContainer.deactivate(beans);

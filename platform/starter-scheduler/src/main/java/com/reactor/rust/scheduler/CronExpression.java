@@ -39,7 +39,7 @@ public final class CronExpression {
             case "@every_minute" -> "0 * * * * *";
             default -> trimmed;
         };
-        String[] parts = expanded.split("\\s+");
+        String[] parts = splitWhitespace(expanded);
         String secF, minF, hrF, domF, monF, dowF;
         if (parts.length == 5) {
             secF = "0"; minF = parts[0]; hrF = parts[1]; domF = parts[2]; monF = parts[3]; dowF = parts[4];
@@ -102,7 +102,12 @@ public final class CronExpression {
     private static long parseField(String field, int min, int max, boolean monthNames, boolean dowNames) {
         if (field.isEmpty()) throw new IllegalArgumentException("Empty cron field");
         long mask = 0L;
-        for (String part : field.split(",")) {
+        int fieldLen = field.length();
+        int partStart = 0;
+        while (partStart <= fieldLen) {
+            int comma = field.indexOf(',', partStart);
+            String part = comma < 0 ? field.substring(partStart) : field.substring(partStart, comma);
+            partStart = comma < 0 ? fieldLen + 1 : comma + 1;
             String rangePart = part;
             int step = 1;
             int slash = part.indexOf('/');
@@ -154,5 +159,23 @@ public final class CronExpression {
             throw new IllegalArgumentException("Cron value " + val + " out of range " + min + ".." + max);
         }
         return val;
+    }
+
+    private static String[] splitWhitespace(String text) {
+        int len = text.length();
+        String[] result = new String[6];
+        int count = 0;
+        int index = 0;
+        while (index < len) {
+            while (index < len && Character.isWhitespace(text.charAt(index))) index++;
+            if (index >= len) break;
+            int start = index;
+            while (index < len && !Character.isWhitespace(text.charAt(index))) index++;
+            if (count == result.length) {
+                result = java.util.Arrays.copyOf(result, count * 2);
+            }
+            result[count++] = text.substring(start, index);
+        }
+        return java.util.Arrays.copyOf(result, count);
     }
 }

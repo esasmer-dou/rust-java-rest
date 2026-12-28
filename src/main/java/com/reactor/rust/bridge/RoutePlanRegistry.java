@@ -147,8 +147,10 @@ public final class RoutePlanRegistry {
             if (plan.heavyJsonObjectGraph() && plan.benchmarkOnly) {
                 benchmarkHeavyJsonObjectGraph++;
             }
-            byStrategy.merge(plan.strategy, 1, Integer::sum);
-            byWorkload.merge(plan.workload, 1, Integer::sum);
+            Integer stratCount = byStrategy.get(plan.strategy);
+            byStrategy.put(plan.strategy, stratCount == null ? 1 : stratCount + 1);
+            Integer workCount = byWorkload.get(plan.workload);
+            byWorkload.put(plan.workload, workCount == null ? 1 : workCount + 1);
         }
 
         metrics.setGauge("reactor.route.plan.optimized", optimized);
@@ -179,53 +181,68 @@ public final class RoutePlanRegistry {
         }
     }
 
+    private static final class SummaryCounts {
+        long optimized;
+        long legacy;
+        long productionOptimized;
+        long productionLegacy;
+        long benchmarkOptimized;
+        long benchmarkLegacy;
+        long compiled;
+        long exact;
+        long generatedRouteMetadata;
+        long generatedResponseWriter;
+        long benchmarkOnly;
+        long heavyJsonObjectGraph;
+        long benchmarkHeavyJsonObjectGraph;
+
+        static SummaryCounts compute(List<RouteExecutionPlan> plans) {
+            SummaryCounts c = new SummaryCounts();
+            for (int i = 0; i < plans.size(); i++) {
+                RouteExecutionPlan plan = plans.get(i);
+                boolean opt = plan.optimized();
+                if (opt) c.optimized++;
+                boolean prod = plan.productionRoute();
+                if (prod) {
+                    if (opt) c.productionOptimized++; else c.productionLegacy++;
+                    if (plan.heavyJsonObjectGraph()) c.heavyJsonObjectGraph++;
+                }
+                if (plan.benchmarkOnly) {
+                    c.benchmarkOnly++;
+                    if (opt) c.benchmarkOptimized++; else c.benchmarkLegacy++;
+                    if (plan.heavyJsonObjectGraph()) c.benchmarkHeavyJsonObjectGraph++;
+                }
+                if (plan.compiledInvoker) c.compiled++;
+                if (plan.exactInvoker) c.exact++;
+                if (plan.generatedRouteMetadata) c.generatedRouteMetadata++;
+                if (plan.isGeneratedResponseWriterBound()) c.generatedResponseWriter++;
+            }
+            c.legacy = plans.size() - c.optimized;
+            return c;
+        }
+    }
+
     public void logSummary() {
         boolean reportEnabled = PropertiesLoader.getBoolean("reactor.optimizer.report.enabled", true);
         if (!reportEnabled || !FrameworkLogger.isInfoEnabled()) {
             return;
         }
 
-        long optimized = plans.stream().filter(RouteExecutionPlan::optimized).count();
-        long legacy = plans.size() - optimized;
-        long productionOptimized = plans.stream()
-                .filter(plan -> plan.productionRoute() && plan.optimized())
-                .count();
-        long productionLegacy = plans.stream()
-                .filter(plan -> plan.productionRoute() && !plan.optimized())
-                .count();
-        long benchmarkOptimized = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && plan.optimized())
-                .count();
-        long benchmarkLegacy = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && !plan.optimized())
-                .count();
-        long compiled = plans.stream().filter(plan -> plan.compiledInvoker).count();
-        long exact = plans.stream().filter(plan -> plan.exactInvoker).count();
-        long generatedRouteMetadata = plans.stream().filter(plan -> plan.generatedRouteMetadata).count();
-        long generatedResponseWriter = plans.stream()
-                .filter(RouteExecutionPlan::isGeneratedResponseWriterBound)
-                .count();
-        long benchmarkOnly = plans.stream().filter(plan -> plan.benchmarkOnly).count();
-        long heavyJsonObjectGraph = plans.stream()
-                .filter(plan -> plan.productionRoute() && plan.heavyJsonObjectGraph())
-                .count();
-        long benchmarkHeavyJsonObjectGraph = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && plan.heavyJsonObjectGraph())
-                .count();
+        SummaryCounts c = SummaryCounts.compute(plans);
         FrameworkLogger.info("[reactor-route-plan] routes=" + plans.size()
-                + " optimized=" + optimized
-                + " legacy=" + legacy
-                + " productionOptimized=" + productionOptimized
-                + " productionLegacy=" + productionLegacy
-                + " benchmarkOptimized=" + benchmarkOptimized
-                + " benchmarkLegacy=" + benchmarkLegacy
-                + " compiledInvoker=" + compiled
-                + " exactInvoker=" + exact
-                + " generatedRouteMetadata=" + generatedRouteMetadata
-                + " generatedResponseWriter=" + generatedResponseWriter
-                + " heavyJsonObjectGraph=" + heavyJsonObjectGraph
-                + " benchmarkOnly=" + benchmarkOnly
-                + " benchmarkHeavyJsonObjectGraph=" + benchmarkHeavyJsonObjectGraph
+                + " optimized=" + c.optimized
+                + " legacy=" + c.legacy
+                + " productionOptimized=" + c.productionOptimized
+                + " productionLegacy=" + c.productionLegacy
+                + " benchmarkOptimized=" + c.benchmarkOptimized
+                + " benchmarkLegacy=" + c.benchmarkLegacy
+                + " compiledInvoker=" + c.compiled
+                + " exactInvoker=" + c.exact
+                + " generatedRouteMetadata=" + c.generatedRouteMetadata
+                + " generatedResponseWriter=" + c.generatedResponseWriter
+                + " heavyJsonObjectGraph=" + c.heavyJsonObjectGraph
+                + " benchmarkOnly=" + c.benchmarkOnly
+                + " benchmarkHeavyJsonObjectGraph=" + c.benchmarkHeavyJsonObjectGraph
                 + " runtimeMetrics=" + runtimeMetricsEnabled);
 
         boolean verbose = PropertiesLoader.getBoolean("reactor.optimizer.report.verbose", true);
@@ -317,51 +334,26 @@ public final class RoutePlanRegistry {
     public String toJson() {
         HandlerRegistry handlers = HandlerRegistry.getInstance();
         StringBuilder json = new StringBuilder(512 + plans.size() * 256);
-        long optimized = plans.stream().filter(RouteExecutionPlan::optimized).count();
-        long compiled = plans.stream().filter(plan -> plan.compiledInvoker).count();
-        long exact = plans.stream().filter(plan -> plan.exactInvoker).count();
-        long generatedRouteMetadata = plans.stream().filter(plan -> plan.generatedRouteMetadata).count();
-        long generatedResponseWriter = plans.stream()
-                .filter(RouteExecutionPlan::isGeneratedResponseWriterBound)
-                .count();
-        long benchmarkOnly = plans.stream().filter(plan -> plan.benchmarkOnly).count();
-        long productionOptimized = plans.stream()
-                .filter(plan -> plan.productionRoute() && plan.optimized())
-                .count();
-        long productionLegacy = plans.stream()
-                .filter(plan -> plan.productionRoute() && !plan.optimized())
-                .count();
-        long benchmarkOptimized = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && plan.optimized())
-                .count();
-        long benchmarkLegacy = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && !plan.optimized())
-                .count();
-        long heavyJsonObjectGraph = plans.stream()
-                .filter(plan -> plan.productionRoute() && plan.heavyJsonObjectGraph())
-                .count();
-        long benchmarkHeavyJsonObjectGraph = plans.stream()
-                .filter(plan -> plan.benchmarkOnly && plan.heavyJsonObjectGraph())
-                .count();
+        SummaryCounts c = SummaryCounts.compute(plans);
         json.append('{');
         json.append("\"runtime_metrics_enabled\":").append(runtimeMetricsEnabled).append(',');
         json.append("\"direct_json_writer_enabled\":").append(DslJsonService.directWriterEnabled()).append(',');
         json.append("\"direct_json_writer_providers\":").append(DirectJsonWriterRegistry.providerCount()).append(',');
         json.append("\"total\":").append(plans.size()).append(',');
-        json.append("\"production_routes\":").append(plans.size() - benchmarkOnly).append(',');
-        json.append("\"benchmark_only\":").append(benchmarkOnly).append(',');
-        json.append("\"optimized\":").append(optimized).append(',');
-        json.append("\"legacy\":").append(plans.size() - optimized).append(',');
-        json.append("\"production_optimized\":").append(productionOptimized).append(',');
-        json.append("\"production_legacy\":").append(productionLegacy).append(',');
-        json.append("\"benchmark_optimized\":").append(benchmarkOptimized).append(',');
-        json.append("\"benchmark_legacy\":").append(benchmarkLegacy).append(',');
-        json.append("\"compiled_invoker\":").append(compiled).append(',');
-        json.append("\"exact_invoker\":").append(exact).append(',');
-        json.append("\"generated_route_metadata\":").append(generatedRouteMetadata).append(',');
-        json.append("\"generated_response_writer\":").append(generatedResponseWriter).append(',');
-        json.append("\"heavy_json_object_graph\":").append(heavyJsonObjectGraph).append(',');
-        json.append("\"benchmark_heavy_json_object_graph\":").append(benchmarkHeavyJsonObjectGraph).append(',');
+        json.append("\"production_routes\":").append(plans.size() - c.benchmarkOnly).append(',');
+        json.append("\"benchmark_only\":").append(c.benchmarkOnly).append(',');
+        json.append("\"optimized\":").append(c.optimized).append(',');
+        json.append("\"legacy\":").append(c.legacy).append(',');
+        json.append("\"production_optimized\":").append(c.productionOptimized).append(',');
+        json.append("\"production_legacy\":").append(c.productionLegacy).append(',');
+        json.append("\"benchmark_optimized\":").append(c.benchmarkOptimized).append(',');
+        json.append("\"benchmark_legacy\":").append(c.benchmarkLegacy).append(',');
+        json.append("\"compiled_invoker\":").append(c.compiled).append(',');
+        json.append("\"exact_invoker\":").append(c.exact).append(',');
+        json.append("\"generated_route_metadata\":").append(c.generatedRouteMetadata).append(',');
+        json.append("\"generated_response_writer\":").append(c.generatedResponseWriter).append(',');
+        json.append("\"heavy_json_object_graph\":").append(c.heavyJsonObjectGraph).append(',');
+        json.append("\"benchmark_heavy_json_object_graph\":").append(c.benchmarkHeavyJsonObjectGraph).append(',');
         json.append("\"routes\":[");
         for (int i = 0; i < plans.size(); i++) {
             if (i > 0) {
@@ -379,17 +371,38 @@ public final class RoutePlanRegistry {
             return Collections.emptySet();
         }
         Set<String> routes = new HashSet<>();
-        for (String token : value.split(",")) {
-            String route = token.trim();
+        int start = 0;
+        int len = value.length();
+        while (start <= len) {
+            int comma = value.indexOf(',', start);
+            int end = comma < 0 ? len : comma;
+            String route = value.substring(start, end).trim();
             if (!route.isEmpty()) {
                 routes.add(normalizeRouteKey(route));
             }
+            if (comma < 0) break;
+            start = comma + 1;
         }
         return routes;
     }
 
     private static String normalizeRouteKey(String route) {
-        return route.trim().replaceAll("\\s+", " ").toUpperCase(Locale.ROOT);
+        String trimmed = route.trim();
+        StringBuilder sb = new StringBuilder(trimmed.length());
+        boolean prevSpace = false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= ' ' || Character.isWhitespace(c)) {
+                if (!prevSpace) {
+                    sb.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                sb.append(Character.toUpperCase(c));
+                prevSpace = false;
+            }
+        }
+        return sb.toString();
     }
 
 }

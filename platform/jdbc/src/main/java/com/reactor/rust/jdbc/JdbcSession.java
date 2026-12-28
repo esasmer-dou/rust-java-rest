@@ -163,7 +163,9 @@ public final class JdbcSession {
     }
 
     @FunctionalInterface public interface Binder {
-        Binder NONE = statement -> {};
+        Binder NONE = new Binder() {
+            @Override public void bind(PreparedStatement statement) {}
+        };
         void bind(PreparedStatement statement) throws SQLException;
     }
     @FunctionalInterface public interface BatchBinder<T> {

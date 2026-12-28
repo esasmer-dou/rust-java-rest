@@ -31,19 +31,39 @@ public final class ConfigurationBinder {
     }
 
     public static int integer(String key, String defaultValue) {
-        return parse(key, value(key, defaultValue), Integer::parseInt, "integer");
+        String raw = value(key, defaultValue);
+        try {
+            return Integer.parseInt(raw.trim());
+        } catch (RuntimeException failure) {
+            throw invalid(key, raw, "integer", failure);
+        }
     }
 
     public static long longValue(String key, String defaultValue) {
-        return parse(key, value(key, defaultValue), Long::parseLong, "long");
+        String raw = value(key, defaultValue);
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (RuntimeException failure) {
+            throw invalid(key, raw, "long", failure);
+        }
     }
 
     public static short shortValue(String key, String defaultValue) {
-        return parse(key, value(key, defaultValue), Short::parseShort, "short");
+        String raw = value(key, defaultValue);
+        try {
+            return Short.parseShort(raw.trim());
+        } catch (RuntimeException failure) {
+            throw invalid(key, raw, "short", failure);
+        }
     }
 
     public static double doubleValue(String key, String defaultValue) {
-        return parse(key, value(key, defaultValue), Double::parseDouble, "double");
+        String raw = value(key, defaultValue);
+        try {
+            return Double.parseDouble(raw.trim());
+        } catch (RuntimeException failure) {
+            throw invalid(key, raw, "double", failure);
+        }
     }
 
     public static boolean booleanValue(String key, String defaultValue) {
@@ -171,14 +191,6 @@ public final class ConfigurationBinder {
         return value;
     }
 
-    private static <T> T parse(String key, String value, Parser<T> parser, String expected) {
-        try {
-            return parser.parse(value.trim());
-        } catch (RuntimeException failure) {
-            throw invalid(key, value, expected, failure);
-        }
-    }
-
     private static IllegalArgumentException invalid(
             String key,
             String value,
@@ -187,10 +199,5 @@ public final class ConfigurationBinder {
         return new IllegalArgumentException(
                 "Invalid configuration property " + key + "='" + value + "'; expected " + expected,
                 cause);
-    }
-
-    @FunctionalInterface
-    private interface Parser<T> {
-        T parse(String value);
     }
 }

@@ -182,8 +182,12 @@ public class HandlerRegistry {
     private static final int MAX_ASYNC_RESPONSE_FRAME_BYTES = 8 * 1024 * 1024 + 64 * 1024;
     private static final int MAX_BINARY_REQUEST_ENVELOPE_BYTES = 8 * 1024;
 
-    private static final ThreadLocal<BinaryRequestScratch> BINARY_REQUEST_SCRATCH =
-            ThreadLocal.withInitial(BinaryRequestScratch::new);
+    private static final ThreadLocal<BinaryRequestScratch> BINARY_REQUEST_SCRATCH = new ThreadLocal<>() {
+        @Override
+        protected BinaryRequestScratch initialValue() {
+            return new BinaryRequestScratch();
+        }
+    };
 
     private static final class BinaryRequestScratch {
         final byte[] buf = new byte[MAX_BINARY_REQUEST_ENVELOPE_BYTES];
@@ -230,8 +234,12 @@ public class HandlerRegistry {
         }
     };
 
-    private static final ThreadLocal<RequestMaps> REQUEST_MAP_POOL =
-        ThreadLocal.withInitial(RequestMaps::new);
+    private static final ThreadLocal<RequestMaps> REQUEST_MAP_POOL = new ThreadLocal<>() {
+        @Override
+        protected RequestMaps initialValue() {
+            return new RequestMaps();
+        }
+    };
 
     private static final class RequestMaps {
         final RequestValueMap params = new RequestValueMap();
@@ -447,7 +455,8 @@ public class HandlerRegistry {
             this.directResponseWriter = directBinding != null ? directBinding.writer() : null;
             this.directWriterExpectedType = directBinding != null ? directBinding.expectedType() : responseType;
             this.directWriterMatchesContainer = directBinding != null && directBinding.container();
-            this.dslResponseWriter = (this.directResponseWriter == null
+            this.dslResponseWriter = (this.directResponseWriterApplicable
+                    && this.directResponseWriter == null
                     && responseType != null
                     && responseType != Object.class
                     && responseType != Void.class
@@ -614,10 +623,21 @@ public class HandlerRegistry {
             return true;
         }
 
-        private record DirectWriterBinding(
-                DirectJsonWriter<Object> writer,
-                Class<?> expectedType,
-                boolean container) {}
+        private static final class DirectWriterBinding {
+            private final DirectJsonWriter<Object> writer;
+            private final Class<?> expectedType;
+            private final boolean container;
+
+            private DirectWriterBinding(DirectJsonWriter<Object> writer, Class<?> expectedType, boolean container) {
+                this.writer = writer;
+                this.expectedType = expectedType;
+                this.container = container;
+            }
+
+            DirectJsonWriter<Object> writer() { return writer; }
+            Class<?> expectedType() { return expectedType; }
+            boolean container() { return container; }
+        }
 
         @SuppressWarnings("unchecked")
         private static DirectWriterBinding resolveDirectResponseWriter(

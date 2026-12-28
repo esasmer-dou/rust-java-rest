@@ -45,8 +45,8 @@ public final class ClasspathComponentScanner implements CompatibilityComponentSc
             BeanContainer container,
             ClassLoader loader) throws IOException {
         if (!Files.isDirectory(directory)) return;
-        try (var entries = Files.list(directory)) {
-            for (Path entry : entries.toList()) {
+        try (var entries = Files.newDirectoryStream(directory)) {
+            for (Path entry : entries) {
                 if (Files.isDirectory(entry)) {
                     scanDirectory(entry, packageName + "." + entry.getFileName(), container, loader);
                 } else {

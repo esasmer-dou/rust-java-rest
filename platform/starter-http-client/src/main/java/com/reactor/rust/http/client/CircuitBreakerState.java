@@ -21,6 +21,7 @@ public final class CircuitBreakerState {
     private static final long MAX_SEQUENCE = Long.MAX_VALUE >>> 16;
     private static final long PENDING = 1L;
     private static final long FAILURE = 2L;
+    private static final LongSupplier SYSTEM_CLOCK = new SystemClock();
     private final int windowSize;
     private final int minimumCalls;
     private final int threshold;
@@ -33,7 +34,7 @@ public final class CircuitBreakerState {
     public CircuitBreakerState(int windowSize, int minimumCalls, int failureRateThreshold,
                                long openDurationMs, int halfOpenMaxCalls, boolean record5xxAsFailure) {
         this(windowSize, minimumCalls, failureRateThreshold, openDurationMs,
-                halfOpenMaxCalls, record5xxAsFailure, System::nanoTime);
+                halfOpenMaxCalls, record5xxAsFailure, SYSTEM_CLOCK);
     }
 
     public CircuitBreakerState(int windowSize, int minimumCalls, int failureRateThreshold,
@@ -199,5 +200,12 @@ public final class CircuitBreakerState {
         final AtomicLong completed = new AtomicLong();
         final AtomicInteger successes = new AtomicInteger();
         HalfOpen(long id) { super(id, Phase.HALF_OPEN); }
+    }
+
+    private static final class SystemClock implements LongSupplier {
+        @Override
+        public long getAsLong() {
+            return System.nanoTime();
+        }
     }
 }

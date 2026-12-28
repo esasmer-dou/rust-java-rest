@@ -40,20 +40,29 @@ public final class SchedulerFeature implements ApplicationFeature {
     }
 
     private static ScheduledLockProvider lockProvider(List<ScheduledTaskDefinition> definitions) {
-        boolean required = definitions.stream().anyMatch(task -> !task.lockName().isEmpty());
+        boolean required = false;
+        for (int i = 0; i < definitions.size(); i++) {
+            if (!definitions.get(i).lockName().isEmpty()) {
+                required = true;
+                break;
+            }
+        }
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = SchedulerFeature.class.getClassLoader();
-        List<ScheduledLockProvider> providers = ServiceLoader.load(ScheduledLockProvider.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .toList();
-        if (providers.size() > 1) {
-            throw new IllegalStateException("Multiple ScheduledLockProvider implementations found: " + providers.size());
+        ScheduledLockProvider found = null;
+        int count = 0;
+        for (ScheduledLockProvider provider : ServiceLoader.load(ScheduledLockProvider.class, loader)) {
+            found = provider;
+            count++;
         }
-        if (required && providers.isEmpty()) {
+        if (count > 1) {
+            throw new IllegalStateException("Multiple ScheduledLockProvider implementations found: " + count);
+        }
+        if (required && found == null) {
             throw new IllegalStateException(
                     "A generated @Scheduled task declares lockName, but no ScheduledLockProvider is installed");
         }
-        return providers.isEmpty() ? null : providers.get(0);
+        return found;
     }
 
     private static final class SchedulerRuntime implements AutoCloseable {
@@ -82,10 +91,10 @@ public final class SchedulerFeature implements ApplicationFeature {
                     scheduleNextCron(executor, task);
                 } else if (source.mode() == com.reactor.rust.annotations.Scheduled.Mode.FIXED_RATE) {
                     executor.scheduleAtFixedRate(
-                            task::run, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
+                            task, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
                 } else {
                     executor.scheduleWithFixedDelay(
-                            task::run, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
+                            task, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
                 }
             }
             FrameworkLogger.info("[Scheduler] Started tasks=" + definitions.size() + " threads=" + threads);
@@ -99,13 +108,26 @@ public final class SchedulerFeature implements ApplicationFeature {
             ZonedDateTime now = ZonedDateTime.now(task.zoneId);
             ZonedDateTime next = task.cronExpression.nextAfter(now);
             long delayMs = Math.max(1L, Duration.between(now, next).toMillis());
-            executor.schedule(() -> {
+            executor.schedule(new CronRescheduleTask(executor, task), delayMs, TimeUnit.MILLISECONDS);
+        }
+
+        private static final class CronRescheduleTask implements Runnable {
+            private final ScheduledThreadPoolExecutor executor;
+            private final ResolvedTask task;
+
+            CronRescheduleTask(ScheduledThreadPoolExecutor executor, ResolvedTask task) {
+                this.executor = executor;
+                this.task = task;
+            }
+
+            @Override
+            public void run() {
                 try {
                     task.run();
                 } finally {
                     scheduleNextCron(executor, task);
                 }
-            }, delayMs, TimeUnit.MILLISECONDS);
+            }
         }
 
         private static ResolvedTask resolve(
@@ -156,7 +178,7 @@ public final class SchedulerFeature implements ApplicationFeature {
         }
     }
 
-    private static final class ResolvedTask {
+    private static final class ResolvedTask implements Runnable {
         private final ScheduledTaskDefinition source;
         private final long intervalMs;
         private final long initialDelayMs;
@@ -183,7 +205,8 @@ public final class SchedulerFeature implements ApplicationFeature {
             this.zoneId = zoneId;
         }
 
-        private void run() {
+        @Override
+        public void run() {
             Metrics metrics = Metrics.getInstance();
             if (!running.compareAndSet(false, true)) {
                 metrics.increment("reactor_scheduler_overlap_skipped_total");

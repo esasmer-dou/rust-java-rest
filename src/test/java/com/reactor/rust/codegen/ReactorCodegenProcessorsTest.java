@@ -940,7 +940,7 @@ class ReactorCodegenProcessorsTest {
         String generated = Files.readString(output.generated().resolve(
                 "generated/fixture/CatalogRefresh__ReactorFactory.java"));
         assertTrue(generated.contains("container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class)"));
-        assertTrue(generated.contains("bean::refresh"));
+        assertTrue(generated.contains("bean.refresh()"));
         assertFalse(generated.contains("GeneratedScheduledTasks"));
     }
 

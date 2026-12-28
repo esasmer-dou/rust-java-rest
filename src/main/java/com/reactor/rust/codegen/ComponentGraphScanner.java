@@ -560,25 +560,51 @@ final class ComponentGraphScanner {
                 if (!component.packageName().isEmpty()) {
                     writer.write("package " + component.packageName() + ";\n\n");
                 }
-                writer.write("public final class " + component.factoryName() + " {\n");
-                writer.write("    private " + component.factoryName() + "() {}\n\n");
-                writer.write("    public static int register(com.reactor.rust.di.BeanContainer container) {\n");
-                writeConditionGuard(writer, component.type());
-                writer.write("        if (container.hasBean(" + component.type() + ".class)) return 0;\n");
                 ConfigurationRecordModel configuration = processor.properties.configurationRecords.get(component.type());
                 String construction = configuration == null
                         ? "new " + component.type() + "(" + constructorArguments(component.dependencies()) + ")"
                         : "new " + component.type() + "(" + processor.properties.configurationArguments(configuration) + ")";
-                String lifecycleFactory = generatedLifecycleFactory(origin, component.type(), construction);
+                List<ExecutableElement> postConstruct = lifecycleMethods(origin, POST_CONSTRUCT);
+                List<ExecutableElement> preDestroy = lifecycleMethods(origin, PRE_DESTROY);
                 boolean needsCheckedWrapper = componentThrowsChecked(origin, configuration != null);
-                writer.write("        container.registerGeneratedFactory(" + component.type() + ".class, () -> ");
+                writer.write("public final class " + component.factoryName()
+                        + " implements java.util.function.Supplier<" + component.type() + "> {\n");
+                writer.write("    private final com.reactor.rust.di.BeanContainer container;\n\n");
+                writer.write("    private " + component.factoryName()
+                        + "(com.reactor.rust.di.BeanContainer container) {\n");
+                writer.write("        this.container = container;\n");
+                writer.write("    }\n\n");
+                writer.write("    @Override\n");
+                writer.write("    public " + component.type() + " get() {\n");
                 if (needsCheckedWrapper) {
-                    writer.write("com.reactor.rust.di.GeneratedBeanFactories.create(\""
-                            + processor.escape(component.type()) + "\", () -> " + lifecycleFactory + ")");
+                    writer.write("        return com.reactor.rust.di.GeneratedBeanFactories.create(\""
+                            + processor.escape(component.type()) + "\", new CheckedCreate(container));\n");
                 } else {
-                    writer.write(lifecycleFactory);
+                    writeConstructionBody(writer, "        ", component.type(), construction, postConstruct, preDestroy);
                 }
-                writer.write(", \"" + processor.escape(component.beanName()) + "\", " + component.primary());
+                writer.write("    }\n\n");
+                if (needsCheckedWrapper) {
+                    writer.write("    private static final class CheckedCreate implements "
+                            + "com.reactor.rust.di.GeneratedBeanFactories.ThrowingSupplier<" + component.type() + "> {\n");
+                    writer.write("        private final com.reactor.rust.di.BeanContainer container;\n");
+                    writer.write("        CheckedCreate(com.reactor.rust.di.BeanContainer container) {\n");
+                    writer.write("            this.container = container;\n");
+                    writer.write("        }\n");
+                    writer.write("        @Override\n");
+                    writer.write("        public " + component.type() + " get() throws Throwable {\n");
+                    writeConstructionBody(writer, "            ", component.type(), construction, postConstruct, preDestroy);
+                    writer.write("        }\n");
+                    writer.write("    }\n\n");
+                }
+                if (!preDestroy.isEmpty()) {
+                    writePreDestroyHook(writer, component.type(), preDestroy);
+                }
+                writer.write("    public static int register(com.reactor.rust.di.BeanContainer container) {\n");
+                writeConditionGuard(writer, component.type());
+                writer.write("        if (container.hasBean(" + component.type() + ".class)) return 0;\n");
+                writer.write("        container.registerGeneratedFactory(" + component.type()
+                        + ".class, new " + component.factoryName() + "(container), \""
+                        + processor.escape(component.beanName()) + "\", " + component.primary());
                 for (String exposedType : component.exposedTypes()) {
                     writer.write(", " + exposedType + ".class");
                 }
@@ -595,8 +621,8 @@ final class ComponentGraphScanner {
                 writer.write("    public static int registerHandler(com.reactor.rust.di.BeanContainer container, "
                         + "com.reactor.rust.bridge.HandlerRegistry registry) {\n");
                 writer.write("        if (!container.hasBean(" + component.type() + ".class)) return 0;\n");
-            writer.write("        registerRouteInvokers("
-                    + (processor.dispatch.requiresAdmissionContainer(component) ? "container" : "") + ");\n");
+                writer.write("        registerRouteInvokers("
+                        + (processor.dispatch.requiresAdmissionContainer(component) ? "container" : "") + ");\n");
                 writer.write("        int registered = 0;\n");
                 if (processor.routes.routeMethods.containsKey(component.type())) {
                     writer.write("        registry.registerBean(container.getBean(" + component.type() + ".class));\n");
@@ -625,6 +651,58 @@ final class ComponentGraphScanner {
         }
     }
 
+    void writeConstructionBody(
+            Writer writer,
+            String indent,
+            String typeName,
+            String construction,
+            List<ExecutableElement> postConstruct,
+            List<ExecutableElement> preDestroy) throws IOException {
+        if (postConstruct.isEmpty() && preDestroy.isEmpty()) {
+            writer.write(indent + "return " + construction + ";\n");
+            return;
+        }
+        writer.write(indent + typeName + " bean = " + construction + ";\n");
+        for (ExecutableElement method : postConstruct) {
+            writer.write(indent + "bean." + method.getSimpleName() + "();\n");
+        }
+        for (int index = 0; index < preDestroy.size(); index++) {
+            if (preDestroy.size() == 1) {
+                writer.write(indent + "container.registerGeneratedPreDestroy(new PreDestroyHook(bean));\n");
+            } else {
+                writer.write(indent + "container.registerGeneratedPreDestroy(new PreDestroyHook(bean, "
+                        + index + "));\n");
+            }
+        }
+        writer.write(indent + "return bean;\n");
+    }
+
+    void writePreDestroyHook(Writer writer, String typeName, List<ExecutableElement> preDestroy) throws IOException {
+        writer.write("    private static final class PreDestroyHook implements Runnable {\n");
+        writer.write("        private final " + typeName + " bean;\n");
+        if (preDestroy.size() == 1) {
+            writer.write("        PreDestroyHook(" + typeName + " bean) { this.bean = bean; }\n");
+            writer.write("        @Override public void run() { bean."
+                    + preDestroy.get(0).getSimpleName() + "(); }\n");
+        } else {
+            writer.write("        private final int index;\n");
+            writer.write("        PreDestroyHook(" + typeName + " bean, int index) {\n");
+            writer.write("            this.bean = bean;\n");
+            writer.write("            this.index = index;\n");
+            writer.write("        }\n");
+            writer.write("        @Override public void run() {\n");
+            writer.write("            switch (index) {\n");
+            for (int index = 0; index < preDestroy.size(); index++) {
+                writer.write("                case " + index + ": bean."
+                        + preDestroy.get(index).getSimpleName() + "(); return;\n");
+            }
+            writer.write("                default: throw new IllegalStateException(\"Invalid pre-destroy index: \" + index);\n");
+            writer.write("            }\n");
+            writer.write("        }\n");
+        }
+        writer.write("    }\n\n");
+    }
+
     void writeScheduledTaskRegistration(Writer writer, ComponentModel component) throws IOException {
         List<ScheduledMethodModel> methods = scheduledMethods.getOrDefault(component.type(), List.of());
         writer.write("    public static int registerScheduledTasks(com.reactor.rust.di.BeanContainer container) {\n");
@@ -635,17 +713,21 @@ final class ComponentGraphScanner {
         }
         writer.write("        if (!container.hasBean(" + component.type() + ".class)) return 0;\n");
         writer.write("        " + component.type() + " bean = container.getBean(" + component.type() + ".class);\n");
-        for (ScheduledMethodModel method : methods) {
+        for (int index = 0; index < methods.size(); index++) {
+            ScheduledMethodModel method = methods.get(index);
+            String taskExpr = methods.size() == 1
+                    ? "new ScheduledTask(bean)"
+                    : "new ScheduledTask(bean, " + index + ")";
             if (!method.cron().isEmpty() || !method.cronProperty().isEmpty()) {
                 writer.write("        container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class).registerCron("
-                        + processor.javaString(method.name()) + ", bean::" + method.methodName() + ", "
+                        + processor.javaString(method.name()) + ", " + taskExpr + ", "
                         + processor.javaString(method.cron()) + ", " + processor.javaString(method.cronProperty()) + ", "
                         + processor.javaString(method.zone()) + ", "
                         + processor.javaString(method.lockName()) + ", " + method.lockAtMostMs() + "L, "
                         + processor.javaString(method.lockAtMostProperty()) + ");\n");
             } else {
                 writer.write("        container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class).register("
-                        + processor.javaString(method.name()) + ", bean::" + method.methodName() + ", "
+                        + processor.javaString(method.name()) + ", " + taskExpr + ", "
                         + "com.reactor.rust.annotations.Scheduled.Mode." + method.mode() + ", "
                         + method.intervalMs() + "L, " + processor.javaString(method.intervalProperty()) + ", "
                         + method.initialDelayMs() + "L, " + processor.javaString(method.initialDelayProperty()) + ", "
@@ -654,6 +736,28 @@ final class ComponentGraphScanner {
             }
         }
         writer.write("        return " + methods.size() + ";\n");
+        writer.write("    }\n\n");
+        writer.write("    private static final class ScheduledTask implements Runnable {\n");
+        writer.write("        private final " + component.type() + " bean;\n");
+        if (methods.size() == 1) {
+            writer.write("        ScheduledTask(" + component.type() + " bean) { this.bean = bean; }\n");
+            writer.write("        @Override public void run() { bean." + methods.get(0).methodName() + "(); }\n");
+        } else {
+            writer.write("        private final int index;\n");
+            writer.write("        ScheduledTask(" + component.type() + " bean, int index) {\n");
+            writer.write("            this.bean = bean;\n");
+            writer.write("            this.index = index;\n");
+            writer.write("        }\n");
+            writer.write("        @Override public void run() {\n");
+            writer.write("            switch (index) {\n");
+            for (int index = 0; index < methods.size(); index++) {
+                writer.write("                case " + index + ": bean."
+                        + methods.get(index).methodName() + "(); return;\n");
+            }
+            writer.write("                default: throw new IllegalStateException(\"Invalid scheduled task index: \" + index);\n");
+            writer.write("            }\n");
+            writer.write("        }\n");
+        }
         writer.write("    }\n\n");
     }
 
@@ -812,22 +916,17 @@ final class ComponentGraphScanner {
         writer.write("        " + component.type() + " configuration = container.getBean("
                 + component.type() + ".class);\n");
         writer.write("        int registered = 0;\n");
-        for (BeanMethodModel method : methods) {
+        boolean anyChecked = false;
+        for (int index = 0; index < methods.size(); index++) {
+            BeanMethodModel method = methods.get(index);
+            if (method.throwsChecked()) anyChecked = true;
             String condition = conditionExpression(method.conditions());
             writer.write("        if ("
                     + (condition.isEmpty() ? "" : "(" + condition + ") && ")
                     + "!container.hasBean(\"" + processor.escape(method.beanName()) + "\")) {\n");
-            String invocation = "configuration." + method.methodName()
-                    + "(" + constructorArguments(method.dependencies()) + ")";
-            writer.write("            container.registerGeneratedFactory(" + method.beanType() + ".class, () -> ");
-            if (method.throwsChecked()) {
-                writer.write("com.reactor.rust.di.GeneratedBeanFactories.create(\""
-                        + processor.escape(component.type() + "#" + method.methodName())
-                        + "\", () -> " + invocation + ")");
-            } else {
-                writer.write(invocation);
-            }
-            writer.write(", \"" + processor.escape(method.beanName()) + "\", " + method.primary());
+            writer.write("            container.registerGeneratedFactory(" + method.beanType()
+                    + ".class, new BeanFactory<>(container, configuration, " + index + ")"
+                    + ", \"" + processor.escape(method.beanName()) + "\", " + method.primary());
             for (String exposedType : method.exposedTypes()) {
                 writer.write(", " + exposedType + ".class");
             }
@@ -838,6 +937,64 @@ final class ComponentGraphScanner {
         writer.write("        container.markGeneratedConfiguration(configuration);\n");
         writer.write("        return registered;\n");
         writer.write("    }\n\n");
+        writer.write("    private static final class BeanFactory<T> implements java.util.function.Supplier<T> {\n");
+        writer.write("        private final com.reactor.rust.di.BeanContainer container;\n");
+        writer.write("        private final " + component.type() + " configuration;\n");
+        writer.write("        private final int index;\n");
+        writer.write("        BeanFactory(com.reactor.rust.di.BeanContainer container, "
+                + component.type() + " configuration, int index) {\n");
+        writer.write("            this.container = container;\n");
+        writer.write("            this.configuration = configuration;\n");
+        writer.write("            this.index = index;\n");
+        writer.write("        }\n");
+        writer.write("        @Override\n");
+        writer.write("        @SuppressWarnings(\"unchecked\")\n");
+        writer.write("        public T get() {\n");
+        writer.write("            switch (index) {\n");
+        for (int index = 0; index < methods.size(); index++) {
+            BeanMethodModel method = methods.get(index);
+            String invocation = "configuration." + method.methodName()
+                    + "(" + constructorArguments(method.dependencies()) + ")";
+            if (method.throwsChecked()) {
+                writer.write("                case " + index
+                        + ": return (T) com.reactor.rust.di.GeneratedBeanFactories.create(\""
+                        + processor.escape(component.type() + "#" + method.methodName())
+                        + "\", new CheckedBean(container, configuration, " + index + "));\n");
+            } else {
+                writer.write("                case " + index + ": return (T) " + invocation + ";\n");
+            }
+        }
+        writer.write("                default: throw new IllegalStateException(\"Invalid generated bean index: \" + index);\n");
+        writer.write("            }\n");
+        writer.write("        }\n");
+        writer.write("    }\n\n");
+        if (anyChecked) {
+            writer.write("    private static final class CheckedBean implements "
+                    + "com.reactor.rust.di.GeneratedBeanFactories.ThrowingSupplier<Object> {\n");
+            writer.write("        private final com.reactor.rust.di.BeanContainer container;\n");
+            writer.write("        private final " + component.type() + " configuration;\n");
+            writer.write("        private final int index;\n");
+            writer.write("        CheckedBean(com.reactor.rust.di.BeanContainer container, "
+                    + component.type() + " configuration, int index) {\n");
+            writer.write("            this.container = container;\n");
+            writer.write("            this.configuration = configuration;\n");
+            writer.write("            this.index = index;\n");
+            writer.write("        }\n");
+            writer.write("        @Override\n");
+            writer.write("        public Object get() throws Throwable {\n");
+            writer.write("            switch (index) {\n");
+            for (int index = 0; index < methods.size(); index++) {
+                BeanMethodModel method = methods.get(index);
+                if (!method.throwsChecked()) continue;
+                String invocation = "configuration." + method.methodName()
+                        + "(" + constructorArguments(method.dependencies()) + ")";
+                writer.write("                case " + index + ": return " + invocation + ";\n");
+            }
+            writer.write("                default: throw new IllegalStateException(\"Invalid checked bean index: \" + index);\n");
+            writer.write("            }\n");
+            writer.write("        }\n");
+            writer.write("    }\n\n");
+        }
     }
 
     boolean hasHandlerSurface(ComponentModel component) {
@@ -985,6 +1142,7 @@ final class ComponentGraphScanner {
                     writer.write("            registered += " + component.factoryType() + ".register(container);\n");
                     writer.write("        }\n");
                 }
+                int httpClientIndex = 0;
                 for (HttpClientModel client : processor.http.httpClients.values()) {
                     String match = "(prefix.isEmpty() || \"" + processor.escape(client.type()) + "\".startsWith(prefix))";
                     String enabled = conditionExpression(conditions(client.origin()));
@@ -992,8 +1150,7 @@ final class ComponentGraphScanner {
                     writer.write("        if (" + match + ") {\n");
                     writer.write("            if (!container.hasBean(" + client.type() + ".class)) {\n");
                     writer.write("                container.registerGeneratedFactory(" + client.type()
-                            + ".class, () -> new " + client.generatedType()
-                            + "(container.getBean(com.reactor.rust.http.client.ReactorHttpClientRuntime.class)), \""
+                            + ".class, new HttpClientFactory<>(container, " + (httpClientIndex++) + "), \""
                             + processor.escape(client.beanName()) + "\", false);\n");
                     writer.write("                registered++;\n");
                     writer.write("            }\n");
@@ -1067,6 +1224,28 @@ final class ComponentGraphScanner {
                 }
                 writer.write("        return registered;\n");
                 writer.write("    }\n");
+                if (!processor.http.httpClients.isEmpty()) {
+                    writer.write("\n    private static final class HttpClientFactory<T> implements java.util.function.Supplier<T> {\n");
+                    writer.write("        private final com.reactor.rust.di.BeanContainer container;\n");
+                    writer.write("        private final int index;\n");
+                    writer.write("        HttpClientFactory(com.reactor.rust.di.BeanContainer container, int index) {\n");
+                    writer.write("            this.container = container;\n");
+                    writer.write("            this.index = index;\n");
+                    writer.write("        }\n");
+                    writer.write("        @Override\n");
+                    writer.write("        @SuppressWarnings(\"unchecked\")\n");
+                    writer.write("        public T get() {\n");
+                    writer.write("            switch (index) {\n");
+                    int idx = 0;
+                    for (HttpClientModel client : processor.http.httpClients.values()) {
+                        writer.write("                case " + (idx++) + ": return (T) new " + client.generatedType()
+                                + "(container.getBean(com.reactor.rust.http.client.ReactorHttpClientRuntime.class));\n");
+                    }
+                    writer.write("                default: throw new IllegalStateException(\"Invalid generated HTTP client index: \" + index);\n");
+                    writer.write("            }\n");
+                    writer.write("        }\n");
+                    writer.write("    }\n");
+                }
                 writer.write("}\n");
             }
             processor.writeResource(DESCRIPTOR_SERVICE, List.of(qualifiedName));

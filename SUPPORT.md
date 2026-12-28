@@ -4,7 +4,7 @@
 
 ## Release Baseline & Stabilization Policy
 
-The **`4.20.x` / `0.17.x` / `0.16.x` / `0.11.x`** train is the **Production Stabilization Baseline** across the Reactor Rust-Java ecosystem:
+The **`4.21.x` / `0.18.x` / `0.17.x` / `0.12.x`** train is the **Production Stabilization Baseline** across the Reactor Rust-Java ecosystem:
 
 | Component | Baseline Line | Native JNI ABI | Release Cadence |
 | --- | --- | ---: | --- |
@@ -23,9 +23,9 @@ The **`4.20.x` / `0.17.x` / `0.16.x` / `0.11.x`** train is the **Production Stab
 
 ## Pilot Service Onboarding Checklist
 
-Use this 5-step checklist when migrating a pilot production service onto the `4.20.0` baseline:
+Use this 5-step checklist when migrating a pilot production service onto the `4.21.0` baseline:
 
-1. **Pin aligned versions:** Set `rust-java-platform-parent` / `rust-java-platform-bom` to `4.20.0` (with `java-rust-cache` `0.17.0`, `java-rust-dubbo` `0.17.0`, `java-rust-dubbo-spring-boot` `0.16.0`, `java-rust-glowroot-agent` `0.11.0`).
+1. **Pin aligned versions:** Set `rust-java-platform-parent` / `rust-java-platform-bom` to `4.21.0` (with `java-rust-cache` `0.18.0`, `java-rust-dubbo` `0.18.0`, `java-rust-dubbo-spring-boot` `0.17.0`, `java-rust-glowroot-agent` `0.12.0`).
 2. **Apply OpenJ9 21 container flags:** Keep `-XX:-UseJITServer`, explicit `-Xmx` sized to container cgroup budget, and `-XX:ActiveProcessorCount` aligned with pod CPU limits.
 3. **Import observability assets:** Load [ops/observability/grafana/](ops/observability/grafana/) dashboards and [ops/observability/prometheus/reactor-alerts.yml](ops/observability/prometheus/reactor-alerts.yml), and review [ops/observability/RUNBOOK.md](ops/observability/RUNBOOK.md).
 4. **Verify baseline health before traffic cutover:**

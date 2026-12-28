@@ -85,13 +85,7 @@ public final class HealthEndpoint {
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread probe = Thread.ofVirtual()
                 .name("reactor-readiness-" + metricName(dependency.name()))
-                .unstarted(() -> {
-                    try {
-                        ready.set(dependency.probe().ready());
-                    } catch (Throwable error) {
-                        failure.set(error);
-                    }
-                });
+                .unstarted(new ProbeTask(dependency, ready, failure));
         probe.start();
         try {
             probe.join(dependency.timeoutMillis());
@@ -111,13 +105,50 @@ public final class HealthEndpoint {
         return new ProbeResult(available, available ? "UP" : "DOWN", elapsedMillis(started));
     }
 
+    private static final class ProbeTask implements Runnable {
+        private final Dependency dependency;
+        private final AtomicReference<Boolean> ready;
+        private final AtomicReference<Throwable> failure;
+
+        private ProbeTask(Dependency dependency, AtomicReference<Boolean> ready, AtomicReference<Throwable> failure) {
+            this.dependency = dependency;
+            this.ready = ready;
+            this.failure = failure;
+        }
+
+        @Override
+        public void run() {
+            try {
+                ready.set(dependency.probe().ready());
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        }
+    }
+
     private static long elapsedMillis(long started) {
         return Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
     }
 
     static String metricName(String value) {
-        String normalized = value.toLowerCase(java.util.Locale.ROOT).replaceAll("[^a-z0-9]+", "_");
-        return normalized.replaceAll("^_+|_+$", "");
+        String lower = value.toLowerCase(java.util.Locale.ROOT);
+        StringBuilder sb = new StringBuilder(lower.length());
+        boolean prevUnderscore = true;
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+                prevUnderscore = false;
+            } else if (!prevUnderscore) {
+                sb.append('_');
+                prevUnderscore = true;
+            }
+        }
+        int len = sb.length();
+        while (len > 0 && sb.charAt(len - 1) == '_') {
+            len--;
+        }
+        return sb.substring(0, len);
     }
 
     private static String quoted(String value) {
@@ -138,5 +169,19 @@ public final class HealthEndpoint {
 
     record Dependency(String name, boolean required, long timeoutMillis, DependencyProbe probe) {}
 
-    private record ProbeResult(boolean ready, String status, long elapsedMillis) {}
+    private static final class ProbeResult {
+        private final boolean ready;
+        private final String status;
+        private final long elapsedMillis;
+
+        private ProbeResult(boolean ready, String status, long elapsedMillis) {
+            this.ready = ready;
+            this.status = status;
+            this.elapsedMillis = elapsedMillis;
+        }
+
+        boolean ready() { return ready; }
+        String status() { return status; }
+        long elapsedMillis() { return elapsedMillis; }
+    }
 }

@@ -1,8 +1,5 @@
 package com.reactor.rust.metrics;
 
-import java.lang.management.BufferPoolMXBean;
-import java.lang.management.GarbageCollectorMXBean;
-import java.lang.management.ManagementFactory;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -73,9 +70,10 @@ public final class Metrics {
     // Initialized after static constants because Registry reads KNOWN_COUNTER_NAMES and DEFAULT_BUCKETS.
     private static final Metrics INSTANCE = new Metrics();
 
-    // The registry is detached when built-in metrics are disabled. This keeps optional
-    // observability state out of memory-first services without adding request allocations.
-    private volatile Registry registry = new Registry();
+    // Registry is lazily initialized on first active record so services that disable metrics
+    // at startup never allocate Registry/ConcurrentHashMap/Histogram or load Histogram.
+    private volatile boolean enabled = true;
+    private volatile Registry registry;
 
     // Start time for uptime calculation
     private final long startTime = System.currentTimeMillis();
@@ -88,17 +86,35 @@ public final class Metrics {
 
     /** Enables or disables Java-side metric collection. Intended for startup configuration. */
     public synchronized void configureCollection(boolean enabled) {
-        if (enabled) {
-            if (registry == null) {
-                registry = new Registry();
-            }
-        } else {
+        this.enabled = enabled;
+        if (!enabled) {
             registry = null;
         }
     }
 
     public boolean collectionEnabled() {
-        return registry != null;
+        return enabled;
+    }
+
+    private Registry activeRegistry() {
+        if (!enabled) {
+            return null;
+        }
+        Registry current = registry;
+        if (current != null) {
+            return current;
+        }
+        synchronized (this) {
+            if (!enabled) {
+                return null;
+            }
+            current = registry;
+            if (current == null) {
+                current = new Registry();
+                registry = current;
+            }
+            return current;
+        }
     }
 
     // ==================== COUNTERS ====================
@@ -114,7 +130,7 @@ public final class Metrics {
      * Increment a counter by value.
      */
     public void increment(String name, long value) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current != null) {
             current.addCounter(name, value);
         }
@@ -134,7 +150,7 @@ public final class Metrics {
      * Set a gauge value.
      */
     public void setGauge(String name, long value) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current != null) {
             current.setGauge(name, value);
         }
@@ -155,7 +171,7 @@ public final class Metrics {
      * Uses default buckets: 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000
      */
     public void record(String name, double value) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current != null) {
             current.histogram(name).record(value);
         }
@@ -165,7 +181,7 @@ public final class Metrics {
      * Record a timing value in milliseconds.
      */
     public void recordTiming(String name, long millis) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current != null) {
             current.histogram(name).recordLong(millis);
         }
@@ -178,7 +194,7 @@ public final class Metrics {
      * and minimal JIT IR footprint for standard HTTP methods and status families.
      */
     public void recordRequest(String method, String path, int status, long durationMs) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current == null) {
             return;
         }
@@ -190,7 +206,7 @@ public final class Metrics {
      * without ConcurrentHashMap lookups.
      */
     public void recordTraceHandlerSpan(long durationNanos, boolean success) {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current == null) {
             return;
         }
@@ -215,7 +231,7 @@ public final class Metrics {
      * Increment active connections.
      */
     public void connectionStarted() {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current == null) {
             return;
         }
@@ -228,12 +244,19 @@ public final class Metrics {
      * Decrement active connections.
      */
     public void connectionEnded() {
-        Registry current = registry;
+        Registry current = activeRegistry();
         if (current == null) {
             return;
         }
         current.connectionsActiveTracked = true;
-        current.httpConnectionsActive.updateAndGet(v -> v > 0 ? v - 1 : 0);
+        AtomicLong active = current.httpConnectionsActive;
+        for (;;) {
+            long prev = active.get();
+            long next = prev > 0 ? prev - 1 : 0;
+            if (active.compareAndSet(prev, next)) {
+                return;
+            }
+        }
     }
 
     // ==================== PROMETHEUS OUTPUT ====================
@@ -263,51 +286,8 @@ public final class Metrics {
         sb.append("# TYPE jvm_memory_max_bytes gauge\n");
         sb.append("jvm_memory_max_bytes ").append(runtime.maxMemory()).append("\n\n");
 
-        // JVM GC pause & collection metrics (scrape-only; zero hot-path cost)
-        var collectors = ManagementFactory.getGarbageCollectorMXBeans();
-        if (!collectors.isEmpty()) {
-            sb.append("# HELP jvm_gc_collection_count_total Total JVM garbage collections\n");
-            sb.append("# TYPE jvm_gc_collection_count_total counter\n");
-            for (GarbageCollectorMXBean gc : collectors) {
-                long count = gc.getCollectionCount();
-                if (count >= 0) {
-                    sb.append("jvm_gc_collection_count_total{gc=\"")
-                            .append(escapeLabel(gc.getName())).append("\"} ")
-                            .append(count).append('\n');
-                }
-            }
-            sb.append("# HELP jvm_gc_collection_time_ms_total Total JVM garbage collection pause time in milliseconds\n");
-            sb.append("# TYPE jvm_gc_collection_time_ms_total counter\n");
-            for (GarbageCollectorMXBean gc : collectors) {
-                long timeMs = gc.getCollectionTime();
-                if (timeMs >= 0) {
-                    sb.append("jvm_gc_collection_time_ms_total{gc=\"")
-                            .append(escapeLabel(gc.getName())).append("\"} ")
-                            .append(timeMs).append('\n');
-                }
-            }
-            sb.append('\n');
-        }
-
-        // JVM direct & mapped buffer pool metrics (scrape-only)
-        var bufferPools = ManagementFactory.getPlatformMXBeans(BufferPoolMXBean.class);
-        if (!bufferPools.isEmpty()) {
-            sb.append("# HELP jvm_buffer_pool_used_bytes Estimated memory used by JVM buffer pools\n");
-            sb.append("# TYPE jvm_buffer_pool_used_bytes gauge\n");
-            for (BufferPoolMXBean pool : bufferPools) {
-                sb.append("jvm_buffer_pool_used_bytes{pool=\"")
-                        .append(escapeLabel(pool.getName())).append("\"} ")
-                        .append(pool.getMemoryUsed()).append('\n');
-            }
-            sb.append("# HELP jvm_buffer_pool_capacity_bytes Total capacity of JVM buffer pools\n");
-            sb.append("# TYPE jvm_buffer_pool_capacity_bytes gauge\n");
-            for (BufferPoolMXBean pool : bufferPools) {
-                sb.append("jvm_buffer_pool_capacity_bytes{pool=\"")
-                        .append(escapeLabel(pool.getName())).append("\"} ")
-                        .append(pool.getTotalCapacity()).append('\n');
-            }
-            sb.append('\n');
-        }
+        // JVM GC & buffer pool metrics (scrape-only; isolated helper keeps JMX unloaded until scraped)
+        JvmManagementMetrics.append(sb);
 
         // Counters (individual # TYPE lines for strict OpenMetrics / Prometheus 0.0.4 compliance)
         if (current != null) {
@@ -363,9 +343,54 @@ public final class Metrics {
      * Reset all metrics.
      */
     public synchronized void reset() {
-        if (registry != null) {
-            // Swap in a fresh Registry so both maps and fixed hot-path counters stay consistent.
-            registry = new Registry();
+        registry = null;
+    }
+
+    private static final class JvmManagementMetrics {
+        static void append(StringBuilder sb) {
+            var collectors = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans();
+            if (!collectors.isEmpty()) {
+                sb.append("# HELP jvm_gc_collection_count_total Total JVM garbage collections\n");
+                sb.append("# TYPE jvm_gc_collection_count_total counter\n");
+                for (java.lang.management.GarbageCollectorMXBean gc : collectors) {
+                    long count = gc.getCollectionCount();
+                    if (count >= 0) {
+                        sb.append("jvm_gc_collection_count_total{gc=\"")
+                                .append(escapeLabel(gc.getName())).append("\"} ")
+                                .append(count).append('\n');
+                    }
+                }
+                sb.append("# HELP jvm_gc_collection_time_ms_total Total JVM garbage collection pause time in milliseconds\n");
+                sb.append("# TYPE jvm_gc_collection_time_ms_total counter\n");
+                for (java.lang.management.GarbageCollectorMXBean gc : collectors) {
+                    long timeMs = gc.getCollectionTime();
+                    if (timeMs >= 0) {
+                        sb.append("jvm_gc_collection_time_ms_total{gc=\"")
+                                .append(escapeLabel(gc.getName())).append("\"} ")
+                                .append(timeMs).append('\n');
+                    }
+                }
+                sb.append('\n');
+            }
+            var bufferPools = java.lang.management.ManagementFactory.getPlatformMXBeans(
+                    java.lang.management.BufferPoolMXBean.class);
+            if (!bufferPools.isEmpty()) {
+                sb.append("# HELP jvm_buffer_pool_used_bytes Estimated memory used by JVM buffer pools\n");
+                sb.append("# TYPE jvm_buffer_pool_used_bytes gauge\n");
+                for (java.lang.management.BufferPoolMXBean pool : bufferPools) {
+                    sb.append("jvm_buffer_pool_used_bytes{pool=\"")
+                            .append(escapeLabel(pool.getName())).append("\"} ")
+                            .append(pool.getMemoryUsed()).append('\n');
+                }
+                sb.append("# HELP jvm_buffer_pool_capacity_bytes Total capacity of JVM buffer pools\n");
+                sb.append("# TYPE jvm_buffer_pool_capacity_bytes gauge\n");
+                for (java.lang.management.BufferPoolMXBean pool : bufferPools) {
+                    sb.append("jvm_buffer_pool_capacity_bytes{pool=\"")
+                            .append(escapeLabel(pool.getName())).append("\"} ")
+                            .append(pool.getTotalCapacity()).append('\n');
+                }
+                sb.append('\n');
+            }
         }
     }
 
@@ -484,7 +509,12 @@ public final class Metrics {
 
         private AtomicLong customCounter(String name) {
             AtomicLong existing = counters.get(name);
-            return existing != null ? existing : counters.computeIfAbsent(name, k -> new AtomicLong());
+            if (existing != null) {
+                return existing;
+            }
+            AtomicLong created = new AtomicLong();
+            AtomicLong raced = counters.putIfAbsent(name, created);
+            return raced != null ? raced : created;
         }
 
         private void addCounter(String name, long value) {
@@ -512,7 +542,14 @@ public final class Metrics {
                 return;
             }
             AtomicLong existing = gauges.get(name);
-            (existing != null ? existing : gauges.computeIfAbsent(name, k -> new AtomicLong())).set(value);
+            if (existing == null) {
+                AtomicLong created = new AtomicLong(value);
+                existing = gauges.putIfAbsent(name, created);
+                if (existing == null) {
+                    return;
+                }
+            }
+            existing.set(value);
         }
 
         private long getGauge(String name) {
@@ -531,7 +568,12 @@ public final class Metrics {
                 return traceHandlerDurationMs;
             }
             Histogram existing = histograms.get(name);
-            return existing != null ? existing : histograms.computeIfAbsent(name, k -> new Histogram(k, DEFAULT_BUCKETS));
+            if (existing != null) {
+                return existing;
+            }
+            Histogram created = new Histogram(name, DEFAULT_BUCKETS);
+            Histogram raced = histograms.putIfAbsent(name, created);
+            return raced != null ? raced : created;
         }
     }
 

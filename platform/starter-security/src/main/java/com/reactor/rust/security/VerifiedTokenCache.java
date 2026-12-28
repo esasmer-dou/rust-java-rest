@@ -1,8 +1,6 @@
 package com.reactor.rust.security;
 
-import java.security.DigestException;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
+import com.reactor.rust.bridge.NativeArtifactDigest;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
@@ -78,11 +76,7 @@ public final class VerifiedTokenCache implements JwtVerifier {
             return;
         }
         HashWorker[] state = new HashWorker[options.maxWorkers()];
-        try {
-            for (int i = 0; i < state.length; i++) state[i] = new HashWorker(verifier.maxTokenChars());
-        } catch (GeneralSecurityException error) {
-            throw new IllegalStateException("SHA-256 unavailable", error);
-        }
+        for (int i = 0; i < state.length; i++) state[i] = new HashWorker(verifier.maxTokenChars());
         workers = new JwtWorkPool<>(state);
     }
 
@@ -110,13 +104,11 @@ public final class VerifiedTokenCache implements JwtVerifier {
                         Math.min(token.length(), start + worker.input.length), worker.input);
                 worker.digest.update(worker.input, 0, length);
             }
-            worker.digest.digest(worker.hash, 0, worker.hash.length);
+            worker.digest.finishInto(worker.hash, 0);
             hi = word(worker.hash, 0);
             lo = word(worker.hash, 8);
             h2 = word(worker.hash, 16);
             h3 = word(worker.hash, 24);
-        } catch (DigestException error) {
-            throw new IllegalStateException("SHA-256 provider returned an invalid length", error);
         } finally {
             worker.digest.reset();
             Arrays.fill(worker.input, (byte) 0);
@@ -293,11 +285,10 @@ public final class VerifiedTokenCache implements JwtVerifier {
     }
 
     private static final class HashWorker {
-        final MessageDigest digest;
+        final NativeArtifactDigest.Stream digest = new NativeArtifactDigest.Stream();
         final byte[] input;
         final byte[] hash = new byte[32];
-        HashWorker(int maxTokenChars) throws GeneralSecurityException {
-            digest = MessageDigest.getInstance("SHA-256");
+        HashWorker(int maxTokenChars) {
             input = new byte[Math.min(AsymmetricJwtVerifier.ASCII_CHUNK_BYTES, maxTokenChars)];
         }
     }

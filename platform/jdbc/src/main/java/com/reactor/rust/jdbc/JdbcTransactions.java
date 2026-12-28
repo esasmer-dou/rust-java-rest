@@ -7,6 +7,7 @@ import java.util.Objects;
 
 /** Explicit local transactions; no ThreadLocal, proxy, implicit nesting or retries. */
 public final class JdbcTransactions {
+    private static final java.util.concurrent.Executor DIRECT_EXECUTOR = new DirectExecutor();
     private final DataSource dataSource;
     private final Runnable beforeBorrow;
     private final int defaultIsolation;
@@ -174,7 +175,7 @@ public final class JdbcTransactions {
             Throwable resetFailure = null;
             // Never set autoCommit=true after a failed rollback: that could commit partial work.
             if (rollbackFailed) {
-                try { connection.abort(Runnable::run); }
+                try { connection.abort(DIRECT_EXECUTOR); }
                 catch (Throwable abort) {
                     if (failure != null) failure.addSuppressed(abort);
                     else resetFailure = abort;
@@ -185,7 +186,7 @@ public final class JdbcTransactions {
                     if (appliedIsolation) connection.setTransactionIsolation(isolation);
                     if (appliedReadOnly) connection.setReadOnly(readOnly);
                 } catch (Throwable reset) {
-                    try { connection.abort(Runnable::run); }
+                    try { connection.abort(DIRECT_EXECUTOR); }
                     catch (Throwable abort) { reset.addSuppressed(abort); }
                     if (failure != null) failure.addSuppressed(reset);
                     else resetFailure = reset;
@@ -226,4 +227,11 @@ public final class JdbcTransactions {
         }
     }
     @FunctionalInterface public interface Work<T> { T run(JdbcSession session) throws Exception; }
+
+    private static final class DirectExecutor implements java.util.concurrent.Executor {
+        @Override
+        public void execute(Runnable command) {
+            command.run();
+        }
+    }
 }

@@ -228,7 +228,7 @@ public final class MethodMetadata {
                 addUnique(names, info.name);
             }
         }
-        return names.toArray(String[]::new);
+        return names.toArray(new String[0]);
     }
 
     private static String[] collectHeaderNames(ParamInfo[] infos) {
@@ -240,7 +240,7 @@ public final class MethodMetadata {
                 addUnique(names, "cookie");
             }
         }
-        return names.toArray(String[]::new);
+        return names.toArray(new String[0]);
     }
 
     private static void addUnique(ArrayList<String> names, String name) {
@@ -257,8 +257,13 @@ public final class MethodMetadata {
      * Thread-safe via ConcurrentHashMap.
      */
     public static MethodMetadata getOrCreate(Method method, Class<?> requestType, Class<?> responseType) {
-        return CACHE.computeIfAbsent(method,
-            m -> new MethodMetadata(m, requestType, responseType));
+        MethodMetadata existing = CACHE.get(method);
+        if (existing != null) {
+            return existing;
+        }
+        MethodMetadata created = new MethodMetadata(method, requestType, responseType);
+        MethodMetadata raced = CACHE.putIfAbsent(method, created);
+        return raced != null ? raced : created;
     }
 
     /**

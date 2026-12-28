@@ -1,5 +1,6 @@
 package com.reactor.rust.staticfiles;
 
+import com.reactor.rust.bridge.NativeArtifactDigest;
 import com.reactor.rust.di.BeanContainer;
 import com.reactor.rust.http.FileResponse;
 import com.reactor.rust.http.HttpStatus;
@@ -10,7 +11,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.security.MessageDigest;
 import java.util.*;
 
 /**
@@ -18,6 +18,10 @@ import java.util.*;
  * Supports ETags, cache control, and MIME type detection.
  */
 public class StaticFileHandler {
+
+    private static final String[] DAYS = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
+    private static final String[] MONTHS = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
     private StaticFileConfig config;
 
@@ -31,21 +35,12 @@ public class StaticFileHandler {
 
     private StaticFileConfig getConfig() {
         if (config == null) {
-            config = BeanContainer.getInstance().getBeansOfType(StaticFileConfig.class)
-                    .stream()
-                    .findFirst()
-                    .orElse(new StaticFileConfig());
+            List<StaticFileConfig> configs = BeanContainer.getInstance().getBeansOfType(StaticFileConfig.class);
+            config = configs.isEmpty() ? new StaticFileConfig() : configs.get(0);
         }
         return config;
     }
 
-    /**
-     * Serve a static file.
-     *
-     * @param requestPath The request path (e.g., /static/css/style.css)
-     * @param acceptEncoding Accept-Encoding header value
-     * @return ResponseEntity with file content or 404
-     */
     public ResponseEntity<?> serveFile(String requestPath, String acceptEncoding) {
         StaticFileConfig cfg = getConfig();
 
@@ -53,27 +48,22 @@ public class StaticFileHandler {
             return ResponseEntity.status(HttpStatus.NOT_FOUND, null);
         }
 
-        // Extract file path from URL
         String filePath = extractFilePath(requestPath, cfg.getUrlPattern());
         if (filePath == null || filePath.isEmpty()) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND, null);
         }
 
-        // Security: prevent path traversal
         if (filePath.contains("..") || filePath.contains("//")) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN, null);
         }
 
-        // Try to load file
         try {
             String contentType = StaticFileConfig.getMimeType(filePath);
             Map<String, String> headers = new HashMap<>();
             byte[] content;
 
-            // Try filesystem first, then classpath
             Path fsPath = Paths.get(cfg.getResourcePath(), filePath);
             if (Files.exists(fsPath) && Files.isRegularFile(fsPath)) {
-                // Add last modified for caching
                 long lastModified = Files.getLastModifiedTime(fsPath).toMillis();
                 headers.put("Last-Modified", formatHttpDate(lastModified));
 
@@ -93,7 +83,6 @@ public class StaticFileHandler {
 
                 return ResponseEntity.status(HttpStatus.OK, response);
             } else {
-                // Try classpath
                 String resourcePath = cfg.getResourcePath() + "/" + filePath;
                 try (InputStream is = getClass().getClassLoader().getResourceAsStream(resourcePath)) {
                     if (is == null) {
@@ -101,7 +90,6 @@ public class StaticFileHandler {
                     }
                     content = is.readAllBytes();
 
-                    // Generate ETag based on content hash
                     if (cfg.isEnableEtag()) {
                         String etag = generateETag(content, System.currentTimeMillis());
                         headers.put("ETag", "\"" + etag + "\"");
@@ -109,7 +97,6 @@ public class StaticFileHandler {
                 }
             }
 
-            // Classpath resources have no filesystem path; keep this path for small packaged assets.
             boolean useGzip = cfg.isEnableGzip() &&
                     StaticFileConfig.shouldGzip(contentType) &&
                     acceptEncoding != null &&
@@ -121,7 +108,6 @@ public class StaticFileHandler {
                 headers.put("Content-Encoding", "gzip");
             }
 
-            // Add cache headers
             if (cfg.getCacheMaxAge() > 0) {
                 headers.put("Cache-Control", "public, max-age=" + cfg.getCacheMaxAge());
             }
@@ -143,9 +129,6 @@ public class StaticFileHandler {
         }
     }
 
-    /**
-     * Check if request path matches static file pattern.
-     */
     public boolean isStaticFileRequest(String requestPath) {
         StaticFileConfig cfg = getConfig();
         if (!cfg.isEnabled()) {
@@ -160,20 +143,14 @@ public class StaticFileHandler {
         return requestPath != null && requestPath.startsWith(pattern);
     }
 
-    /**
-     * Extract file path from URL path.
-     */
     private String extractFilePath(String requestPath, String urlPattern) {
         if (requestPath == null || urlPattern == null) {
             return null;
         }
-
-        // Remove URL pattern prefix
         String pattern = urlPattern;
         if (!pattern.startsWith("/")) {
             pattern = "/" + pattern;
         }
-
         if (requestPath.startsWith(pattern)) {
             String filePath = requestPath.substring(pattern.length());
             if (filePath.startsWith("/")) {
@@ -181,51 +158,69 @@ public class StaticFileHandler {
             }
             return filePath;
         }
-
         return null;
     }
 
-    /**
-     * Generate ETag from content hash.
-     */
     private String generateETag(byte[] content, long lastModified) {
-        try {
-            MessageDigest md = MessageDigest.getInstance("MD5");
-            md.update(content);
-            md.update(Long.toString(lastModified).getBytes(StandardCharsets.UTF_8));
-            byte[] digest = md.digest();
-            return bytesToHex(digest).substring(0, 16);
-        } catch (Exception e) {
-            return Long.toHexString(lastModified);
-        }
+        NativeArtifactDigest.Stream digest = new NativeArtifactDigest.Stream();
+        digest.update(content, 0, content.length);
+        byte[] ts = Long.toString(lastModified).getBytes(StandardCharsets.UTF_8);
+        digest.update(ts, 0, ts.length);
+        return digest.finishHex().substring(0, 16);
     }
 
     private String generateFileETag(long size, long lastModified) {
         return Long.toHexString(size) + "-" + Long.toHexString(lastModified);
     }
 
-    /**
-     * Convert bytes to hex string.
-     */
-    private String bytesToHex(byte[] bytes) {
-        StringBuilder sb = new StringBuilder();
-        for (byte b : bytes) {
-            sb.append(String.format("%02x", b));
-        }
+    /** Formats epoch milliseconds as RFC 1123 GMT date without SimpleDateFormat or java.text. */
+    private static String formatHttpDate(long epochMillis) {
+        long epochSec = Math.floorDiv(epochMillis, 1000L);
+        long days = Math.floorDiv(epochSec, 86_400L);
+        int secsOfDay = (int) Math.floorMod(epochSec, 86_400L);
+        int hour = secsOfDay / 3600;
+        int min = (secsOfDay % 3600) / 60;
+        int sec = secsOfDay % 60;
+        int dow = (int) Math.floorMod(days, 7L); // 1970-01-01 was Thursday (index 0)
+
+        // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+        long z = days + 719_468L;
+        long era = (z >= 0 ? z : z - 146_096L) / 146_097L;
+        long doe = z - era * 146_097L;
+        long yoe = (doe - doe / 1460L + doe / 36_524L - doe / 146_096L) / 365L;
+        long year = yoe + era * 400L;
+        long doy = doe - (365L * yoe + yoe / 4L - yoe / 100L);
+        long mp = (5L * doy + 2L) / 153L;
+        int day = (int) (doy - (153L * mp + 2L) / 5L + 1L);
+        int month = (int) (mp + (mp < 10 ? 3 : -9));
+        if (month <= 2) year++;
+
+        StringBuilder sb = new StringBuilder(29);
+        sb.append(DAYS[dow]).append(", ");
+        append2(sb, day);
+        sb.append(' ').append(MONTHS[month - 1]).append(' ');
+        append4(sb, (int) year);
+        sb.append(' ');
+        append2(sb, hour);
+        sb.append(':');
+        append2(sb, min);
+        sb.append(':');
+        append2(sb, sec);
+        sb.append(" GMT");
         return sb.toString();
     }
 
-    /**
-     * Format date for HTTP headers.
-     */
-    private String formatHttpDate(long timestamp) {
-        return new java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss z", java.util.Locale.US)
-                .format(new java.util.Date(timestamp));
+    private static void append2(StringBuilder sb, int v) {
+        sb.append((char) ('0' + (v / 10) % 10)).append((char) ('0' + v % 10));
     }
 
-    /**
-     * Gzip compress bytes.
-     */
+    private static void append4(StringBuilder sb, int v) {
+        sb.append((char) ('0' + (v / 1000) % 10))
+                .append((char) ('0' + (v / 100) % 10))
+                .append((char) ('0' + (v / 10) % 10))
+                .append((char) ('0' + v % 10));
+    }
+
     private byte[] gzip(byte[] data) throws IOException {
         java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
         try (java.util.zip.GZIPOutputStream gzip = new java.util.zip.GZIPOutputStream(baos)) {
@@ -234,8 +229,5 @@ public class StaticFileHandler {
         return baos.toByteArray();
     }
 
-    /**
-     * Static file response record.
-     */
     public record StaticFileResponse(byte[] content, String contentType) {}
 }

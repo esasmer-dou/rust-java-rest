@@ -47,7 +47,8 @@ final class ValidationCodeEmitter {
                 if (!packageName.isEmpty()) {
                     writer.write("package " + packageName + ";\n\n");
                 }
-                writer.write("public final class " + simpleName + " {\n");
+                writer.write("public final class " + simpleName + " implements com.reactor.rust.validation.GeneratedValidator {\n");
+                writer.write("    private static final " + simpleName + " INSTANCE = new " + simpleName + "();\n\n");
                 writer.write("    private " + simpleName + "() {}\n\n");
                 int patternIndex = 0;
                 for (String expression : patterns.values()) {
@@ -58,11 +59,12 @@ final class ValidationCodeEmitter {
                 if (!patterns.isEmpty()) writer.write("\n");
                 writer.write("    public static void register() {\n");
                 writer.write("        com.reactor.rust.validation.GeneratedValidators.register("
-                        + type.getQualifiedName() + ".class, " + simpleName + "::validate, ");
+                        + type.getQualifiedName() + ".class, INSTANCE, ");
                 writeDefaultValues(writer, type);
                 writer.write(");\n");
                 writer.write("    }\n\n");
-                writer.write("    private static com.reactor.rust.validation.ValidationResult validate(Object raw) {\n");
+                writer.write("    @Override\n");
+                writer.write("    public com.reactor.rust.validation.ValidationResult validate(Object raw) {\n");
                 writer.write("        " + type.getQualifiedName() + " value = ("
                         + type.getQualifiedName() + ") raw;\n");
                 writer.write("        java.util.ArrayList<com.reactor.rust.validation.ConstraintViolation> violations = null;\n");

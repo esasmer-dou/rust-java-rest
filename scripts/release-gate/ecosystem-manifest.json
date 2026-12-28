@@ -3,11 +3,11 @@
   "owner": "esasmer-dou",
   "groupId": "com.reactor",
   "versions": {
-    "rest": "4.20.0",
-    "cache": "0.17.0",
-    "dubbo": "0.17.0",
-    "dubboSpringBoot": "0.16.0",
-    "glowroot": "0.11.0"
+    "rest": "4.21.0",
+    "cache": "0.18.0",
+    "dubbo": "0.18.0",
+    "dubboSpringBoot": "0.17.0",
+    "glowroot": "0.12.0"
   },
   "releases": [
     { "repo": "esasmer-dou/rust-spring", "versionKey": "rest", "minAssets": 3 },

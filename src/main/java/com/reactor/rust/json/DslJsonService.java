@@ -29,48 +29,66 @@ public final class DslJsonService {
             true
     );
 
-    // Initialize DSL-JSON with ServiceLoader to discover generated Configuration classes
-    private static final DslJson<Object> DSL_JSON;
-    private static final boolean SERVICE_LOADER_FALLBACK_ACTIVE;
-    private static final String SERVICE_LOADER_FAILURE_MESSAGE;
     private static int serviceLoaderSkippedConfigurations;
 
-    static {
-        InitResult result = initializeDslJson();
-        DSL_JSON = result.json();
-        SERVICE_LOADER_FALLBACK_ACTIVE = result.fallbackActive();
-        SERVICE_LOADER_FAILURE_MESSAGE = result.failureMessage();
+    static DslJson<Object> engine() {
+        return Engine.DSL_JSON;
     }
 
-    private static InitResult initializeDslJson() {
-        try {
-            // Use explicit ClassLoader to avoid null pointer in DSL-JSON's internal ServiceLoader
-            ClassLoader classLoader = DslJsonService.class.getClassLoader();
-            if (classLoader == null) {
-                classLoader = ClassLoader.getSystemClassLoader();
-            }
+    /** Lazy DSL-JSON engine holder so RawResponse/error/direct-writer-flag paths never boot DslJson or java.sql. */
+    private static final class Engine {
+        static final DslJson<Object> DSL_JSON;
+        static final boolean SERVICE_LOADER_FALLBACK_ACTIVE;
+        static final String SERVICE_LOADER_FAILURE_MESSAGE;
 
-            DslJson<Object> json = new DslJson<>(
-                    new DslJson.Settings<>().includeServiceLoader(classLoader));
-            return new InitResult(json, false, "");
+        static {
+            InitResult result = initializeDslJson();
+            DSL_JSON = result.json;
+            SERVICE_LOADER_FALLBACK_ACTIVE = result.fallbackActive;
+            SERVICE_LOADER_FAILURE_MESSAGE = result.failureMessage;
+        }
 
-        } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
-            if (FAIL_ON_SERVICE_LOADER_ERROR) {
-                throw new ExceptionInInitializerError(e);
+        static final ClassValue<JsonWriter.WriteObject<Object>> WRITER_BY_CLASS = new ClassValue<>() {
+            @Override
+            @SuppressWarnings("unchecked")
+            protected JsonWriter.WriteObject<Object> computeValue(Class<?> type) {
+                return (JsonWriter.WriteObject<Object>) DSL_JSON.tryFindWriter(type);
             }
-            // Fallback to basic instance without ServiceLoader
+        };
+
+        static final ClassValue<JsonReader.ReadObject<?>> READER_BY_CLASS = new ClassValue<>() {
+            @Override
+            protected JsonReader.ReadObject<?> computeValue(Class<?> type) {
+                return DSL_JSON.tryFindReader(type);
+            }
+        };
+
+        private static InitResult initializeDslJson() {
             try {
-                return new InitResult(
-                        new DslJson<>(new DslJson.Settings()),
-                        true,
-                        e.getClass().getName() + ": " + String.valueOf(e.getMessage())
-                );
-            } catch (LinkageError | RuntimeException e2) {
-                return new InitResult(
-                        new DslJson<>(),
-                        true,
-                        failureMessage(e, e2)
-                );
+                ClassLoader classLoader = DslJsonService.class.getClassLoader();
+                if (classLoader == null) {
+                    classLoader = ClassLoader.getSystemClassLoader();
+                }
+                DslJson<Object> json = new DslJson<>(
+                        new DslJson.Settings<>().includeServiceLoader(classLoader));
+                return new InitResult(json, false, "");
+            } catch (ServiceConfigurationError | LinkageError | RuntimeException e) {
+                if (FAIL_ON_SERVICE_LOADER_ERROR) {
+                    throw new ExceptionInInitializerError(e);
+                }
+                try {
+                    return new InitResult(
+                            new DslJson<>(new DslJson.Settings()),
+                            true,
+                            e.getClass().getName() + ": " + String.valueOf(e.getMessage())
+                    );
+                } catch (LinkageError | RuntimeException e2) {
+                    return new InitResult(
+                            new DslJson<>(),
+                            true,
+                            failureMessage(e, e2)
+                    );
+                }
             }
         }
     }
@@ -88,24 +106,15 @@ public final class DslJsonService {
             true
     );
 
-    // O(1) ClassLoader-safe caches bypassing DslJson's ConcurrentHashMap per call.
-    private static final ClassValue<JsonWriter.WriteObject<Object>> WRITER_BY_CLASS = new ClassValue<>() {
+    // Single lazy ThreadLocal holder: read-only threads never allocate a JsonReader and vice versa.
+    private static final ThreadLocal<ThreadJsonState> THREAD_STATE = new ThreadLocal<>() {
         @Override
-        @SuppressWarnings("unchecked")
-        protected JsonWriter.WriteObject<Object> computeValue(Class<?> type) {
-            return (JsonWriter.WriteObject<Object>) DSL_JSON.tryFindWriter(type);
-        }
-    };
-    private static final ClassValue<JsonReader.ReadObject<?>> READER_BY_CLASS = new ClassValue<>() {
-        @Override
-        protected JsonReader.ReadObject<?> computeValue(Class<?> type) {
-            return DSL_JSON.tryFindReader(type);
+        protected ThreadJsonState initialValue() {
+            return new ThreadJsonState();
         }
     };
 
-    // Single lazy ThreadLocal holder: read-only threads never allocate a JsonReader and vice versa.
-    private static final ThreadLocal<ThreadJsonState> THREAD_STATE =
-            ThreadLocal.withInitial(ThreadJsonState::new);
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     // Pre-allocated empty & null bytes
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -126,7 +135,7 @@ public final class DslJsonService {
     }
 
     public static boolean serviceLoaderFallbackActive() {
-        return SERVICE_LOADER_FALLBACK_ACTIVE || serviceLoaderSkippedConfigurations > 0;
+        return Engine.SERVICE_LOADER_FALLBACK_ACTIVE || serviceLoaderSkippedConfigurations > 0;
     }
 
     public static int serviceLoaderSkippedConfigurations() {
@@ -136,12 +145,12 @@ public final class DslJsonService {
     /** Resolves a cached DSL-JSON reader once at route startup for pre-bound @RequestBody slots. */
     @SuppressWarnings("unchecked")
     public static <T> JsonReader.ReadObject<T> findReader(Class<T> clazz) {
-        return clazz == null ? null : (JsonReader.ReadObject<T>) READER_BY_CLASS.get(clazz);
+        return clazz == null ? null : (JsonReader.ReadObject<T>) Engine.READER_BY_CLASS.get(clazz);
     }
 
     /** Resolves a cached DSL-JSON writer once at route startup for pre-bound response descriptors. */
     public static JsonWriter.WriteObject<Object> findWriter(Class<?> clazz) {
-        return clazz == null ? null : WRITER_BY_CLASS.get(clazz);
+        return clazz == null ? null : Engine.WRITER_BY_CLASS.get(clazz);
     }
 
     /** Resolves an exact generated writer once for startup-compiled response plans. */
@@ -154,25 +163,25 @@ public final class DslJsonService {
     }
 
     public static String serviceLoaderFailureMessage() {
-        return SERVICE_LOADER_FAILURE_MESSAGE;
+        return Engine.SERVICE_LOADER_FAILURE_MESSAGE;
     }
 
     private static JsonWriter newWriter() {
-        return DSL_JSON.newWriter(WRITER_INITIAL_BYTES);
+        return Engine.DSL_JSON.newWriter(WRITER_INITIAL_BYTES);
     }
 
     private static void serializeWithCachedWriter(JsonWriter writer, Object obj) throws IOException {
-        JsonWriter.WriteObject<Object> writeObject = WRITER_BY_CLASS.get(obj.getClass());
+        JsonWriter.WriteObject<Object> writeObject = Engine.WRITER_BY_CLASS.get(obj.getClass());
         if (writeObject != null) {
             writeObject.write(writer, obj);
         } else {
-            DSL_JSON.serialize(writer, obj);
+            Engine.DSL_JSON.serialize(writer, obj);
         }
     }
 
     @SuppressWarnings("unchecked")
     private static <T> JsonReader.ReadObject<T> cachedReader(Class<T> clazz) {
-        return clazz == null ? null : (JsonReader.ReadObject<T>) READER_BY_CLASS.get(clazz);
+        return clazz == null ? null : (JsonReader.ReadObject<T>) Engine.READER_BY_CLASS.get(clazz);
     }
 
     /**
@@ -287,7 +296,7 @@ public final class DslJsonService {
                     reader.process(EMPTY_BYTES, 0);
                 }
             }
-            return DSL_JSON.deserialize(clazz, bytes, length);
+            return Engine.DSL_JSON.deserialize(clazz, bytes, length);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
         } catch (IOException e) {
@@ -323,7 +332,7 @@ public final class DslJsonService {
                     reader.process(EMPTY_BYTES, 0);
                 }
             }
-            return DSL_JSON.deserializeList(elementType, bytes, bytes.length);
+            return Engine.DSL_JSON.deserializeList(elementType, bytes, bytes.length);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + elementType.getName(), e);
         } catch (IOException e) {
@@ -481,7 +490,7 @@ public final class DslJsonService {
         ByteBufferInputStream input = null;
         try {
             input = new ByteBufferInputStream(buffer, offset, safeLen);
-            return DSL_JSON.deserialize(clazz, input);
+            return Engine.DSL_JSON.deserialize(clazz, input);
         } catch (ConfigurationException e) {
             throw new IllegalStateException("No JSON reader registered for " + clazz.getName(), e);
         } catch (IOException e) {
@@ -585,7 +594,7 @@ public final class DslJsonService {
         private JsonReader<Object> byteArrayReader() {
             JsonReader<Object> current = byteArrayReader;
             if (current == null) {
-                current = DSL_JSON.newReader(EMPTY_BYTES, 0);
+                current = Engine.DSL_JSON.newReader(EMPTY_BYTES, 0);
                 byteArrayReader = current;
             }
             return current;
@@ -692,17 +701,22 @@ public final class DslJsonService {
                 case '\n' -> "\\n";
                 case '\r' -> "\\r";
                 case '\t' -> "\\t";
-                default -> current < 0x20
-                        ? String.format("\\u%04x", (int) current)
-                        : null;
+                default -> null;
             };
-            if (replacement == null) {
+            if (replacement == null && current >= 0x20) {
                 continue;
             }
             if (escaped == null) {
                 escaped = new StringBuilder(s.length() + 16);
             }
-            escaped.append(s, copyFrom, i).append(replacement);
+            escaped.append(s, copyFrom, i);
+            if (replacement != null) {
+                escaped.append(replacement);
+            } else {
+                escaped.append("\\u00")
+                        .append(HEX[(current >>> 4) & 0xf])
+                        .append(HEX[current & 0xf]);
+            }
             copyFrom = i + 1;
         }
         return escaped == null ? s : escaped.append(s, copyFrom, s.length()).toString();
@@ -752,9 +766,15 @@ public final class DslJsonService {
         }
     }
 
-    private record InitResult(
-            DslJson<Object> json,
-            boolean fallbackActive,
-            String failureMessage
-    ) {}
+    private static final class InitResult {
+        final DslJson<Object> json;
+        final boolean fallbackActive;
+        final String failureMessage;
+
+        private InitResult(DslJson<Object> json, boolean fallbackActive, String failureMessage) {
+            this.json = json;
+            this.fallbackActive = fallbackActive;
+            this.failureMessage = failureMessage;
+        }
+    }
 }

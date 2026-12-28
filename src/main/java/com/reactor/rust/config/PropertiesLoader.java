@@ -112,9 +112,15 @@ public final class PropertiesLoader {
         if (raw == null || raw.isBlank()) raw = System.getenv("SPRING_PROFILES_ACTIVE");
         if (raw == null || raw.isBlank()) return Set.of();
         Set<String> set = new HashSet<>();
-        for (String token : raw.split(",")) {
-            String t = token.trim();
+        int start = 0;
+        int len = raw.length();
+        while (start <= len) {
+            int comma = raw.indexOf(',', start);
+            int end = comma < 0 ? len : comma;
+            String t = raw.substring(start, end).trim();
             if (!t.isEmpty()) set.add(t);
+            if (comma < 0) break;
+            start = comma + 1;
         }
         return set;
     }
@@ -340,17 +346,34 @@ public final class PropertiesLoader {
     /** On-demand and allowlisted: custom keys remain redacted unless explicitly marked public. */
     public static java.util.List<EffectiveProperty> effective(java.util.Set<String> keys,
                                                              java.util.Set<String> publicKeys) {
-        return keys.stream().sorted().map(key -> {
+        java.util.ArrayList<String> sortedKeys = new java.util.ArrayList<>(keys);
+        java.util.Collections.sort(sortedKeys);
+        java.util.ArrayList<EffectiveProperty> result = new java.util.ArrayList<>(sortedKeys.size());
+        for (int i = 0; i < sortedKeys.size(); i++) {
+            String key = sortedKeys.get(i);
             String value = get(key);
             String source = System.getProperty(key) != null ? "system-property"
                     : System.getenv(toEnvKey(key)) != null ? "environment"
                     : explicitPropertyKeys.contains(key) ? "application-config"
                     : profilePropertyKeys.contains(key) ? "runtime-profile" : "default";
             String lower = key.toLowerCase(Locale.ROOT);
-            boolean secret = !publicKeys.contains(key) || lower.matches(".*(password|passwd|secret|token|credential|authorization|private[-.]?key).*"
-                    ) || value != null && (value.contains("://") || value.contains("\n") || value.contains("\r"));
-            return new EffectiveProperty(key, value == null ? "<unset>" : secret ? "<redacted>" : value, source);
-        }).toList();
+            boolean secret = !publicKeys.contains(key) || isSecretKeyName(lower)
+                    || value != null && (value.contains("://") || value.contains("\n") || value.contains("\r"));
+            result.add(new EffectiveProperty(key, value == null ? "<unset>" : secret ? "<redacted>" : value, source));
+        }
+        return java.util.Collections.unmodifiableList(result);
+    }
+
+    private static boolean isSecretKeyName(String lower) {
+        return lower.contains("password")
+                || lower.contains("passwd")
+                || lower.contains("secret")
+                || lower.contains("token")
+                || lower.contains("credential")
+                || lower.contains("authorization")
+                || lower.contains("privatekey")
+                || lower.contains("private-key")
+                || lower.contains("private.key");
     }
 
     public record EffectiveProperty(String key, String value, String source) {}
@@ -508,8 +531,15 @@ public final class PropertiesLoader {
         if (configured == null || configured.isBlank()) {
             return;
         }
-        for (String rawPath : configured.split("[,;]")) {
-            String trimmed = rawPath.trim();
+        int start = 0;
+        int len = configured.length();
+        while (start <= len) {
+            int end = start;
+            while (end < len && configured.charAt(end) != ',' && configured.charAt(end) != ';') {
+                end++;
+            }
+            String trimmed = configured.substring(start, end).trim();
+            start = end + 1;
             if (trimmed.isEmpty()) {
                 continue;
             }

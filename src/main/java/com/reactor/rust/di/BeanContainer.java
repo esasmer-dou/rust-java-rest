@@ -653,7 +653,13 @@ public final class BeanContainer {
                             beansByType.putIfAbsent(exposedType, instance);
                         }
                     }
-                    lazySuppliers.entrySet().removeIf(entry -> entry.getValue() == definition);
+                    java.util.Iterator<java.util.Map.Entry<Class<?>, LazyBean<?>>> it =
+                            lazySuppliers.entrySet().iterator();
+                    while (it.hasNext()) {
+                        if (it.next().getValue() == definition) {
+                            it.remove();
+                        }
+                    }
                     lazySuppliersByName.remove(definition.name, definition);
                 }
             }

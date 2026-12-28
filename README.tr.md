@@ -2,7 +2,7 @@
 
 [English](README.md) | [Türkçe](README.tr.md)
 
-[![Sürüm](https://img.shields.io/badge/release-4.20.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.20.0)
+[![Sürüm](https://img.shields.io/badge/release-4.21.0-blue.svg)](https://github.com/esasmer-dou/rust-java-rest/releases/tag/v4.21.0)
 [![Java](https://img.shields.io/badge/Java-21-orange.svg)](https://adoptium.net/)
 [![Native Motor](https://img.shields.io/badge/engine-Rust%20Hyper%20%2B%20JNI-green.svg)](https://github.com/esasmer-dou/rust-spring)
 [![Lisans: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -52,7 +52,7 @@ Handler, servis ve iş mantığınızı alışkın olduğunuz sade Java koduyla 
   <parent>
     <groupId>com.reactor</groupId>
     <artifactId>rust-java-platform-parent</artifactId>
-    <version>4.20.0</version>
+    <version>4.21.0</version>
   </parent>
 
   <groupId>com.example</groupId>
@@ -250,26 +250,26 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 
 ---
 
-## Ekosistem ve Starter Modülleri (`4.20.0`)
+## Ekosistem ve Starter Modülleri (`4.21.0`)
 
 | Starter / Kütüphane | Sürüm | Görevi |
 | --- | --- | --- |
-| `rust-java-starter-rest` | `4.20.0` | Çekirdek HTTP sunucusu, TLS 1.2/1.3 & mTLS, SSE akışı, YAML config, routing, JSON, DI |
-| `rust-java-starter-security` | `4.20.0` | Native HS256 JWT, JCA RS256/ES256/Ed25519 ve dinamik JWKS rotasyonu |
-| `rust-java-starter-http-client` | `4.20.0` | Sınırlı native outbound HTTP/1.1 istemcisi, circuit breaker ve OAuth2 M2M token |
-| `rust-java-starter-kafka` | `4.20.0` | İzole saf Rust Kafka producer/consumer motoru (`librust_kafka`) |
-| `rust-java-starter-amqp` | `4.20.0` | İzole saf Rust AMQP 0-9-1 RabbitMQ istemci motoru (`librust_amqp`) |
-| `rust-java-starter-jobs` | `4.20.0` | İzole saf Rust kalıcı WAL/Cron/DLQ arka plan iş motoru (`librust_jobs`) |
-| `rust-java-starter-otlp` | `4.20.0` | İzole saf Rust OTLP/HTTP trace ve metrik exporter'ı (`librust_otlp`) |
-| `rust-java-jdbc` / `jdbc-codegen` | `4.20.0` | Explicit JDBC + derleme zamanı `@JdbcRepository` ve `@Transactional` |
-| `rust-java-starter-websocket` | `4.20.0` | Sınırlı WebSocket aktarımı ve binary forwarding |
-| `rust-java-starter-openapi` | `4.20.0` | Derleme zamanı OpenAPI üretimi |
-| `rust-java-starter-tracing` | `4.20.0` | W3C trace yayılımı |
-| `rust-java-starter-scheduler` | `4.20.0` | `@Scheduled(cron)` ve saat dilimi destekli sınırlı zamanlayıcı |
-| `rust-java-starter-cache-reader` / `writer` | `4.20.0` (`cache 0.17.0`) | Native Redis CQRS okuyucu/yazıcı ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
-| `rust-java-starter-dubbo` | `4.20.0` (`dubbo 0.17.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
-| `java-rust-dubbo-spring-boot-starter` | `0.16.0` | Spring Boot 3 için reflection-free Dubbo ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
-| `java-rust-glowroot-spring-boot-starter` | `0.11.0` | Düşük RSS'li Glowroot telemetri ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
+| `rust-java-starter-rest` | `4.21.0` | Çekirdek HTTP sunucusu, TLS 1.2/1.3 & mTLS, SSE akışı, YAML config, routing, JSON, DI |
+| `rust-java-starter-security` | `4.21.0` | Native HS256 JWT, JCA RS256/ES256/Ed25519 ve dinamik JWKS rotasyonu |
+| `rust-java-starter-http-client` | `4.21.0` | Sınırlı native outbound HTTP/1.1 istemcisi, circuit breaker ve OAuth2 M2M token |
+| `rust-java-starter-kafka` | `4.21.0` | İzole saf Rust Kafka producer/consumer motoru (`librust_kafka`) |
+| `rust-java-starter-amqp` | `4.21.0` | İzole saf Rust AMQP 0-9-1 RabbitMQ istemci motoru (`librust_amqp`) |
+| `rust-java-starter-jobs` | `4.21.0` | İzole saf Rust kalıcı WAL/Cron/DLQ arka plan iş motoru (`librust_jobs`) |
+| `rust-java-starter-otlp` | `4.21.0` | İzole saf Rust OTLP/HTTP trace ve metrik exporter'ı (`librust_otlp`) |
+| `rust-java-jdbc` / `jdbc-codegen` | `4.21.0` | Explicit JDBC + derleme zamanı `@JdbcRepository` ve `@Transactional` |
+| `rust-java-starter-websocket` | `4.21.0` | Sınırlı WebSocket aktarımı ve binary forwarding |
+| `rust-java-starter-openapi` | `4.21.0` | Derleme zamanı OpenAPI üretimi |
+| `rust-java-starter-tracing` | `4.21.0` | W3C trace yayılımı |
+| `rust-java-starter-scheduler` | `4.21.0` | `@Scheduled(cron)` ve saat dilimi destekli sınırlı zamanlayıcı |
+| `rust-java-starter-cache-reader` / `writer` | `4.21.0` (`cache 0.18.0`) | Native Redis CQRS okuyucu/yazıcı ([java-rust-cache](https://github.com/esasmer-dou/java-rust-cache)) |
+| `rust-java-starter-dubbo` | `4.21.0` (`dubbo 0.18.0`) | Native Dubbo consumer ([java-rust-dubbo](https://github.com/esasmer-dou/java-rust-dubbo)) |
+| `java-rust-dubbo-spring-boot-starter` | `0.17.0` | Spring Boot 3 için reflection-free Dubbo ([repo](https://github.com/esasmer-dou/java-rust-dubbo-spring-boot)) |
+| `java-rust-glowroot-spring-boot-starter` | `0.12.0` | Düşük RSS'li Glowroot telemetri ([repo](https://github.com/esasmer-dou/java-rust-glowroot-agent)) |
 
 ---
 
@@ -284,5 +284,5 @@ reactor.optimizer.fail-on-heavy-json-object-graph=true
 - [Platform ve Starter Rehberi](platform/README.tr.md) · [Yapılandırma Referansı](docs/configuration.tr.md) · [Operasyon Rehberi](docs/operations.tr.md)
 - [Gözlemlenebilirlik Paketi (Grafana, Alarmlar ve SRE Runbook)](ops/observability/RUNBOOK.tr.md) · [Stabilizasyon Politikası ve Pilot Rehberi](SUPPORT.tr.md)
 - [Native Edge Cache ve Rate Limit](NATIVE_EDGE.tr.md) · [Native JWT Güvenliği](NATIVE_JWT.tr.md) · [Sorun Giderme](docs/troubleshooting.tr.md)
-- [Sürüm Notları (v4.20.0)](docs/release-notes/v4.20.0.md) · [Spring Geçiş Araçları](ops/migration-skills/README.md) · [Değişiklik Kaydı](CHANGELOG.md)
+- [Sürüm Notları (v4.21.0)](docs/release-notes/v4.21.0.md) · [Spring Geçiş Araçları](ops/migration-skills/README.md) · [Değişiklik Kaydı](CHANGELOG.md)
 - **Çalışır Örnek Projeler:** [Cache Reader](https://github.com/esasmer-dou/rest-sample-cache-reader) · [Cache Writer](https://github.com/esasmer-dou/rest-sample-cache-writer) · [Dubbo Consumer](https://github.com/esasmer-dou/rest-sample-dubbo-consumer) · [Dubbo Provider](https://github.com/esasmer-dou/rest-sample-dubbo-provider)

@@ -87,8 +87,13 @@ public final class NativeEdgeJwt {
         }
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = NativeEdgeJwt.class.getClassLoader();
-        boolean guardPresent = ServiceLoader.load(RequestGuardFactory.class, loader).stream().anyMatch(
-                provider -> provider.type().getName().equals("com.reactor.rust.security.SecurityRequestGuardFactory"));
+        boolean guardPresent = false;
+        for (RequestGuardFactory factory : ServiceLoader.load(RequestGuardFactory.class, loader)) {
+            if ("com.reactor.rust.security.SecurityRequestGuardFactory".equals(factory.getClass().getName())) {
+                guardPresent = true;
+                break;
+            }
+        }
         if (!guardPresent) throw new IllegalStateException("Edge JWT requires SecurityRequestGuardFactory in META-INF/services; Java authorization must not be omitted");
         NativeLibraryLoader.load();
         try {

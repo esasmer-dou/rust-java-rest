@@ -67,9 +67,7 @@ class ScopedDtoInputStreamTest {
     @Test
     @SuppressWarnings("unchecked")
     void streamArrayFallbackPreservesRegisteredElementReadersAndReset() throws Exception {
-        var jsonField = DslJsonService.class.getDeclaredField("DSL_JSON");
-        jsonField.setAccessible(true);
-        var json = (DslJson<Object>) jsonField.get(null);
+        var json = DslJsonService.engine();
         var original = json.tryFindReader(CapturedDto.class);
         json.registerReader(CapturedDto.class,
                 reader -> new CapturedDto(StringConverter.READER.read(reader)));
@@ -396,9 +394,7 @@ class ScopedDtoInputStreamTest {
 
     @SuppressWarnings("unchecked")
     private static void checkRetainingReader(boolean fail, boolean limited) throws Exception {
-        var jsonField = DslJsonService.class.getDeclaredField("DSL_JSON");
-        jsonField.setAccessible(true);
-        var json = (DslJson<Object>) jsonField.get(null);
+        var json = DslJsonService.engine();
         var readerStream = JsonReader.class.getDeclaredField("stream");
         readerStream.setAccessible(true);
         var capturedReader = new AtomicReference<JsonReader<?>>();

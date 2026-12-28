@@ -31,7 +31,7 @@ public interface ApplicationDescriptor {
             if (component.equals(basePackage) || component.startsWith(prefix)) return true;
         }
         for (String route : routes()) {
-            String[] columns = route.split("\\s+", 3);
+            String[] columns = StartupIndex.splitWhitespace3(route);
             if (columns.length < 3) continue;
             String owner = columns[2];
             int methodSeparator = owner.indexOf('#');

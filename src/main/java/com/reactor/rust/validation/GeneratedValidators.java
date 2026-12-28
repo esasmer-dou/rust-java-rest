@@ -7,7 +7,12 @@ import java.util.concurrent.ConcurrentHashMap;
 /** Registry populated by the generated application descriptor during startup. */
 public final class GeneratedValidators {
 
-    private static final GeneratedValidator NO_OP = value -> ValidationResult.success();
+    private static final GeneratedValidator NO_OP = new GeneratedValidator() {
+        @Override
+        public ValidationResult validate(Object value) {
+            return ValidationResult.success();
+        }
+    };
     private static final Entry NO_OP_ENTRY = new Entry(NO_OP, Map.of());
     private static final Entry MISSING = new Entry(null, Map.of());
     private static final ConcurrentHashMap<Class<?>, Entry> REGISTERED = new ConcurrentHashMap<>();
@@ -58,5 +63,16 @@ public final class GeneratedValidators {
         return CACHE.get(type).defaultValues().get(fieldName);
     }
 
-    private record Entry(GeneratedValidator validator, Map<String, String> defaultValues) {}
+    private static final class Entry {
+        private final GeneratedValidator validator;
+        private final Map<String, String> defaultValues;
+
+        private Entry(GeneratedValidator validator, Map<String, String> defaultValues) {
+            this.validator = validator;
+            this.defaultValues = defaultValues;
+        }
+
+        GeneratedValidator validator() { return validator; }
+        Map<String, String> defaultValues() { return defaultValues; }
+    }
 }

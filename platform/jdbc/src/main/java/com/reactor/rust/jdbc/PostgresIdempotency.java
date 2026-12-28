@@ -1,6 +1,7 @@
 package com.reactor.rust.jdbc;
 
-import java.security.MessageDigest;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.util.Objects;
 
 /** Durable local-DB command deduplication. Install the schema through a migration. */
@@ -36,42 +37,101 @@ public final class PostgresIdempotency {
         if (digest == null || digest.length != 32) throw new IllegalArgumentException("SHA-256 digest required");
         Objects.requireNonNull(command);
         byte[] stableDigest = digest.clone();
-        return transactions.execute(options, session -> {
-            int claimed = session.update("INSERT INTO reactor_command_result(scope,request_key,digest,expires_at) "
-                    + "VALUES(?,?,?,clock_timestamp() + (? * interval '1 millisecond')) "
-                    + "ON CONFLICT (scope, request_key) DO UPDATE SET digest=EXCLUDED.digest, result=NULL, "
-                    + "expires_at=EXCLUDED.expires_at WHERE reactor_command_result.expires_at <= clock_timestamp()",
-                    s -> { s.setString(1, scope); s.setString(2, key); s.setBytes(3, stableDigest); s.setLong(4, retentionMillis); });
-            if (claimed == 0) {
-                Stored stored = session.queryOne("SELECT digest,result FROM reactor_command_result WHERE scope=? AND request_key=? FOR UPDATE",
-                        s -> { s.setString(1, scope); s.setString(2, key); },
-                        r -> new Stored(r.getBytes(1), r.getBytes(2)), null);
-                if (stored == null || stored.result == null)
-                    throw new IllegalStateException("Command result is unavailable; retry using the same key");
-                if (!MessageDigest.isEqual(stored.digest, stableDigest)) throw new KeyConflictException();
-                return stored.result;
+        JdbcTransactions.ManagedTx tx = transactions.openManaged(options);
+        try {
+            JdbcSession session = tx.session();
+            int claimed;
+            try (PreparedStatement stmt = session.openStatement(
+                    "INSERT INTO reactor_command_result(scope,request_key,digest,expires_at) "
+                            + "VALUES(?,?,?,clock_timestamp() + (? * interval '1 millisecond')) "
+                            + "ON CONFLICT (scope, request_key) DO UPDATE SET digest=EXCLUDED.digest, result=NULL, "
+                            + "expires_at=EXCLUDED.expires_at WHERE reactor_command_result.expires_at <= clock_timestamp()")) {
+                stmt.setString(1, scope);
+                stmt.setString(2, key);
+                stmt.setBytes(3, stableDigest);
+                stmt.setLong(4, retentionMillis);
+                claimed = stmt.executeUpdate();
             }
-            byte[] result = Objects.requireNonNull(command.execute(session), "command result");
-            if (result.length > maxResultBytes) throw new IllegalArgumentException("Command result exceeds maxResultBytes");
-            session.update("UPDATE reactor_command_result SET result=?, expires_at=clock_timestamp() + (? * interval '1 millisecond') WHERE scope=? AND request_key=?",
-                    s -> { s.setBytes(1, result); s.setLong(2, retentionMillis); s.setString(3, scope); s.setString(4, key); });
+            byte[] result;
+            if (claimed == 0) {
+                byte[] storedDigest = null;
+                byte[] storedResult = null;
+                try (PreparedStatement stmt = session.openStatement(
+                        "SELECT digest,result FROM reactor_command_result WHERE scope=? AND request_key=? FOR UPDATE")) {
+                    stmt.setMaxRows(1);
+                    stmt.setString(1, scope);
+                    stmt.setString(2, key);
+                    try (ResultSet rows = stmt.executeQuery()) {
+                        if (rows.next()) {
+                            storedDigest = rows.getBytes(1);
+                            storedResult = rows.getBytes(2);
+                        }
+                    }
+                }
+                if (storedResult == null) {
+                    throw new IllegalStateException("Command result is unavailable; retry using the same key");
+                }
+                if (!constantTimeEquals(storedDigest, stableDigest)) throw new KeyConflictException();
+                result = storedResult;
+            } else {
+                result = Objects.requireNonNull(command.execute(session), "command result");
+                if (result.length > maxResultBytes) throw new IllegalArgumentException("Command result exceeds maxResultBytes");
+                try (PreparedStatement stmt = session.openStatement(
+                        "UPDATE reactor_command_result SET result=?, expires_at=clock_timestamp() + (? * interval '1 millisecond') WHERE scope=? AND request_key=?")) {
+                    stmt.setBytes(1, result);
+                    stmt.setLong(2, retentionMillis);
+                    stmt.setString(3, scope);
+                    stmt.setString(4, key);
+                    stmt.executeUpdate();
+                }
+            }
+            tx.commit();
             return result;
-        });
+        } catch (Throwable error) {
+            tx.recordFailure(error);
+            throw error;
+        } finally {
+            tx.finish();
+        }
     }
 
     /** Run from an existing maintenance scheduler; no thread is created by this library. */
     public int deleteExpired(int batchSize) throws Exception {
         if (batchSize < 1 || batchSize > 10_000) throw new IllegalArgumentException("batchSize must be 1..10000");
-        return transactions.execute(options, session -> session.update("DELETE FROM reactor_command_result WHERE (scope,request_key) IN "
-                + "(SELECT scope,request_key FROM reactor_command_result WHERE expires_at <= clock_timestamp() "
-                + "ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED)", s -> s.setInt(1, batchSize)));
+        JdbcTransactions.ManagedTx tx = transactions.openManaged(options);
+        try {
+            int deleted;
+            try (PreparedStatement stmt = tx.session().openStatement(
+                    "DELETE FROM reactor_command_result WHERE (scope,request_key) IN "
+                            + "(SELECT scope,request_key FROM reactor_command_result WHERE expires_at <= clock_timestamp() "
+                            + "ORDER BY expires_at LIMIT ? FOR UPDATE SKIP LOCKED)")) {
+                stmt.setInt(1, batchSize);
+                deleted = stmt.executeUpdate();
+            }
+            tx.commit();
+            return deleted;
+        } catch (Throwable error) {
+            tx.recordFailure(error);
+            throw error;
+        } finally {
+            tx.finish();
+        }
+    }
+
+    private static boolean constantTimeEquals(byte[] a, byte[] b) {
+        if (a == b) return true;
+        if (a == null || b == null || a.length != b.length) return false;
+        int diff = 0;
+        for (int i = 0; i < a.length; i++) {
+            diff |= (a[i] ^ b[i]);
+        }
+        return diff == 0;
     }
 
     private static void requireKey(String value, String name) {
         if (value == null || value.isBlank() || value.length() > 160)
             throw new IllegalArgumentException(name + " must contain 1..160 characters");
     }
-    private record Stored(byte[] digest, byte[] result) {}
     @FunctionalInterface public interface Command { byte[] execute(JdbcSession session) throws Exception; }
     public static final class KeyConflictException extends RuntimeException {
         public KeyConflictException() { super("Idempotency key was already used with different input"); }

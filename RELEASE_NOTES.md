@@ -1,3 +1,25 @@
+# 4.21.0
+
+## English
+
+Eliminates eager JMX, DSL-JSON, JCA, Stream, regex, and AOT lambda class loading across core runtime and starters.
+
+- **Lean Micro-REST Boot:** Lazy JMX/DSL-JSON/Metrics cut startup by 421 classes (-27.8%), zero JMX/SQL/regex, -5.0 MiB HWM.
+- **Zero-Lambda AOT & Starters:** Zero `LambdaMetafactory` in generated factories/validators; -14.4 MiB HTTP, -11.9 MiB cache.
+- **Ecosystem Alignment:** Aligns platform BOM and starters with cache 0.18.0, Dubbo 0.18.0, Spring Dubbo 0.17.0, agent 0.12.0.
+
+---
+
+## Türkçe
+
+Çekirdek runtime ve starter modüllerinde gereksiz JMX, DSL-JSON, JCA, Stream, regex ve AOT lambda sınıf yükünü kaldırır.
+
+- **Yalın Micro-REST Açılışı:** Lazy JMX/DSL-JSON/Metrics 421 sınıf (-%27,8) azaltır; sıfır JMX/SQL/regex, -5,0 MiB tepe RSS.
+- **Sıfır-Lambda AOT ve Starter:** Üretilen sınıflarda sıfır `LambdaMetafactory`; HTTP -14,4 MiB, güvenlik cache -11,9 MiB RSS.
+- **Ekosistem Hizalaması:** Platform BOM ve starter'lar cache 0.18.0, Dubbo 0.18.0, Spring Dubbo 0.17.0, agent 0.12.0 ile uyumlu.
+
+---
+
 # 4.20.0
 
 ## English

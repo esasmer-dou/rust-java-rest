@@ -77,8 +77,7 @@ public final class RouteScanner {
 
             // Register all routes with Rust
             NativeBridge.registerRoutes(routes);
-            registerScopedDtoDecodeRoutes(routes, registry, NativeBridge::supportsScopedDtoDecode,
-                    NativeBridge::registerScopedDtoDecode);
+            registerScopedDtoDecodeRoutes(routes, registry);
 
             if (FrameworkLogger.isInfoEnabled()) {
                 int patternRoutes = 0;
@@ -93,9 +92,39 @@ public final class RouteScanner {
         }
     }
 
+    private static int registerScopedDtoDecodeRoutes(List<RouteDef> routes, HandlerRegistry registry) {
+        boolean requested = false;
+        for (int i = 0; i < routes.size(); i++) {
+            if (registry.usesScopedDtoDecode(routes.get(i).handlerId)) {
+                requested = true;
+                break;
+            }
+        }
+        if (!requested) return 0;
+        if (!NativeBridge.supportsScopedDtoDecode()) {
+            FrameworkLogger.info("[RUST] Scoped DTO-decode capability unavailable; selecting legacy heap body dispatch");
+            return 0;
+        }
+        int registered = 0;
+        for (int i = 0; i < routes.size(); i++) {
+            RouteDef route = routes.get(i);
+            if (registry.allowsScopedDtoDecode(route.handlerId)) {
+                NativeBridge.registerScopedDtoDecode(route.handlerId);
+                registered++;
+            }
+        }
+        return registered;
+    }
+
     static int registerScopedDtoDecodeRoutes(List<RouteDef> routes, HandlerRegistry registry,
             java.util.function.BooleanSupplier capability, java.util.function.IntConsumer registration) {
-        boolean requested = routes.stream().anyMatch(route -> registry.usesScopedDtoDecode(route.handlerId));
+        boolean requested = false;
+        for (int i = 0; i < routes.size(); i++) {
+            if (registry.usesScopedDtoDecode(routes.get(i).handlerId)) {
+                requested = true;
+                break;
+            }
+        }
         if (!requested) return 0;
         if (!capability.getAsBoolean()) {
             FrameworkLogger.info("[RUST] Scoped DTO-decode capability unavailable; selecting legacy heap body dispatch");
@@ -704,17 +733,29 @@ public final class RouteScanner {
         }
     }
 
+    private static final java.util.Comparator<RequestGuardFactory> GUARD_FACTORY_ORDER =
+            new java.util.Comparator<>() {
+                @Override
+                public int compare(RequestGuardFactory a, RequestGuardFactory b) {
+                    return Integer.compare(a.order(), b.order());
+                }
+            };
+
     private static List<RequestGuardFactory> loadRequestGuardFactories() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = RouteScanner.class.getClassLoader();
-        List<RequestGuardFactory> factories = ServiceLoader.load(RequestGuardFactory.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .sorted(java.util.Comparator.comparingInt(RequestGuardFactory::order))
-                .toList();
-        if (!factories.isEmpty()) {
-            Metrics.getInstance().setGauge("reactor.startup.request_guard_factories", factories.size());
+        ArrayList<RequestGuardFactory> factories = new ArrayList<>();
+        for (RequestGuardFactory factory : ServiceLoader.load(RequestGuardFactory.class, loader)) {
+            factories.add(factory);
         }
-        return factories;
+        if (factories.isEmpty()) {
+            return List.of();
+        }
+        if (factories.size() > 1) {
+            factories.sort(GUARD_FACTORY_ORDER);
+        }
+        Metrics.getInstance().setGauge("reactor.startup.request_guard_factories", factories.size());
+        return List.copyOf(factories);
     }
 
     static RequestGuard requestGuard(
@@ -729,7 +770,7 @@ public final class RouteScanner {
         }
         if (guards.isEmpty()) return null;
         if (guards.size() == 1) return guards.get(0);
-        return new CompositeRequestGuard(guards.toArray(RequestGuard[]::new));
+        return new CompositeRequestGuard(guards.toArray(new RequestGuard[0]));
     }
 
     static void validateGuardCompatibleRoute(
@@ -1496,17 +1537,32 @@ public final class RouteScanner {
     }
 
     private static String configKey(String raw) {
-        String normalized = raw.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9]+", "-");
-        normalized = normalized.replaceAll("^-+|-+$", "");
-        return normalized.isEmpty() ? "route" : normalized;
+        return normalizeKey(raw, '-');
     }
 
     private static String routeAdmissionKey(RouteInfo routeInfo) {
-        String raw = (routeInfo.httpMethod + "." + routeInfo.path)
-                .toLowerCase(Locale.ROOT)
-                .replaceAll("[^a-z0-9]+", ".");
-        raw = raw.replaceAll("^\\.+|\\.+$", "");
-        return raw.isEmpty() ? "route" : raw;
+        return normalizeKey(routeInfo.httpMethod + "." + routeInfo.path, '.');
+    }
+
+    private static String normalizeKey(String raw, char sep) {
+        String lower = raw.toLowerCase(Locale.ROOT);
+        StringBuilder sb = new StringBuilder(lower.length());
+        boolean prevSep = true;
+        for (int i = 0; i < lower.length(); i++) {
+            char c = lower.charAt(i);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+                sb.append(c);
+                prevSep = false;
+            } else if (!prevSep) {
+                sb.append(sep);
+                prevSep = true;
+            }
+        }
+        int len = sb.length();
+        while (len > 0 && sb.charAt(len - 1) == sep) {
+            len--;
+        }
+        return len == 0 ? "route" : sb.substring(0, len);
     }
 
     private static final class RouteAdmissionConfig {

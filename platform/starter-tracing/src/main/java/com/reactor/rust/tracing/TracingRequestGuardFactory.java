@@ -20,9 +20,9 @@ import com.reactor.rust.metrics.Metrics;
 
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
-import java.util.List;
 import java.util.ServiceLoader;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.BiConsumer;
 
 /** Adds W3C propagation only to selected Java routes; disabled routes retain their original hot path. */
 public final class TracingRequestGuardFactory implements RequestGuardFactory {
@@ -88,13 +88,16 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
     private static TraceExporter loadExporter() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = TracingRequestGuardFactory.class.getClassLoader();
-        List<TraceExporter> exporters = ServiceLoader.load(TraceExporter.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .toList();
-        if (exporters.size() > 1) {
-            throw new IllegalStateException("Multiple TraceExporter implementations found: " + exporters.size());
+        TraceExporter found = null;
+        int count = 0;
+        for (TraceExporter candidate : ServiceLoader.load(TraceExporter.class, loader)) {
+            found = candidate;
+            count++;
         }
-        return exporters.isEmpty() ? new MetricsExporter() : exporters.get(0);
+        if (count > 1) {
+            throw new IllegalStateException("Multiple TraceExporter implementations found: " + count);
+        }
+        return found == null ? new MetricsExporter() : found;
     }
 
     private static final class TracingGuard implements RequestGuard {
@@ -196,13 +199,45 @@ public final class TracingRequestGuardFactory implements RequestGuardFactory {
             final long start = slot.startedNanos;
             if (metricsOnlyExporter) {
                 slot.clear();
-                return stage.whenComplete((ignored, failure) -> Metrics.getInstance().recordTraceHandlerSpan(
-                        Math.max(0L, System.nanoTime() - start), unwrap(failure) == null));
+                return stage.whenComplete(new MetricsAsyncFinisher(start));
             }
             final TraceContext context = slot.materialize();
             final String parentId = slot.materializeParentSpanId();
             slot.clear();
-            return stage.whenComplete((ignored, failure) -> export(context, start, parentId, unwrap(failure)));
+            return stage.whenComplete(new ExportAsyncFinisher(this, context, start, parentId));
+        }
+
+        private static final class MetricsAsyncFinisher implements BiConsumer<Object, Throwable> {
+            private final long start;
+
+            MetricsAsyncFinisher(long start) {
+                this.start = start;
+            }
+
+            @Override
+            public void accept(Object ignored, Throwable failure) {
+                Metrics.getInstance().recordTraceHandlerSpan(
+                        Math.max(0L, System.nanoTime() - start), unwrap(failure) == null);
+            }
+        }
+
+        private static final class ExportAsyncFinisher implements BiConsumer<Object, Throwable> {
+            private final TracingGuard guard;
+            private final TraceContext context;
+            private final long start;
+            private final String parentId;
+
+            ExportAsyncFinisher(TracingGuard guard, TraceContext context, long start, String parentId) {
+                this.guard = guard;
+                this.context = context;
+                this.start = start;
+                this.parentId = parentId;
+            }
+
+            @Override
+            public void accept(Object ignored, Throwable failure) {
+                guard.export(context, start, parentId, unwrap(failure));
+            }
         }
 
         private void export(TraceContext context, long startedNanos, String parentSpanId, Throwable failure) {

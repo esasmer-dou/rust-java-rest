@@ -34,8 +34,28 @@ public final class YamlPropertiesParser {
     }
 
     public static Properties parse(String yamlContent, Set<String> activeProfiles) {
-        List<String> lines = yamlContent == null ? List.of() : List.of(yamlContent.split("\\R"));
+        List<String> lines = yamlContent == null ? List.of() : splitLines(yamlContent);
         return parseLines(lines, activeProfiles == null ? Set.of() : activeProfiles);
+    }
+
+    private static List<String> splitLines(String text) {
+        List<String> lines = new ArrayList<>();
+        int len = text.length();
+        int start = 0;
+        for (int i = 0; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\r' || c == '\n') {
+                lines.add(text.substring(start, i));
+                if (c == '\r' && i + 1 < len && text.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                start = i + 1;
+            }
+        }
+        if (start <= len) {
+            lines.add(text.substring(start));
+        }
+        return lines;
     }
 
     private static Properties parseLines(List<String> lines, Set<String> activeProfiles) {
@@ -64,8 +84,15 @@ public final class YamlPropertiesParser {
     }
 
     private static boolean matchesAnyProfile(String expr, Set<String> active) {
-        for (String token : expr.split("[,|]")) {
-            String trimmed = token.trim();
+        int start = 0;
+        int len = expr.length();
+        while (start <= len) {
+            int end = start;
+            while (end < len && expr.charAt(end) != ',' && expr.charAt(end) != '|') {
+                end++;
+            }
+            String trimmed = expr.substring(start, end).trim();
+            start = end + 1;
             if (trimmed.startsWith("!")) {
                 if (!active.contains(trimmed.substring(1).trim())) return true;
             } else if (active.contains(trimmed)) {
@@ -116,12 +143,15 @@ public final class YamlPropertiesParser {
                     stack.pop();
                 }
                 String prefix = currentPrefix(stack);
-                int idx = listCounters.merge(prefix, 0, (old, one) -> old + 1);
+                Integer prev = listCounters.get(prefix);
+                int idx = prev == null ? 0 : prev + 1;
+                listCounters.put(prefix, idx);
                 String itemVal = unquote(trimmed.substring(2).trim());
                 if (!prefix.isEmpty()) {
                     out.put(prefix + "[" + idx + "]", itemVal);
                     // Also maintain comma-joined value for convenient list property binding
-                    out.merge(prefix, itemVal, (a, b) -> a + "," + b);
+                    String existing = out.get(prefix);
+                    out.put(prefix, existing == null ? itemVal : existing + "," + itemVal);
                 }
                 continue;
             }
@@ -163,9 +193,15 @@ public final class YamlPropertiesParser {
 
     private static String currentPrefix(Deque<Scope> stack) {
         if (stack.isEmpty()) return "";
-        List<String> keys = new ArrayList<>(stack.size());
-        stack.descendingIterator().forEachRemaining(s -> keys.add(s.key()));
-        return String.join(".", keys);
+        StringBuilder sb = new StringBuilder();
+        java.util.Iterator<Scope> it = stack.descendingIterator();
+        boolean first = true;
+        while (it.hasNext()) {
+            if (!first) sb.append('.');
+            sb.append(it.next().key());
+            first = false;
+        }
+        return sb.toString();
     }
 
     private static String joinKey(String prefix, String key) {

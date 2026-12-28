@@ -50,7 +50,7 @@ public final class StartupIndex {
         }
         List<String> routes = new ArrayList<>();
         for (String line : lines) {
-            String[] parts = line.split("\\s+", 3);
+            String[] parts = splitWhitespace3(line);
             if (parts.length >= 2) {
                 if (parts.length == 3) {
                     String owner = parts[2];
@@ -66,6 +66,24 @@ public final class StartupIndex {
             }
         }
         return IndexResult.present(routes);
+    }
+
+    static String[] splitWhitespace3(String line) {
+        int len = line.length();
+        int i = 0;
+        while (i < len && Character.isWhitespace(line.charAt(i))) i++;
+        if (i >= len) return new String[0];
+        int s0 = i;
+        while (i < len && !Character.isWhitespace(line.charAt(i))) i++;
+        String p0 = line.substring(s0, i);
+        while (i < len && Character.isWhitespace(line.charAt(i))) i++;
+        if (i >= len) return new String[] { p0 };
+        int s1 = i;
+        while (i < len && !Character.isWhitespace(line.charAt(i))) i++;
+        String p1 = line.substring(s1, i);
+        while (i < len && Character.isWhitespace(line.charAt(i))) i++;
+        if (i >= len) return new String[] { p0, p1 };
+        return new String[] { p0, p1, line.substring(i) };
     }
 
     /** Returns build-time property declarations as tab-separated metadata lines. */

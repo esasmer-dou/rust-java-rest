@@ -223,15 +223,15 @@ public final class ParameterResolver {
         }
 
         if (targetType == int.class || targetType == Integer.class) {
-            return parseNumber("integer", value, Integer::parseInt);
+            try { return Integer.parseInt(value); } catch (NumberFormatException e) { throw new BadRequestException("Invalid integer parameter", e); }
         }
 
         if (targetType == long.class || targetType == Long.class) {
-            return parseNumber("long", value, Long::parseLong);
+            try { return Long.parseLong(value); } catch (NumberFormatException e) { throw new BadRequestException("Invalid long parameter", e); }
         }
 
         if (targetType == double.class || targetType == Double.class) {
-            return parseNumber("double", value, Double::parseDouble);
+            try { return Double.parseDouble(value); } catch (NumberFormatException e) { throw new BadRequestException("Invalid double parameter", e); }
         }
 
         if (targetType == boolean.class || targetType == Boolean.class) {
@@ -253,19 +253,6 @@ public final class ParameterResolver {
         }
 
         return value;
-    }
-
-    private static <T> T parseNumber(String type, String value, NumberParser<T> parser) {
-        try {
-            return parser.parse(value);
-        } catch (NumberFormatException e) {
-            throw new BadRequestException("Invalid " + type + " parameter", e);
-        }
-    }
-
-    @FunctionalInterface
-    private interface NumberParser<T> {
-        T parse(String value);
     }
 
 }

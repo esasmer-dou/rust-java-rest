@@ -31,9 +31,15 @@ public final class NativeCapabilityPlan {
         EnumSet<Capability> capabilities = EnumSet.of(Capability.HTTP);
         String explicit = PropertiesLoader.get("reactor.native.capabilities", "").trim();
         if (!explicit.isEmpty()) {
-            for (String token : explicit.split(",")) {
-                String normalized = token.trim();
+            int start = 0;
+            int len = explicit.length();
+            while (start <= len) {
+                int comma = explicit.indexOf(',', start);
+                int end = comma < 0 ? len : comma;
+                String normalized = explicit.substring(start, end).trim();
                 if (!normalized.isEmpty()) capabilities.add(parse(normalized));
+                if (comma < 0) break;
+                start = comma + 1;
             }
             if (PropertiesLoader.getBoolean("reactor.glowroot.enabled", false)
                     && !capabilities.contains(Capability.GLOWROOT)) {
@@ -71,11 +77,19 @@ public final class NativeCapabilityPlan {
 
     /** Startup-only validation of the loaded binary's reported Cargo features. */
     public void validateBuildFeatures(String buildFeatures) {
-        Set<String> features = java.util.Arrays.stream(buildFeatures.split(","))
-                .map(String::trim)
-                .map(value -> value.toLowerCase(Locale.ROOT).replace('-', '_'))
-                .filter(value -> !value.isEmpty())
-                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        Set<String> features = new java.util.HashSet<>();
+        int start = 0;
+        int len = buildFeatures.length();
+        while (start <= len) {
+            int comma = buildFeatures.indexOf(',', start);
+            int end = comma < 0 ? len : comma;
+            String trimmed = buildFeatures.substring(start, end).trim();
+            if (!trimmed.isEmpty()) {
+                features.add(trimmed.toLowerCase(Locale.ROOT).replace('-', '_'));
+            }
+            if (comma < 0) break;
+            start = comma + 1;
+        }
         for (Capability capability : enabled) {
             String feature = switch (capability) {
                 case HTTP -> null;

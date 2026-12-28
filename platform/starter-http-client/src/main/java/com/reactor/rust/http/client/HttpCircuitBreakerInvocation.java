@@ -36,7 +36,26 @@ public final class HttpCircuitBreakerInvocation {
                                             Function<HttpClientResponse<T>, R> decode) {
         OutcomeFuture<R> result = new OutcomeFuture<>(breaker, lease,
                 source instanceof CancellableHttpExchange ? source.toCompletableFuture() : null);
-        source.whenComplete((response, failure) -> {
+        source.whenComplete(new OutcomeObserver<>(result, breaker, lease, decode));
+        return result;
+    }
+
+    private static final class OutcomeObserver<T, R> implements java.util.function.BiConsumer<HttpClientResponse<T>, Throwable> {
+        private final OutcomeFuture<R> result;
+        private final CircuitBreakerState breaker;
+        private final long lease;
+        private final Function<HttpClientResponse<T>, R> decode;
+
+        OutcomeObserver(OutcomeFuture<R> result, CircuitBreakerState breaker, long lease,
+                        Function<HttpClientResponse<T>, R> decode) {
+            this.result = result;
+            this.breaker = breaker;
+            this.lease = lease;
+            this.decode = decode;
+        }
+
+        @Override
+        public void accept(HttpClientResponse<T> response, Throwable failure) {
             if (!result.recorded.compareAndSet(false, true)) return;
             Throwable cause = failure;
             while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
@@ -57,8 +76,7 @@ public final class HttpCircuitBreakerInvocation {
                 breaker.recordFailure(lease);
                 result.completeExceptionally(decodingFailure);
             }
-        });
-        return result;
+        }
     }
 
     private static final class OutcomeFuture<T> extends CompletableFuture<T> {

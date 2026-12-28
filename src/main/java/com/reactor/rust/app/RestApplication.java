@@ -30,13 +30,14 @@ import com.reactor.rust.websocket.WebSocketBinaryForwarder;
 import com.reactor.rust.websocket.WebSocketRegistry;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.ServiceLoader;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Supplier;
+import java.util.function.Consumer;
 
 public final class RestApplication {
 
@@ -336,6 +337,22 @@ public final class RestApplication {
             }
         }
 
+        private static final Comparator<ApplicationBootstrapFeature> BOOTSTRAP_ORDER =
+                new Comparator<>() {
+                    @Override
+                    public int compare(ApplicationBootstrapFeature a, ApplicationBootstrapFeature b) {
+                        return Integer.compare(a.order(), b.order());
+                    }
+                };
+
+        private static final Comparator<ApplicationFeature> FEATURE_ORDER =
+                new Comparator<>() {
+                    @Override
+                    public int compare(ApplicationFeature a, ApplicationFeature b) {
+                        return Integer.compare(a.order(), b.order());
+                    }
+                };
+
         public synchronized RunningApplication startAsync() {
             if (started) {
                 throw new IllegalStateException("Rest application builder can only start once");
@@ -345,16 +362,40 @@ public final class RestApplication {
                 StartupTimeline.mark("main.enter");
             }
             if (loadProperties) {
-                phase("properties.load", PropertiesLoader::load);
+                StartupTimeline.Scope scope = beginPhase("properties.load");
+                try {
+                    PropertiesLoader.load();
+                } finally {
+                    endPhase(scope);
+                }
             }
             if (applyRuntimeProfiles) {
-                phase("runtime.profile", RuntimeProfiles::apply);
+                StartupTimeline.Scope scope = beginPhase("runtime.profile");
+                try {
+                    RuntimeProfiles.apply();
+                } finally {
+                    endPhase(scope);
+                }
             }
-            phase("metrics.configure", () -> Metrics.getInstance().configureCollection(
-                    builtInMetrics || PropertiesLoader.getBoolean(
-                            "reactor.metrics.collection-enabled",
-                            false)));
-            phase("startup.mode", () -> StartupMode.configure(aotDefault));
+            {
+                StartupTimeline.Scope scope = beginPhase("metrics.configure");
+                try {
+                    Metrics.getInstance().configureCollection(
+                            builtInMetrics || PropertiesLoader.getBoolean(
+                                    "reactor.metrics.collection-enabled",
+                                    false));
+                } finally {
+                    endPhase(scope);
+                }
+            }
+            {
+                StartupTimeline.Scope scope = beginPhase("startup.mode");
+                try {
+                    StartupMode.configure(aotDefault);
+                } finally {
+                    endPhase(scope);
+                }
+            }
             if (standardRuntimeFeatures) {
                 RuntimeFootprintGate.validate();
             }
@@ -363,31 +404,45 @@ public final class RestApplication {
             }
 
             ManagedResources resources = new ManagedResources();
-            closeables.forEach(resources::add);
+            for (int i = 0; i < closeables.size(); i++) {
+                resources.add(closeables.get(i));
+            }
             try {
                 ModuleContext moduleContext = new ModuleContext(this, resources);
                 for (Module module : modules) {
                     module.configure(moduleContext);
                 }
 
-                InitializedHandlers initialized = initializeHandlers(resources);
-                resources.add(initialized.context());
-                registerApplicationFeatures(initialized.context(), resources);
-                registerFrameworkHandlers(initialized.context());
+                ApplicationContext context = initializeHandlers(resources);
+                resources.add(context);
+                registerApplicationFeatures(context, resources);
+                registerFrameworkHandlers(context);
                 // Native limits and optional telemetry must exist before route registration.
                 // Glowroot route slots are assigned once while NativeBridge.registerRoutes() runs.
-                phase("native.configure", () -> {
-                    NativeBridge.configureRuntimeFromProperties(initialized.context().capabilities());
-                    com.reactor.rust.config.ServerTlsConfig.applyFromProperties();
-                });
-                phase("routes.register", RouteScanner::scanAndRegister);
-                registerStandardRuntimeFeatures(initialized.context());
+                {
+                    StartupTimeline.Scope scope = beginPhase("native.configure");
+                    try {
+                        NativeBridge.configureRuntimeFromProperties(context.capabilities());
+                        com.reactor.rust.config.ServerTlsConfig.applyFromProperties();
+                    } finally {
+                        endPhase(scope);
+                    }
+                }
+                {
+                    StartupTimeline.Scope scope = beginPhase("routes.register");
+                    try {
+                        RouteScanner.scanAndRegister();
+                    } finally {
+                        endPhase(scope);
+                    }
+                }
+                registerStandardRuntimeFeatures(context);
                 if (standardRuntimeFeatures) {
                     StartupPrewarmer.prewarmIfEnabled();
                     InstantOnCheckpoint.checkpointIfEnabled();
                 }
 
-                RunningApplication application = startHttp(resources, initialized.context());
+                RunningApplication application = startHttp(resources, context);
                 try {
                     if (standardRuntimeFeatures) {
                         resources.add(NativeIdleMemoryTrimmer.startFromProperties());
@@ -406,7 +461,7 @@ public final class RestApplication {
             }
         }
 
-        private InitializedHandlers initializeHandlers(ManagedResources resources) {
+        private ApplicationContext initializeHandlers(ManagedResources resources) {
             if (applicationContext != null && container != null
                     && applicationContext.beans() != container) {
                 throw new IllegalStateException("Configure either context or container, not both");
@@ -419,34 +474,62 @@ public final class RestApplication {
             registerBootstrapFeatures(activeContext, resources);
             if (!basePackages.isEmpty() || !handlerTypes.isEmpty()) {
                 if (!basePackages.isEmpty()) {
-                    BeanContainer containerToStart = activeContainer;
-                    phase("di.scan", () -> containerToStart.scan(basePackages.toArray(String[]::new)));
-                    phase("di.configuration", () -> {
-                        for (String basePackage : basePackages) {
-                            ApplicationDescriptors.registerConfigurationBeans(containerToStart, basePackage);
+                    {
+                        StartupTimeline.Scope scope = beginPhase("di.scan");
+                        try {
+                            activeContainer.scan(basePackages.toArray(new String[0]));
+                        } finally {
+                            endPhase(scope);
                         }
-                    });
-                    phase("di.start", containerToStart::start);
-                    phase("exceptions.register", () -> {
-                        ExceptionHandlerRegistry exceptionRegistry = activeContext.exceptionHandlers();
-                        exceptionRegistry.clear();
-                        for (String basePackage : basePackages) {
-                            ApplicationDescriptors.registerExceptionHandlers(
-                                    containerToStart, exceptionRegistry, basePackage);
+                    }
+                    {
+                        StartupTimeline.Scope scope = beginPhase("di.configuration");
+                        try {
+                            for (String basePackage : basePackages) {
+                                ApplicationDescriptors.registerConfigurationBeans(activeContainer, basePackage);
+                            }
+                        } finally {
+                            endPhase(scope);
                         }
-                        if (!StartupMode.isAot()) {
-                            exceptionRegistry.scanAndRegisterFallback(containerToStart);
+                    }
+                    {
+                        StartupTimeline.Scope scope = beginPhase("di.start");
+                        try {
+                            activeContainer.start();
+                        } finally {
+                            endPhase(scope);
                         }
-                    });
+                    }
+                    {
+                        StartupTimeline.Scope scope = beginPhase("exceptions.register");
+                        try {
+                            ExceptionHandlerRegistry exceptionRegistry = activeContext.exceptionHandlers();
+                            exceptionRegistry.clear();
+                            for (String basePackage : basePackages) {
+                                ApplicationDescriptors.registerExceptionHandlers(
+                                        activeContainer, exceptionRegistry, basePackage);
+                            }
+                            if (!StartupMode.isAot()) {
+                                exceptionRegistry.scanAndRegisterFallback(activeContainer);
+                            }
+                        } finally {
+                            endPhase(scope);
+                        }
+                    }
                     HandlerRegistry registry = activeContext.handlers();
                     for (String basePackage : basePackages) {
-                        ApplicationDescriptors.registerHandlers(containerToStart, registry, basePackage);
+                        ApplicationDescriptors.registerHandlers(activeContainer, registry, basePackage);
                     }
-                    phase("extensions.register", () -> {
-                        for (String basePackage : basePackages) {
-                            ApplicationDescriptors.registerExtensions(containerToStart, basePackage);
+                    {
+                        StartupTimeline.Scope scope = beginPhase("extensions.register");
+                        try {
+                            for (String basePackage : basePackages) {
+                                ApplicationDescriptors.registerExtensions(activeContainer, basePackage);
+                            }
+                        } finally {
+                            endPhase(scope);
                         }
-                    });
+                    }
                 }
                 HandlerRegistry registry = activeContext.handlers();
                 for (Class<?> handlerType : handlerTypes) {
@@ -457,22 +540,29 @@ public final class RestApplication {
             for (Object handler : handlerInstances) {
                 registry.registerBean(handler);
             }
-            return new InitializedHandlers(activeContext);
+            return activeContext;
         }
 
         private void registerBootstrapFeatures(ApplicationContext context, ManagedResources resources) {
             ClassLoader loader = Thread.currentThread().getContextClassLoader();
             if (loader == null) loader = RestApplication.class.getClassLoader();
-            List<ApplicationBootstrapFeature> features = ServiceLoader
-                    .load(ApplicationBootstrapFeature.class, loader).stream()
-                    .map(ServiceLoader.Provider::get)
-                    .sorted(java.util.Comparator.comparingInt(ApplicationBootstrapFeature::order))
-                    .toList();
+            List<ApplicationBootstrapFeature> features = new ArrayList<>();
+            for (ApplicationBootstrapFeature feature : ServiceLoader.load(ApplicationBootstrapFeature.class, loader)) {
+                features.add(feature);
+            }
             if (features.isEmpty()) return;
+            if (features.size() > 1) {
+                features.sort(BOOTSTRAP_ORDER);
+            }
             ApplicationBootstrapFeatureContext featureContext =
-                    new ApplicationBootstrapFeatureContext(context, resources::add);
+                    new ApplicationBootstrapFeatureContext(context, resources);
             for (ApplicationBootstrapFeature feature : features) {
-                phase("bootstrap." + feature.getClass().getSimpleName(), () -> feature.configure(featureContext));
+                StartupTimeline.Scope scope = beginPhase("bootstrap." + feature.getClass().getSimpleName());
+                try {
+                    feature.configure(featureContext);
+                } finally {
+                    endPhase(scope);
+                }
             }
         }
 
@@ -482,15 +572,24 @@ public final class RestApplication {
             }
             BeanContainer activeContainer = context.beans();
             if (context.capabilities().enabled(NativeCapabilityPlan.Capability.WEBSOCKET)) {
-                phase("websocket.register", () -> registerWebSocketHandlers(context));
+                StartupTimeline.Scope scope = beginPhase("websocket.register");
+                try {
+                    registerWebSocketHandlers(context);
+                } finally {
+                    endPhase(scope);
+                }
             }
             if (PropertiesLoader.getBoolean("reactor.static-files.enabled", true)) {
                 if (activeContainer == null) {
                     throw new IllegalStateException(
                             "Static file discovery requires a BeanContainer or package scan");
                 }
-                phase("static_files.register", () -> StaticFileScanner.scanAndRegister(
-                        activeContainer.getBeansOfType(Object.class)));
+                StartupTimeline.Scope scope = beginPhase("static_files.register");
+                try {
+                    StaticFileScanner.scanAndRegister(activeContainer.getBeansOfType(Object.class));
+                } finally {
+                    endPhase(scope);
+                }
             }
         }
 
@@ -504,63 +603,81 @@ public final class RestApplication {
             HealthEndpoint endpoint = HealthStarter.fromContributors(
                     PropertiesLoader.get("reactor.application.name", "reactor-application"),
                     contributors);
-            registerHealthInvoker("health", (HealthEndpoint target) -> target.health());
-            registerHealthInvoker("liveness", (HealthEndpoint target) -> target.liveness());
-            registerHealthInvoker("readiness", (HealthEndpoint target) -> target.readiness());
+            GeneratedRouteInvokers.register(HealthEndpoint.class, "health", new Class<?>[0], HealthRouteInvoker.HEALTH);
+            GeneratedRouteInvokers.register(HealthEndpoint.class, "liveness", new Class<?>[0], HealthRouteInvoker.LIVENESS);
+            GeneratedRouteInvokers.register(HealthEndpoint.class, "readiness", new Class<?>[0], HealthRouteInvoker.READINESS);
             context.handlers().registerBean(endpoint);
         }
 
         private void registerApplicationFeatures(ApplicationContext context, ManagedResources resources) {
             ClassLoader loader = Thread.currentThread().getContextClassLoader();
             if (loader == null) loader = RestApplication.class.getClassLoader();
-            List<ApplicationFeature> features = ServiceLoader.load(ApplicationFeature.class, loader).stream()
-                    .map(ServiceLoader.Provider::get)
-                    .sorted(java.util.Comparator.comparingInt(ApplicationFeature::order))
-                    .toList();
-            if (features.isEmpty()) return;
-            ApplicationFeatureContext featureContext = new ApplicationFeatureContext(context, resources::add);
-            for (ApplicationFeature feature : features) {
-                phase("feature." + feature.getClass().getSimpleName(), () -> feature.configure(featureContext));
+            List<ApplicationFeature> features = new ArrayList<>();
+            for (ApplicationFeature feature : ServiceLoader.load(ApplicationFeature.class, loader)) {
+                features.add(feature);
             }
-        }
-
-        private static void registerHealthInvoker(
-                String methodName,
-                java.util.function.Function<HealthEndpoint, Object> call) {
-            GeneratedRouteInvokers.register(
-                    HealthEndpoint.class,
-                    methodName,
-                    new Class<?>[0],
-                    new GeneratedRouteInvoker() {
-                        @Override public int arity() { return 0; }
-                        @Override public Object invoke0(Object bean) { return call.apply((HealthEndpoint) bean); }
-                    });
+            if (features.isEmpty()) return;
+            if (features.size() > 1) {
+                features.sort(FEATURE_ORDER);
+            }
+            ApplicationFeatureContext featureContext = new ApplicationFeatureContext(context, resources);
+            for (ApplicationFeature feature : features) {
+                StartupTimeline.Scope scope = beginPhase("feature." + feature.getClass().getSimpleName());
+                try {
+                    feature.configure(featureContext);
+                } finally {
+                    endPhase(scope);
+                }
+            }
         }
 
         private RunningApplication startHttp(ManagedResources resources, ApplicationContext context) {
-            return phase("http.start", () -> RunningApplication.start(
-                    PropertiesLoader.getInt(portProperty, defaultPort),
-                    shutdownThreadName,
-                    resources,
-                    context));
-        }
-
-        private void phase(String name, Runnable action) {
-            if (!standardRuntimeFeatures) {
-                action.run();
-                return;
-            }
-            try (StartupTimeline.Scope ignored = StartupTimeline.phase(name)) {
-                action.run();
+            StartupTimeline.Scope scope = beginPhase("http.start");
+            try {
+                return RunningApplication.start(
+                        PropertiesLoader.getInt(portProperty, defaultPort),
+                        shutdownThreadName,
+                        resources,
+                        context);
+            } finally {
+                endPhase(scope);
             }
         }
 
-        private <T> T phase(String name, Supplier<T> action) {
-            if (!standardRuntimeFeatures) {
-                return action.get();
+        private StartupTimeline.Scope beginPhase(String name) {
+            return standardRuntimeFeatures ? StartupTimeline.phase(name) : null;
+        }
+
+        private static void endPhase(StartupTimeline.Scope scope) {
+            if (scope != null) {
+                scope.close();
             }
-            try (StartupTimeline.Scope ignored = StartupTimeline.phase(name)) {
-                return action.get();
+        }
+
+        private static final class HealthRouteInvoker implements GeneratedRouteInvoker {
+            static final HealthRouteInvoker HEALTH = new HealthRouteInvoker(0);
+            static final HealthRouteInvoker LIVENESS = new HealthRouteInvoker(1);
+            static final HealthRouteInvoker READINESS = new HealthRouteInvoker(2);
+
+            private final int op;
+
+            private HealthRouteInvoker(int op) {
+                this.op = op;
+            }
+
+            @Override
+            public int arity() {
+                return 0;
+            }
+
+            @Override
+            public Object invoke0(Object bean) {
+                HealthEndpoint target = (HealthEndpoint) bean;
+                return switch (op) {
+                    case 0 -> target.health();
+                    case 1 -> target.liveness();
+                    default -> target.readiness();
+                };
             }
         }
 
@@ -629,7 +746,20 @@ public final class RestApplication {
                 ApplicationContext context) {
             this.applicationResources = applicationResources;
             this.context = context;
-            this.shutdownHook = new Thread(() -> shutdown(false), shutdownThreadName);
+            this.shutdownHook = new Thread(new ShutdownHookTask(this), shutdownThreadName);
+        }
+
+        private static final class ShutdownHookTask implements Runnable {
+            private final RunningApplication application;
+
+            private ShutdownHookTask(RunningApplication application) {
+                this.application = application;
+            }
+
+            @Override
+            public void run() {
+                application.shutdown(false);
+            }
         }
 
         private static RunningApplication start(
@@ -716,12 +846,15 @@ public final class RestApplication {
         }
     }
 
-    private record InitializedHandlers(ApplicationContext context) {}
-
-    private static final class ManagedResources implements AutoCloseable {
+    private static final class ManagedResources implements AutoCloseable, Consumer<AutoCloseable> {
 
         private final List<AutoCloseable> resources = new ArrayList<>();
         private boolean closed;
+
+        @Override
+        public void accept(AutoCloseable resource) {
+            add(resource);
+        }
 
         synchronized void add(AutoCloseable resource) {
             if (resource == null) {

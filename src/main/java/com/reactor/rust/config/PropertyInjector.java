@@ -6,26 +6,17 @@ import com.reactor.rust.logging.FrameworkLogger;
 import java.lang.reflect.Field;
 
 /**
- * @RustProperty annotation ile isaretlenmis field'lara deger inject eder.
- * Constraint #8: Properties-based configuration
+ * Injects configuration values into fields annotated with {@link RustProperty}.
  */
 public final class PropertyInjector {
 
     private PropertyInjector() {}
 
-    /**
-     * Bean'in tum @RustProperty field'larina deger inject eder.
-     *
-     * @param bean Inject edilecek bean
-     */
     public static void inject(Object bean) {
         if (bean == null) {
             return;
         }
-
         Class<?> clazz = bean.getClass();
-
-        // Walk up the class hierarchy
         while (clazz != null && clazz != Object.class) {
             injectFields(bean, clazz);
             clazz = clazz.getSuperclass();
@@ -46,11 +37,9 @@ public final class PropertyInjector {
             if (annotation == null) {
                 continue;
             }
-
             String key = annotation.value();
             String defaultValue = annotation.defaultValue();
             Object value = resolveValue(key, defaultValue, field.getType());
-
             if (value != null) {
                 try {
                     field.setAccessible(true);
@@ -66,45 +55,31 @@ public final class PropertyInjector {
         }
     }
 
-    /**
-     * Properties dosyasindan degeri okur ve tip donusumu yapar.
-     */
     private static Object resolveValue(String key, String defaultValue, Class<?> targetType) {
         String stringValue = PropertiesLoader.get(key, defaultValue);
-
         if (stringValue == null || stringValue.isEmpty()) {
             return null;
         }
-
         return convertType(key, stringValue, targetType);
     }
 
-    /**
-     * String degeri hedef tipe donusturur.
-     */
     private static Object convertType(String key, String value, Class<?> targetType) {
         if (targetType == String.class) {
             return value;
         }
-
         String normalized = value.trim();
-
         if (targetType == int.class || targetType == Integer.class) {
-            return parseNumber(key, normalized, targetType, Integer::parseInt);
+            try { return Integer.parseInt(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == long.class || targetType == Long.class) {
-            return parseNumber(key, normalized, targetType, Long::parseLong);
+            try { return Long.parseLong(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == double.class || targetType == Double.class) {
-            return parseNumber(key, normalized, targetType, Double::parseDouble);
+            try { return Double.parseDouble(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == float.class || targetType == Float.class) {
-            return parseNumber(key, normalized, targetType, Float::parseFloat);
+            try { return Float.parseFloat(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == boolean.class || targetType == Boolean.class) {
             return switch (normalized.toLowerCase(java.util.Locale.ROOT)) {
                 case "true", "1", "yes", "on" -> true;
@@ -112,20 +87,15 @@ public final class PropertyInjector {
                 default -> throw invalidValue(key, value, targetType);
             };
         }
-
         if (targetType == short.class || targetType == Short.class) {
-            return parseNumber(key, normalized, targetType, Short::parseShort);
+            try { return Short.parseShort(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == byte.class || targetType == Byte.class) {
-            return parseNumber(key, normalized, targetType, Byte::parseByte);
+            try { return Byte.parseByte(normalized); } catch (NumberFormatException e) { throw invalidValue(key, normalized, targetType); }
         }
-
         if (targetType == char.class || targetType == Character.class) {
             return value.charAt(0);
         }
-
-        // Enum support
         if (targetType.isEnum()) {
             @SuppressWarnings({"unchecked", "rawtypes"})
             Object[] enumConstants = targetType.getEnumConstants();
@@ -137,7 +107,6 @@ public final class PropertyInjector {
             }
             throw invalidValue(key, value, targetType);
         }
-
         throw new IllegalArgumentException(
                 "Unsupported @RustProperty type " + targetType.getName() + " for '" + key + "'"
         );
@@ -147,22 +116,5 @@ public final class PropertyInjector {
         return new IllegalArgumentException(
                 "Property '" + key + "' value '" + value + "' is not a valid " + targetType.getSimpleName()
         );
-    }
-
-    private static <T> T parseNumber(
-            String key,
-            String value,
-            Class<?> targetType,
-            NumberParser<T> parser) {
-        try {
-            return parser.parse(value);
-        } catch (NumberFormatException e) {
-            throw invalidValue(key, value, targetType);
-        }
-    }
-
-    @FunctionalInterface
-    private interface NumberParser<T> {
-        T parse(String value);
     }
 }

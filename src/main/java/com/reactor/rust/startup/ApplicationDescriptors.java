@@ -84,8 +84,10 @@ public final class ApplicationDescriptors {
         if (loader == null) {
             loader = ApplicationDescriptors.class.getClassLoader();
         }
-        return ServiceLoader.load(ApplicationDescriptor.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .toList();
+        java.util.ArrayList<ApplicationDescriptor> result = new java.util.ArrayList<>();
+        for (ApplicationDescriptor descriptor : ServiceLoader.load(ApplicationDescriptor.class, loader)) {
+            result.add(descriptor);
+        }
+        return result.isEmpty() ? List.of() : List.copyOf(result);
     }
 }

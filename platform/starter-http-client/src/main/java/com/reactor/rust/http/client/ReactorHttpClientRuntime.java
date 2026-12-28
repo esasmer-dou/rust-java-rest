@@ -5,11 +5,9 @@ import com.reactor.rust.json.DslJsonService;
 import com.reactor.rust.metrics.Metrics;
 
 import java.io.IOException;
-import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
-import java.net.http.HttpTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -379,7 +377,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         public <T> CompletionStage<T> execute(Class<T> responseType) {
             return executeInternal(responseDecoder(responseType), false)
-                    .thenApply(HttpClientResponse::body);
+                    .thenApply(BodyExtractor.instance());
         }
 
         public <T> CompletionStage<HttpClientResponse<T>> executeResponse(Class<T> responseType) {
@@ -393,7 +391,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
 
         public <T> CompletionStage<List<T>> executeList(Class<T> elementType) {
             return executeInternal(listDecoder(elementType), false)
-                    .thenApply(HttpClientResponse::body);
+                    .thenApply(BodyExtractor.instance());
         }
 
         public <T> CompletionStage<HttpClientResponse<List<T>>> executeListResponse(Class<T> elementType) {
@@ -410,19 +408,19 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         <T> CompletionStage<T> circuitExecute(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return HttpCircuitBreakerInvocation.observe(circuitResponse(type, false), breaker, lease, HttpClientResponse::body);
+            return HttpCircuitBreakerInvocation.observe(circuitResponse(type, false), breaker, lease, BodyExtractor.instance());
         }
 
         <T> CompletionStage<HttpClientResponse<T>> circuitExecuteResponse(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return HttpCircuitBreakerInvocation.observe(circuitResponse(type, true), breaker, lease, java.util.function.Function.identity());
+            return HttpCircuitBreakerInvocation.observe(circuitResponse(type, true), breaker, lease, IdentityMapper.instance());
         }
 
         <T> CompletionStage<List<T>> circuitExecuteList(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return HttpCircuitBreakerInvocation.observe(circuitListResponse(type, false), breaker, lease, HttpClientResponse::body);
+            return HttpCircuitBreakerInvocation.observe(circuitListResponse(type, false), breaker, lease, BodyExtractor.instance());
         }
 
         <T> CompletionStage<HttpClientResponse<List<T>>> circuitExecuteListResponse(Class<T> type, CircuitBreakerState breaker, long lease) {
-            return HttpCircuitBreakerInvocation.observe(circuitListResponse(type, true), breaker, lease, java.util.function.Function.identity());
+            return HttpCircuitBreakerInvocation.observe(circuitListResponse(type, true), breaker, lease, IdentityMapper.instance());
         }
 
         <T> CompletableFuture<HttpClientResponse<T>> executeInternal(
@@ -450,7 +448,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                 runtime.inFlight.release();
                 return CompletableFuture.failedFuture(failure);
             }
-            return result.whenComplete((ignored, failure) -> runtime.inFlight.release());
+            return result.whenComplete(new PermitReleaser(runtime.inFlight));
         }
 
         private HttpRequest build() {
@@ -652,10 +650,9 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                     request, decoder, exposeErrorResponse, maximumRetries, nextAttempt));
         }
 
-        private static final ResponseDecoder<byte[]> BYTE_ARRAY_DECODER = bytes -> bytes;
-        private static final ResponseDecoder<String> STRING_DECODER =
-                bytes -> new String(bytes, StandardCharsets.UTF_8);
-        private static final ResponseDecoder<Void> VOID_DECODER = bytes -> null;
+        private static final ResponseDecoder<byte[]> BYTE_ARRAY_DECODER = new ByteArrayDecoder();
+        private static final ResponseDecoder<String> STRING_DECODER = new StringDecoder();
+        private static final ResponseDecoder<Void> VOID_DECODER = new VoidDecoder();
         private static final ClassValue<ResponseDecoder<?>> RESPONSE_DECODERS = new ClassValue<>() {
             @Override
             protected ResponseDecoder<?> computeValue(Class<?> type) {
@@ -664,9 +661,9 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
                 if (type == Void.class || type == void.class) return VOID_DECODER;
                 var prebound = DslJsonService.findReader(type);
                 if (prebound != null) {
-                    return bytes -> decodeWithReader(bytes, type, prebound);
+                    return new PreboundObjectDecoder<>(type, prebound);
                 }
-                return bytes -> decode(bytes, type);
+                return new DynamicObjectDecoder<>(type);
             }
         };
         private static final ClassValue<ResponseDecoder<List<?>>> LIST_DECODERS = new ClassValue<>() {
@@ -674,9 +671,9 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             protected ResponseDecoder<List<?>> computeValue(Class<?> elementType) {
                 var prebound = DslJsonService.findReader(elementType);
                 if (prebound != null) {
-                    return bytes -> decodeListWithReader(bytes, elementType, prebound);
+                    return new PreboundListDecoder<>(elementType, prebound);
                 }
-                return bytes -> decodeList(bytes, elementType);
+                return new DynamicListDecoder<>(elementType);
             }
         };
 
@@ -739,9 +736,7 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
             if (find(failure, HttpClientException.class) != null) return false;
             Throwable current = failure;
             while (current != null) {
-                if (current instanceof HttpTimeoutException
-                        || current instanceof ConnectException
-                        || current instanceof IOException) return true;
+                if (current instanceof IOException) return true;
                 current = current.getCause();
             }
             return false;
@@ -789,6 +784,74 @@ public sealed class ReactorHttpClientRuntime implements AutoCloseable {
         }
 
         private record Attempt(HttpResponse<byte[]> response, Throwable failure) {}
+
+        private static final class ByteArrayDecoder implements ResponseDecoder<byte[]> {
+            @Override public byte[] decode(byte[] bytes) { return bytes; }
+        }
+
+        private static final class StringDecoder implements ResponseDecoder<String> {
+            @Override public String decode(byte[] bytes) { return new String(bytes, StandardCharsets.UTF_8); }
+        }
+
+        private static final class VoidDecoder implements ResponseDecoder<Void> {
+            @Override public Void decode(byte[] bytes) { return null; }
+        }
+
+        private static final class PreboundObjectDecoder<T> implements ResponseDecoder<T> {
+            private final Class<T> type;
+            private final com.dslplatform.json.JsonReader.ReadObject<?> reader;
+            PreboundObjectDecoder(Class<T> type, com.dslplatform.json.JsonReader.ReadObject<?> reader) {
+                this.type = type;
+                this.reader = reader;
+            }
+            @Override public T decode(byte[] bytes) { return decodeWithReader(bytes, type, reader); }
+        }
+
+        private static final class DynamicObjectDecoder<T> implements ResponseDecoder<T> {
+            private final Class<T> type;
+            DynamicObjectDecoder(Class<T> type) { this.type = type; }
+            @Override public T decode(byte[] bytes) { return Request.decode(bytes, type); }
+        }
+
+        private static final class PreboundListDecoder<T> implements ResponseDecoder<List<?>> {
+            private final Class<T> elementType;
+            private final com.dslplatform.json.JsonReader.ReadObject<?> reader;
+            PreboundListDecoder(Class<T> elementType, com.dslplatform.json.JsonReader.ReadObject<?> reader) {
+                this.elementType = elementType;
+                this.reader = reader;
+            }
+            @Override public List<?> decode(byte[] bytes) { return decodeListWithReader(bytes, elementType, reader); }
+        }
+
+        private static final class DynamicListDecoder<T> implements ResponseDecoder<List<?>> {
+            private final Class<T> elementType;
+            DynamicListDecoder(Class<T> elementType) { this.elementType = elementType; }
+            @Override public List<?> decode(byte[] bytes) { return decodeList(bytes, elementType); }
+        }
+
+        private static final class BodyExtractor<T> implements java.util.function.Function<HttpClientResponse<T>, T> {
+            private static final BodyExtractor<Object> INSTANCE = new BodyExtractor<>();
+            @SuppressWarnings("unchecked")
+            static <T> java.util.function.Function<HttpClientResponse<T>, T> instance() {
+                return (java.util.function.Function<HttpClientResponse<T>, T>) (java.util.function.Function<?, ?>) INSTANCE;
+            }
+            @Override public T apply(HttpClientResponse<T> response) { return response.body(); }
+        }
+
+        private static final class IdentityMapper<T> implements java.util.function.Function<T, T> {
+            private static final IdentityMapper<Object> INSTANCE = new IdentityMapper<>();
+            @SuppressWarnings("unchecked")
+            static <T> java.util.function.Function<T, T> instance() {
+                return (java.util.function.Function<T, T>) INSTANCE;
+            }
+            @Override public T apply(T value) { return value; }
+        }
+
+        private static final class PermitReleaser implements java.util.function.BiConsumer<Object, Throwable> {
+            private final Semaphore semaphore;
+            PermitReleaser(Semaphore semaphore) { this.semaphore = semaphore; }
+            @Override public void accept(Object ignored, Throwable failure) { semaphore.release(); }
+        }
 
     }
 

@@ -4,7 +4,7 @@
 
 ## Sürüm Tabanı ve Stabilizasyon Politikası
 
-**`4.20.x` / `0.17.x` / `0.16.x` / `0.11.x`** sürüm treni, tüm Reactor Rust-Java ekosistemi için **Üretim Stabilizasyon Tabanıdır**:
+**`4.21.x` / `0.18.x` / `0.17.x` / `0.12.x`** sürüm treni, tüm Reactor Rust-Java ekosistemi için **Üretim Stabilizasyon Tabanıdır**:
 
 | Bileşen | Stabilizasyon Hattı | Native JNI ABI | Sürüm Ritmi |
 | --- | --- | ---: | --- |
@@ -23,9 +23,9 @@
 
 ## Pilot Servis Geçiş Kontrol Listesi
 
-Bir pilot servisi `4.20.0` hattına alırken şu 5 adımı izleyin:
+Bir pilot servisi `4.21.0` hattına alırken şu 5 adımı izleyin:
 
-1. **Hizalı sürümleri sabitleyin:** `rust-java-platform-parent` / `rust-java-platform-bom` sürümünü `4.20.0` yapın (`java-rust-cache` `0.17.0`, `java-rust-dubbo` `0.17.0`, `java-rust-dubbo-spring-boot` `0.16.0`, `java-rust-glowroot-agent` `0.11.0`).
+1. **Hizalı sürümleri sabitleyin:** `rust-java-platform-parent` / `rust-java-platform-bom` sürümünü `4.21.0` yapın (`java-rust-cache` `0.18.0`, `java-rust-dubbo` `0.18.0`, `java-rust-dubbo-spring-boot` `0.17.0`, `java-rust-glowroot-agent` `0.12.0`).
 2. **OpenJ9 21 container parametrelerini uygulayın:** `-XX:-UseJITServer`, cgroup bütçesine uygun `-Xmx` ve pod CPU limitiyle hizalı `-XX:ActiveProcessorCount` kullanın.
 3. **Gözlemlenebilirlik paketini içe aktarın:** [ops/observability/grafana/](ops/observability/grafana/) panolarını ve [ops/observability/prometheus/reactor-alerts.yml](ops/observability/prometheus/reactor-alerts.yml) alarmlarını yükleyip [ops/observability/RUNBOOK.tr.md](ops/observability/RUNBOOK.tr.md) rehberini ekiple paylaşın.
 4. **Trafik açmadan önce temel kontrolleri doğrulayın:**

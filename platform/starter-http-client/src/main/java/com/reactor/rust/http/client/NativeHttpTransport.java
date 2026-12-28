@@ -7,8 +7,6 @@ import com.reactor.rust.http.RawResponse;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpHeaders;
-import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -119,8 +117,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
                     PropertiesLoader.get("reactor.http-client.native.tls.ca-pem-path", ""));
             long sequence = SEQUENCE.incrementAndGet();
             for (int i = 0; i < completionThreads; i++) {
-                int workerIndex = i;
-                Thread worker = new Thread(null, () -> completeLoop(workerIndex),
+                Thread worker = new Thread(null, new CompletionWorker(this, i),
                         "reactor-http-native-completion-" + sequence + "-" + i, 256L * 1024, false);
                 worker.setDaemon(true);
                 runningWorkers.incrementAndGet();
@@ -167,7 +164,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
             return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
         }
-        return executeAdmitted(request, new Call<>(decoder, exposeErrors, HttpClientResponse::new));
+        return executeAdmitted(request, new Call<>(decoder, exposeErrors, JdkHttpSupport.responseProjection()));
     }
 
     <T> CompletableFuture<T> executeBody(ReactorHttpClientRuntime.Request request,
@@ -177,7 +174,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
             return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
         }
-        return executeAdmitted(request, new Call<>(decoder, false, (status, headers, body) -> body, false, false));
+        return executeAdmitted(request, new Call<>(decoder, false, BodyProjection.instance(), false, false));
     }
 
     CompletableFuture<RawResponse> executeNativeResponse(ReactorHttpClientRuntime.Request request) {
@@ -188,7 +185,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
             return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
         }
-        return executeAdmitted(request, new Call<RawResponse, RawResponse>(null, true, (status, headers, body) -> body, false, true));
+        return executeAdmitted(request, new Call<RawResponse, RawResponse>(null, true, BodyProjection.instance(), false, true));
     }
 
     <T> CompletableFuture<HttpClientResponse<T>> executeProtected(ReactorHttpClientRuntime.Request request,
@@ -199,7 +196,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
             return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
         }
-        return executeAdmitted(request, new CircuitCall<>(decoder, exposeErrors, HttpClientResponse::new, breaker, lease));
+        return executeAdmitted(request, new CircuitCall<>(decoder, exposeErrors, JdkHttpSupport.responseProjection(), breaker, lease));
     }
 
     <T> CompletableFuture<T> executeProtectedBody(ReactorHttpClientRuntime.Request request,
@@ -210,7 +207,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             if (closed() && (admissions.get() & COUNT_MASK) == 0) releaseRuntime();
             return CompletableFuture.failedFuture(new NativeHttpAdmissionException("Native outbound capacity is full or runtime is closed"));
         }
-        return executeAdmitted(request, new CircuitCall<>(decoder, false, (status, headers, body) -> body, breaker, lease, false));
+        return executeAdmitted(request, new CircuitCall<>(decoder, false, BodyProjection.instance(), breaker, lease, false));
     }
 
     private <T, R> CompletableFuture<R> executeAdmitted(ReactorHttpClientRuntime.Request request, Call<T, R> call) {
@@ -338,7 +335,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         }
         headers.contributing = true;
         for (OutboundHeaderProvider provider : providers) provider.contribute(headers);
-        return headers.values.toArray(String[]::new);
+        return headers.values.toArray(new String[headers.values.size()]);
     }
 
     // Keep validation and bounds without constructing a second, unused JDK HTTP request graph.
@@ -394,8 +391,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
 
     // Preserve JDK restricted-header overrides and the native framing error on invalid input only.
     private static void rejectFramingHeader(String name, String value) {
-        java.net.http.HttpRequest.newBuilder().header(name, value);
-        throw new IllegalStateException("Native outbound framing header is not allowed: " + name);
+        JdkHttpSupport.rejectFramingHeader(name, value);
     }
 
     private static boolean token(String value) {
@@ -554,8 +550,15 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         }
     }
 
+    private void markClosing() {
+        int state;
+        do {
+            state = admissions.get();
+        } while (!admissions.compareAndSet(state, state | CLOSING));
+    }
+
     private void failCompletionWorker(Throwable failure) {
-        admissions.getAndUpdate(state -> state | CLOSING);
+        markClosing();
         NativeOutboundHttp.stop(handle);
         wakeCompletions();
         // Failure completion still runs on this dedicated worker, never on Tokio.
@@ -568,9 +571,37 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         }
     }
 
-    @FunctionalInterface
-    private interface ResultProjection<T, R> {
-        R create(int status, HttpHeaders headers, T body);
+    interface ResultProjection<T, R> {
+        R create(int status, Object headers, T body);
+    }
+
+    private static final class BodyProjection<T> implements ResultProjection<T, T> {
+        private static final BodyProjection<Object> INSTANCE = new BodyProjection<>();
+
+        @SuppressWarnings("unchecked")
+        static <T> ResultProjection<T, T> instance() {
+            return (ResultProjection<T, T>) INSTANCE;
+        }
+
+        @Override
+        public T create(int status, Object headers, T body) {
+            return body;
+        }
+    }
+
+    private static final class CompletionWorker implements Runnable {
+        private final NativeHttpTransport transport;
+        private final int workerIndex;
+
+        CompletionWorker(NativeHttpTransport transport, int workerIndex) {
+            this.transport = transport;
+            this.workerIndex = workerIndex;
+        }
+
+        @Override
+        public void run() {
+            transport.completeLoop(workerIndex);
+        }
     }
 
     private class Call<T, R> extends AtomicInteger implements java.util.function.BooleanSupplier {
@@ -645,7 +676,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             int status = event.getInt();
             if (cancelled()) { finish(null, new CancellationException()); return; }
             if ((error != 0 || status < 200 || status >= 300) && !acceptOutcome(error, status)) return;
-            HttpHeaders headers = event.readHeaders(maxHeaders, materializeHeaders);
+            Object headers = event.readHeadersRaw(maxHeaders, materializeHeaders);
             int length = event.getInt();
             if (length < 0 || length > maxResponse || (!ownedResponse && length != body.length) || event.hasRemaining()) {
                 throw new IllegalStateException("Invalid native response body size");
@@ -723,7 +754,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
     private static Throwable completionFailure(int error) {
         return switch (error) {
             case 1 -> new IOException("Native outbound HTTP I/O failed");
-            case 2 -> new HttpTimeoutException("Native outbound HTTP deadline exceeded");
+            case 2 -> JdkHttpSupport.timeoutException("Native outbound HTTP deadline exceeded");
             case 3 -> new HttpClientException("Native outbound response header/body limit exceeded", 502);
             case 4 -> new NativeHttpAdmissionException("Native outbound connection or byte capacity is full");
             case 5 -> new CancellationException("Native outbound request cancelled");
@@ -836,7 +867,11 @@ final class NativeHttpTransport implements HttpExchangeTransport {
         int remaining() { return limit - position; }
         boolean hasRemaining() { return remaining() != 0; }
 
-        HttpHeaders readHeaders(int maxHeaders, boolean materialize) {
+        java.net.http.HttpHeaders readHeaders(int maxHeaders, boolean materialize) {
+            return (java.net.http.HttpHeaders) readHeadersRaw(maxHeaders, materialize);
+        }
+
+        Object readHeadersRaw(int maxHeaders, boolean materialize) {
             int count = getInt();
             if (count < 0 || count > maxHeaders) throw new IllegalStateException("Invalid native header count");
             if (!materialize) {
@@ -849,7 +884,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
             return materializeHeaders(count);
         }
 
-        private HttpHeaders materializeHeaders(int count) {
+        private Object materializeHeaders(int count) {
             var headers = new HashMap<String, List<String>>();
             for (int i = 0; i < count; i++) {
                 String name = text(this, StandardCharsets.US_ASCII);
@@ -861,7 +896,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
                 }
                 values.add(value);
             }
-            return HttpHeaders.of(headers, (name, item) -> true);
+            return JdkHttpSupport.materializeHeaders(headers);
         }
 
         int getInt() {
@@ -904,7 +939,7 @@ final class NativeHttpTransport implements HttpExchangeTransport {
 
     @Override
     public void close() {
-        admissions.getAndUpdate(state -> state | CLOSING);
+        markClosing();
         if (handle != 0) NativeOutboundHttp.stop(handle);
         wakeCompletions();
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeout);

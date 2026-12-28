@@ -23,7 +23,11 @@ public final class OpenApiFeature implements ApplicationFeature {
     public void configure(ApplicationFeatureContext context) {
         if (!PropertiesLoader.getBoolean("reactor.openapi.enabled", false)) return;
         RawResponse document = RawResponse.registeredJson(OpenApiDocument.loadFreshBytes());
-        register(OpenApiDocumentRoute.class, "document", OpenApiDocumentRoute::document);
+        GeneratedRouteInvokers.register(
+                OpenApiDocumentRoute.class,
+                "document",
+                new Class<?>[0],
+                DocumentInvoker.INSTANCE);
         context.handler(new OpenApiDocumentRoute(document));
 
         boolean uiEnabled = PropertiesLoader.getBoolean(
@@ -31,22 +35,24 @@ public final class OpenApiFeature implements ApplicationFeature {
                 PropertiesLoader.getBoolean("reactor.openapi.swagger-ui.enabled", false));
         if (uiEnabled) {
             RawResponse ui = RawResponse.registeredBytes(UI.getBytes(StandardCharsets.UTF_8), MediaType.TEXT_HTML);
-            register(OpenApiUiRoute.class, "ui", OpenApiUiRoute::ui);
+            GeneratedRouteInvokers.register(
+                    OpenApiUiRoute.class,
+                    "ui",
+                    new Class<?>[0],
+                    UiInvoker.INSTANCE);
             context.handler(new OpenApiUiRoute(ui));
         }
     }
 
-    private static <T> void register(
-            Class<T> owner,
-            String method,
-            java.util.function.Function<T, Object> invocation) {
-        GeneratedRouteInvokers.register(
-                owner,
-                method,
-                new Class<?>[0],
-                new GeneratedRouteInvoker() {
-                    @Override public int arity() { return 0; }
-                    @Override public Object invoke0(Object bean) { return invocation.apply(owner.cast(bean)); }
-                });
+    private static final class DocumentInvoker implements GeneratedRouteInvoker {
+        private static final DocumentInvoker INSTANCE = new DocumentInvoker();
+        @Override public int arity() { return 0; }
+        @Override public Object invoke0(Object bean) { return ((OpenApiDocumentRoute) bean).document(); }
+    }
+
+    private static final class UiInvoker implements GeneratedRouteInvoker {
+        private static final UiInvoker INSTANCE = new UiInvoker();
+        @Override public int arity() { return 0; }
+        @Override public Object invoke0(Object bean) { return ((OpenApiUiRoute) bean).ui(); }
     }
 }
