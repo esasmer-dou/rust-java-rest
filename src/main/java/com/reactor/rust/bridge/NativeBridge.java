@@ -313,6 +313,9 @@ public class NativeBridge {
     /** Additive P3C export: pushes a chunk to an active stream (0=ok, 1=backpressure, -1=closed). */
     public static native int writeStreamChunk(long streamId, byte[] data, int len);
 
+    /** Additive zero-copy SSE export: pushes bytes from a direct ByteBuffer without intermediate array copies. */
+    public static native int writeStreamChunkDirect(long streamId, ByteBuffer directBuf, int len);
+
     /** Additive P3C export: gracefully completes an active SSE / chunked stream. */
     public static native void closeStream(long streamId);
 

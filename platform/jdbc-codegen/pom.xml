@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>com.reactor</groupId>
     <artifactId>rust-java-jdbc-codegen</artifactId>
-    <version>4.18.0</version>
+    <version>4.19.0</version>
     <name>Rust-Java JDBC Compile-Time Codegen</name>
     <properties>
         <maven.compiler.release>21</maven.compiler.release>

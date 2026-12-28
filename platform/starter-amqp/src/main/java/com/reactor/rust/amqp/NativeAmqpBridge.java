@@ -86,6 +86,8 @@ public final class NativeAmqpBridge {
 
     public static native int nativePollDeliveries(long handle, ByteBuffer directOut, int maxMessages, long timeoutMs);
 
+    public static native int nativeAckSingle(long handle, long deliveryTag, boolean multiple);
+
     public static native int nativeAckBatch(long handle, long[] deliveryTags, boolean multiple);
 
     public static native int nativeNackBatch(long handle, long[] deliveryTags, boolean requeue);

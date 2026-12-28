@@ -2,6 +2,7 @@ package com.reactor.rust.otlp;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -13,6 +14,7 @@ import java.util.Locale;
  */
 public final class NativeOtlpBridge {
     public static final int EXPECTED_ABI_VERSION = 1;
+    public static final int PACKED_OTLP_MAGIC = 0x524F_5431; // "ROT1"
     private static volatile boolean loaded;
 
     private NativeOtlpBridge() {}
@@ -67,6 +69,8 @@ public final class NativeOtlpBridge {
     public static native int nativeRecordSpan(
             long handle, String traceId, String spanId, String parentSpanId,
             String name, int kind, long startNanos, long endNanos, int statusCode, String attrsJson);
+
+    public static native int nativeRecordSpanBatch(long handle, ByteBuffer directBuf, int len);
 
     public static native int nativeRecordMetric(
             long handle, String name, boolean isHistogram, double value, String attrsJson);

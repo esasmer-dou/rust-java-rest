@@ -1,5 +1,8 @@
 package com.reactor.rust.amqp;
 
+import com.reactor.rust.util.BoundedDirectBufferPool;
+import com.reactor.rust.util.Utf8ByteStringCache;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -12,18 +15,17 @@ import java.util.Objects;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Pure-Rust-backed AMQP 0-9-1 client (RabbitMQ).
- * Rust owns sockets, framing, heartbeats, reconnects, topology restore, publisher confirms,
- * and prefetch buffering; Java submits/polls packed batches over JNI.
+ * Pure-Rust-backed AMQP 0-9-1 client (RabbitMQ) using a Virtual-Thread-safe bounded
+ * direct buffer pool, zero-intermediate-copy wire encoding, fire-and-forget acks,
+ * and metadata string caching over JNI (K-001).
  */
 public final class RustAmqpClient implements AutoCloseable {
-    private static final int INITIAL_BUF_BYTES = 131_072;
-
     private final long handle;
     private final ByteBuffer pollBuffer;
+    private final Utf8ByteStringCache metaCache = new Utf8ByteStringCache();
+    private final BoundedDirectBufferPool pubPool =
+            new BoundedDirectBufferPool(131_072, 262_144, 16);
     private final AtomicBoolean closed = new AtomicBoolean(false);
-    private final ThreadLocal<ByteBuffer> pubScratch =
-            ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(INITIAL_BUF_BYTES).order(ByteOrder.BIG_ENDIAN));
 
     private RustAmqpClient(long handle, int pollBufferBytes) {
         this.handle = handle;
@@ -69,34 +71,38 @@ public final class RustAmqpClient implements AutoCloseable {
         if (messages.isEmpty()) return 0L;
         ensureOpen();
         int needed = estimatePublishBytes(messages);
-        ByteBuffer buf = pubScratch.get();
-        if (buf.capacity() < needed) {
-            buf = ByteBuffer.allocateDirect(Math.max(needed, buf.capacity() * 2)).order(ByteOrder.BIG_ENDIAN);
-            pubScratch.set(buf);
-        }
-        buf.clear();
-        buf.putInt(NativeAmqpBridge.PACKED_AMQP_MAGIC);
-        buf.putInt(messages.size());
-        for (AmqpMessage.Outbound m : messages) {
-            putShortString(buf, m.exchange());
-            putShortString(buf, m.routingKey());
-            putShortString(buf, m.contentType());
-            putShortString(buf, m.correlationId());
-            putShortString(buf, m.messageId());
-            buf.put((byte) (m.deliveryMode() & 0xFF));
-            buf.putShort((short) m.headers().size());
-            for (Map.Entry<String, String> h : m.headers().entrySet()) {
-                putShortString(buf, h.getKey());
-                byte[] vb = (h.getValue() == null ? "" : h.getValue()).getBytes(StandardCharsets.UTF_8);
-                buf.putInt(vb.length);
-                buf.put(vb);
+        ByteBuffer buf = pubPool.borrow(needed);
+        try {
+            buf.putInt(NativeAmqpBridge.PACKED_AMQP_MAGIC);
+            buf.putInt(messages.size());
+            for (AmqpMessage.Outbound m : messages) {
+                BoundedDirectBufferPool.putShortUtf8(buf, m.exchange());
+                BoundedDirectBufferPool.putShortUtf8(buf, m.routingKey());
+                BoundedDirectBufferPool.putShortUtf8(buf, m.contentType());
+                BoundedDirectBufferPool.putShortUtf8(buf, m.correlationId());
+                BoundedDirectBufferPool.putShortUtf8(buf, m.messageId());
+                buf.put((byte) (m.deliveryMode() & 0xFF));
+                Map<String, String> hdrs = m.headers();
+                buf.putShort((short) hdrs.size());
+                if (!hdrs.isEmpty()) {
+                    for (Map.Entry<String, String> h : hdrs.entrySet()) {
+                        BoundedDirectBufferPool.putShortUtf8(buf, h.getKey());
+                        int vlenPos = buf.position();
+                        buf.putInt(0);
+                        int vlen = BoundedDirectBufferPool.putUtf8Bytes(buf, h.getValue());
+                        buf.putInt(vlenPos, vlen);
+                    }
+                }
+                byte[] body = m.body();
+                buf.putInt(body.length);
+                buf.put(body);
             }
-            buf.putInt(m.body().length);
-            buf.put(m.body());
+            long sent = NativeAmqpBridge.nativePublishBatch(handle, buf, buf.position(), waitConfirm);
+            if (sent < 0) throw new IllegalStateException("AMQP publish batch failed");
+            return sent;
+        } finally {
+            pubPool.release(buf);
         }
-        long sent = NativeAmqpBridge.nativePublishBatch(handle, buf, buf.position(), waitConfirm);
-        if (sent < 0) throw new IllegalStateException("AMQP publish batch failed");
-        return sent;
     }
 
     public synchronized List<AmqpMessage.Delivery> pollBatch(int maxMessages, long timeoutMs) {
@@ -108,12 +114,20 @@ public final class RustAmqpClient implements AutoCloseable {
     }
 
     public void ack(long deliveryTag) {
-        ackBatch(new long[]{deliveryTag}, false);
+        ack(deliveryTag, false);
+    }
+
+    public void ack(long deliveryTag, boolean multiple) {
+        if (closed.get()) return;
+        int rc = NativeAmqpBridge.nativeAckSingle(handle, deliveryTag, multiple);
+        if (rc != 0) throw new IllegalStateException("AMQP ack failed: rc=" + rc);
     }
 
     public void ackBatch(long[] deliveryTags, boolean multiple) {
         if (deliveryTags == null || deliveryTags.length == 0 || closed.get()) return;
-        int rc = NativeAmqpBridge.nativeAckBatch(handle, deliveryTags, multiple);
+        int rc = deliveryTags.length == 1
+                ? NativeAmqpBridge.nativeAckSingle(handle, deliveryTags[0], multiple)
+                : NativeAmqpBridge.nativeAckBatch(handle, deliveryTags, multiple);
         if (rc != 0) throw new IllegalStateException("AMQP ack failed: rc=" + rc);
     }
 
@@ -148,14 +162,7 @@ public final class RustAmqpClient implements AutoCloseable {
         return s == null ? 0 : s.length() * 3;
     }
 
-    private static void putShortString(ByteBuffer buf, String s) {
-        byte[] b = (s == null ? "" : s).getBytes(StandardCharsets.UTF_8);
-        if (b.length > 255) throw new IllegalArgumentException("AMQP short string exceeds 255 bytes");
-        buf.put((byte) b.length);
-        buf.put(b);
-    }
-
-    private static List<AmqpMessage.Delivery> unpackDeliveries(ByteBuffer buf, int written) {
+    private List<AmqpMessage.Delivery> unpackDeliveries(ByteBuffer buf, int written) {
         buf.position(0).limit(written);
         int magic = buf.getInt();
         if (magic != NativeAmqpBridge.PACKED_AMQP_MAGIC) {
@@ -166,16 +173,16 @@ public final class RustAmqpClient implements AutoCloseable {
         for (int i = 0; i < count; i++) {
             long tag = buf.getLong();
             boolean redelivered = buf.get() != 0;
-            String exchange = readShortString(buf);
-            String rk = readShortString(buf);
-            String ct = readShortString(buf);
+            String exchange = metaCache.readU8String(buf);
+            String rk = metaCache.readU8String(buf);
+            String ct = metaCache.readU8String(buf);
             String cid = readShortString(buf);
             String mid = readShortString(buf);
             int dm = buf.get() & 0xFF;
             int hcount = buf.getShort() & 0xFFFF;
             Map<String, String> hdrs = hcount == 0 ? Collections.emptyMap() : new LinkedHashMap<>(hcount);
             for (int h = 0; h < hcount; h++) {
-                String k = readShortString(buf);
+                String k = metaCache.readU8String(buf);
                 int vlen = buf.getInt();
                 byte[] vb = new byte[vlen];
                 buf.get(vb);
@@ -191,6 +198,7 @@ public final class RustAmqpClient implements AutoCloseable {
 
     private static String readShortString(ByteBuffer buf) {
         int len = buf.get() & 0xFF;
+        if (len == 0) return "";
         byte[] b = new byte[len];
         buf.get(b);
         return new String(b, StandardCharsets.UTF_8);
@@ -199,6 +207,7 @@ public final class RustAmqpClient implements AutoCloseable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            pubPool.clear();
             NativeAmqpBridge.nativeClose(handle);
         }
     }

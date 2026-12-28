@@ -60,12 +60,23 @@ class OAuth2ClientCredentialsProviderTest {
         pool.shutdownNow();
         assertEquals(1, fetches.get());
 
-        // Advance clock past (120 - 30 = 90s) proactive skew window -> triggers refresh
+        // Advance clock into (120 - 30 = 90s..120s) proactive skew window:
+        // stale-while-revalidate returns still-valid tok-1 immediately at 0ms while refreshing tok-2 off-thread.
         clockInstant.set(clockInstant.get().plusSeconds(95));
+        assertEquals("Bearer tok-1", provider.currentAuthorizationHeader());
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+        while (!"Bearer tok-2".equals(provider.currentAuthorizationHeader()) && System.nanoTime() < deadline) {
+            Thread.sleep(10L);
+        }
+        assertEquals(2, fetches.get());
         Map<String, String> headers = new HashMap<>();
         provider.contribute(headers::put);
         assertEquals("Bearer tok-2", headers.get("Authorization"));
-        assertEquals(2, fetches.get());
+
+        // Advance clock past hard expiry -> forces synchronous blocking refresh to tok-3
+        clockInstant.set(clockInstant.get().plusSeconds(300));
+        assertEquals("Bearer tok-3", provider.currentAuthorizationHeader());
+        assertEquals(3, fetches.get());
 
         OAuth2ClientCredentialsProvider.TokenResponse parsed =
                 OAuth2ClientCredentialsProvider.parseTokenJson("{\"access_token\":\"abc123\",\"expires_in\":3600}");

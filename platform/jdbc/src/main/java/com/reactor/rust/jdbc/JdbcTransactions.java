@@ -10,12 +10,13 @@ public final class JdbcTransactions {
     private final DataSource dataSource;
     private final Runnable beforeBorrow;
     private final int defaultIsolation;
+    private final boolean assumePoolDefaults;
 
-    public JdbcTransactions(DataSource dataSource) { this(dataSource, null, 0); }
+    public JdbcTransactions(DataSource dataSource) { this(dataSource, null, 0, false); }
 
     /** Optional repository preparation runs on explicit execution, never during construction. */
     public JdbcTransactions(DataSource dataSource, Runnable beforeBorrow) {
-        this(dataSource, beforeBorrow, 0);
+        this(dataSource, beforeBorrow, 0, false);
     }
 
     /**
@@ -23,16 +24,41 @@ public final class JdbcTransactions {
      * per-transaction {@code getTransactionIsolation()} round-trip when {@link Options#isolation()} matches.
      */
     public JdbcTransactions(DataSource dataSource, Runnable beforeBorrow, int defaultIsolation) {
+        this(dataSource, beforeBorrow, defaultIsolation, false);
+    }
+
+    /**
+     * Full constructor allowing trusted connection pools that guarantee idle connections arrive with
+     * {@code autoCommit=true}, {@code readOnly=false}, and {@code defaultIsolation} to skip redundant
+     * per-transaction {@code getAutoCommit()}/{@code isReadOnly()}/{@code getTransactionIsolation()} checks.
+     */
+    public JdbcTransactions(
+            DataSource dataSource,
+            Runnable beforeBorrow,
+            int defaultIsolation,
+            boolean assumePoolDefaults) {
         this.dataSource = Objects.requireNonNull(dataSource);
         this.beforeBorrow = beforeBorrow;
         if (defaultIsolation != 0 && !isSupportedIsolation(defaultIsolation)) {
             throw new IllegalArgumentException("Unsupported default transaction isolation");
         }
+        if (assumePoolDefaults && defaultIsolation == 0) {
+            throw new IllegalArgumentException("assumePoolDefaults requires an explicit defaultIsolation");
+        }
         this.defaultIsolation = defaultIsolation;
+        this.assumePoolDefaults = assumePoolDefaults;
     }
 
     public static JdbcTransactions withDefaultIsolation(DataSource dataSource, int defaultIsolation) {
-        return new JdbcTransactions(dataSource, null, defaultIsolation);
+        return new JdbcTransactions(dataSource, null, defaultIsolation, false);
+    }
+
+    /**
+     * Fast-path factory for connection pools (e.g. HikariCP / Agroal) that reset returned connections
+     * to {@code autoCommit=true}, {@code readOnly=false}, and {@code defaultIsolation}.
+     */
+    public static JdbcTransactions pooled(DataSource dataSource, int defaultIsolation) {
+        return new JdbcTransactions(dataSource, null, defaultIsolation, true);
     }
 
     public <T> T execute(Options options, Work<T> work) throws Exception {
@@ -40,9 +66,9 @@ public final class JdbcTransactions {
         Objects.requireNonNull(work);
         if (beforeBorrow != null) beforeBorrow.run();
         try (Connection connection = dataSource.getConnection()) {
-            boolean autoCommit = connection.getAutoCommit();
+            boolean autoCommit = assumePoolDefaults || connection.getAutoCommit();
             if (!autoCommit) throw new SQLException("Expected an idle auto-commit connection; pass the existing JdbcSession to nested work");
-            boolean readOnly = connection.isReadOnly();
+            boolean readOnly = !assumePoolDefaults && connection.isReadOnly();
             boolean changedReadOnly = options.readOnly() != readOnly;
             int isolation = (defaultIsolation != 0 && options.isolation() == defaultIsolation)
                     ? defaultIsolation

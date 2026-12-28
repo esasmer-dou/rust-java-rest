@@ -3,7 +3,7 @@
   "owner": "esasmer-dou",
   "groupId": "com.reactor",
   "versions": {
-    "rest": "4.18.0",
+    "rest": "4.19.0",
     "cache": "0.17.0",
     "dubbo": "0.17.0",
     "dubboSpringBoot": "0.16.0",

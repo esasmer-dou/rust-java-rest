@@ -67,7 +67,13 @@ class AmqpStarterTest {
                 long[] tags = received.stream().mapToLong(AmqpMessage.Delivery::deliveryTag).toArray();
                 client.ackBatch(tags, false);
 
+                long ackDeadline = System.currentTimeMillis() + 2_000L;
                 String prom = client.metricsPrometheus();
+                while (!prom.contains("reactor_amqp_acked_messages_total 24")
+                        && System.currentTimeMillis() < ackDeadline) {
+                    Thread.sleep(5L);
+                    prom = client.metricsPrometheus();
+                }
                 assertTrue(prom.contains("reactor_amqp_published_messages_total 24"));
                 assertTrue(prom.contains("reactor_amqp_confirmed_messages_total 24"));
                 assertTrue(prom.contains("reactor_amqp_acked_messages_total 24"));

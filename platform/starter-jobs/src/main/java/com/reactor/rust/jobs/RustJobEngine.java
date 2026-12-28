@@ -1,8 +1,10 @@
 package com.reactor.rust.jobs;
 
+import com.reactor.rust.util.BoundedDirectBufferPool;
+import com.reactor.rust.util.Utf8ByteStringCache;
+
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -14,14 +16,15 @@ import java.util.function.Consumer;
 
 /**
  * Pure-Rust-backed background job, cron, WAL durability, retry & DLQ engine.
- * Rust runs the timing wheel, cron parser, WAL persistence, retry backoff, and DLQ;
- * Java registers business handlers and processes batched ready jobs.
+ * Uses a Virtual-Thread-safe bounded off-heap buffer pool, batched WAL group-commit,
+ * and batched completion over JNI (K-001).
  */
 public final class RustJobEngine implements AutoCloseable {
     private final long handle;
     private final ByteBuffer pollBuffer;
-    private final ThreadLocal<ByteBuffer> enqueueScratch =
-            ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(131_072).order(ByteOrder.BIG_ENDIAN));
+    private final BoundedDirectBufferPool enqueuePool =
+            new BoundedDirectBufferPool(131_072, 262_144, 16);
+    private final Utf8ByteStringCache jobTypeCache = new Utf8ByteStringCache();
     private final Map<String, Consumer<JobsConfig.ReadyJob>> handlers = new ConcurrentHashMap<>();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile Thread dispatcherThread;
@@ -79,27 +82,26 @@ public final class RustJobEngine implements AutoCloseable {
             needed += 32 + s.jobType().length() * 3
                     + (s.dedupKey() == null ? 0 : s.dedupKey().length() * 3) + s.payload().length;
         }
-        ByteBuffer buf = enqueueScratch.get();
-        if (buf.capacity() < needed) {
-            buf = ByteBuffer.allocateDirect(Math.max(needed, buf.capacity() * 2)).order(ByteOrder.BIG_ENDIAN);
-            enqueueScratch.set(buf);
+        ByteBuffer buf = enqueuePool.borrow(needed);
+        try {
+            buf.putInt(NativeJobsBridge.PACKED_JOBS_MAGIC);
+            buf.putInt(specs.size());
+            for (JobsConfig.JobSpec s : specs) {
+                BoundedDirectBufferPool.putU16Utf8(buf, s.jobType());
+                buf.putLong(s.delayMs());
+                buf.putInt(s.priority());
+                buf.putInt(s.maxAttempts());
+                buf.putLong(s.backoffMs());
+                BoundedDirectBufferPool.putU16Utf8(buf, s.dedupKey());
+                buf.putInt(s.payload().length);
+                buf.put(s.payload());
+            }
+            long accepted = NativeJobsBridge.nativeEnqueueBatch(handle, buf, buf.position());
+            if (accepted < 0) throw new IllegalStateException("Failed to enqueue job batch");
+            return accepted;
+        } finally {
+            enqueuePool.release(buf);
         }
-        buf.clear();
-        buf.putInt(NativeJobsBridge.PACKED_JOBS_MAGIC);
-        buf.putInt(specs.size());
-        for (JobsConfig.JobSpec s : specs) {
-            putStr(buf, s.jobType());
-            buf.putLong(s.delayMs());
-            buf.putInt(s.priority());
-            buf.putInt(s.maxAttempts());
-            buf.putLong(s.backoffMs());
-            putStr(buf, s.dedupKey() == null ? "" : s.dedupKey());
-            buf.putInt(s.payload().length);
-            buf.put(s.payload());
-        }
-        long accepted = NativeJobsBridge.nativeEnqueueBatch(handle, buf, buf.position());
-        if (accepted < 0) throw new IllegalStateException("Failed to enqueue job batch");
-        return accepted;
     }
 
     public synchronized List<JobsConfig.ReadyJob> pollReady(int maxJobs, long timeoutMs) {
@@ -112,6 +114,12 @@ public final class RustJobEngine implements AutoCloseable {
 
     public void complete(long jobId) {
         if (!closed.get()) NativeJobsBridge.nativeCompleteJob(handle, jobId);
+    }
+
+    /** Completes a batch of job IDs in a single JNI call + single WAL group-commit. */
+    public int completeBatch(long[] jobIds) {
+        if (closed.get() || jobIds == null || jobIds.length == 0) return 0;
+        return Math.max(0, NativeJobsBridge.nativeCompleteBatch(handle, jobIds));
     }
 
     /** Returns true if scheduled for retry, false if moved to DLQ. */
@@ -130,13 +138,17 @@ public final class RustJobEngine implements AutoCloseable {
         return Math.max(0, NativeJobsBridge.nativeReplayDlq(handle, maxCount));
     }
 
-    /** Starts a lightweight Java dispatcher thread invoking registered handlers for Rust-scheduled batches. */
+    /** Starts a lightweight Java dispatcher thread invoking registered handlers and batch-completing jobs. */
     public synchronized void startDispatcher(int batchSize, long pollTimeoutMs) {
         ensureOpen();
         if (dispatcherThread != null) return;
         Thread t = new Thread(() -> {
+            long[] okIds = new long[Math.max(16, batchSize)];
             while (!closed.get() && !Thread.currentThread().isInterrupted()) {
                 List<JobsConfig.ReadyJob> batch = pollReady(batchSize, pollTimeoutMs);
+                if (batch.isEmpty()) continue;
+                if (okIds.length < batch.size()) okIds = new long[batch.size()];
+                int okCount = 0;
                 for (JobsConfig.ReadyJob job : batch) {
                     Consumer<JobsConfig.ReadyJob> handler = handlers.get(job.jobType());
                     if (handler == null) {
@@ -145,10 +157,17 @@ public final class RustJobEngine implements AutoCloseable {
                     }
                     try {
                         handler.accept(job);
-                        complete(job.id());
+                        okIds[okCount++] = job.id();
                     } catch (RuntimeException ex) {
                         fail(job.id(), ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage(), true);
                     }
+                }
+                if (okCount == okIds.length) {
+                    completeBatch(okIds);
+                } else if (okCount > 0) {
+                    long[] slice = new long[okCount];
+                    System.arraycopy(okIds, 0, slice, 0, okCount);
+                    completeBatch(slice);
                 }
             }
         }, "reactor-jobs-dispatch");
@@ -166,13 +185,7 @@ public final class RustJobEngine implements AutoCloseable {
         if (closed.get()) throw new IllegalStateException("RustJobEngine is closed");
     }
 
-    private static void putStr(ByteBuffer buf, String s) {
-        byte[] b = s.getBytes(StandardCharsets.UTF_8);
-        buf.putShort((short) b.length);
-        buf.put(b);
-    }
-
-    private static List<JobsConfig.ReadyJob> unpackReady(ByteBuffer buf, int written) {
+    private List<JobsConfig.ReadyJob> unpackReady(ByteBuffer buf, int written) {
         buf.position(0).limit(written);
         int magic = buf.getInt();
         if (magic != NativeJobsBridge.PACKED_JOBS_MAGIC) {
@@ -182,10 +195,7 @@ public final class RustJobEngine implements AutoCloseable {
         List<JobsConfig.ReadyJob> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             long id = buf.getLong();
-            int tlen = buf.getShort() & 0xFFFF;
-            byte[] tb = new byte[tlen];
-            buf.get(tb);
-            String jt = new String(tb, StandardCharsets.UTF_8);
+            String jt = jobTypeCache.readU16String(buf);
             int attempt = buf.getInt();
             int maxAttempts = buf.getInt();
             int priority = buf.getInt();
@@ -200,6 +210,7 @@ public final class RustJobEngine implements AutoCloseable {
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
+            enqueuePool.clear();
             NativeJobsBridge.nativeShutdown(handle);
             Thread t = dispatcherThread;
             if (t != null) {

@@ -2,11 +2,12 @@ package com.reactor.rust.security;
 
 import com.reactor.rust.exception.UnauthorizedException;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
+import java.net.HttpURLConnection;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.security.AlgorithmParameters;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
@@ -20,7 +21,6 @@ import java.security.spec.EdECPublicKeySpec;
 import java.security.spec.NamedParameterSpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.time.Clock;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
@@ -29,6 +29,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -44,6 +45,14 @@ import java.util.function.Function;
  * Request threads never block on network I/O and never hold locks.</p>
  */
 public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable {
+    private static final int MAX_JWKS_RESPONSE_BYTES = 512 * 1024;
+    private static final ScheduledExecutorService SHARED_SCHEDULER =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "reactor-jwks-refresh");
+                t.setDaemon(true);
+                return t;
+            });
+
     private final String jwksUrl;
     private final JwtVerificationPolicy policy;
     private final Clock clock;
@@ -56,7 +65,8 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
     private final AtomicLong successfulRefreshes = new AtomicLong(0L);
     private final AtomicLong failedRefreshes = new AtomicLong(0L);
     private final AtomicBoolean refreshing = new AtomicBoolean(false);
-    private final ScheduledExecutorService scheduler;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final ScheduledFuture<?> refreshTask;
 
     public record Options(
             String jwksUrl,
@@ -99,12 +109,7 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
         // Fail-fast initial load so startup validates connectivity & JWKS schema.
         refreshNow();
 
-        this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
-            Thread t = new Thread(r, "reactor-jwks-refresh");
-            t.setDaemon(true);
-            return t;
-        });
-        this.scheduler.scheduleWithFixedDelay(
+        this.refreshTask = SHARED_SCHEDULER.scheduleWithFixedDelay(
                 this::tryBackgroundRefresh,
                 options.refreshIntervalMs(),
                 options.refreshIntervalMs(),
@@ -146,16 +151,16 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
     }
 
     private void maybeTriggerCooldownRefresh() {
+        if (closed.get()) return;
         long now = clock.millis();
         long prev = lastRefreshAttemptMs.get();
         if (now - prev < minRefreshCooldownMs) return;
         if (!lastRefreshAttemptMs.compareAndSet(prev, now)) return;
-        if (scheduler.isShutdown()) return;
-        scheduler.execute(this::tryBackgroundRefresh);
+        SHARED_SCHEDULER.execute(this::tryBackgroundRefresh);
     }
 
     private void tryBackgroundRefresh() {
-        if (!refreshing.compareAndSet(false, true)) return;
+        if (closed.get() || !refreshing.compareAndSet(false, true)) return;
         try {
             refreshNow();
         } catch (RuntimeException ignored) {
@@ -167,24 +172,31 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
     }
 
     private static Function<String, String> defaultFetcher(Options options) {
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(Math.max(200L, options.connectTimeoutMs())))
-                .build();
-        Duration reqTimeout = Duration.ofMillis(Math.max(200L, options.requestTimeoutMs()));
+        int connectMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, options.connectTimeoutMs()));
+        int readMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, options.requestTimeoutMs()));
         return url -> {
+            HttpURLConnection conn = null;
             try {
-                HttpRequest req = HttpRequest.newBuilder(URI.create(url))
-                        .timeout(reqTimeout)
-                        .header("Accept", "application/json")
-                        .GET()
-                        .build();
-                HttpResponse<String> resp = client.send(req, HttpResponse.BodyHandlers.ofString());
-                if (resp.statusCode() < 200 || resp.statusCode() >= 300) {
-                    throw new IllegalStateException("JWKS fetch failed HTTP " + resp.statusCode());
+                conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(connectMs);
+                conn.setReadTimeout(readMs);
+                conn.setRequestProperty("Accept", "application/json");
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    throw new IllegalStateException("JWKS fetch failed HTTP " + status);
                 }
-                return resp.body();
-            } catch (Exception e) {
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] raw = in.readNBytes(MAX_JWKS_RESPONSE_BYTES + 1);
+                    if (raw.length > MAX_JWKS_RESPONSE_BYTES) {
+                        throw new IllegalStateException("JWKS response exceeds " + MAX_JWKS_RESPONSE_BYTES + " bytes");
+                    }
+                    return new String(raw, StandardCharsets.UTF_8);
+                }
+            } catch (IOException e) {
                 throw new IllegalStateException("JWKS fetch error: " + e.getMessage(), e);
+            } finally {
+                if (conn != null) conn.disconnect();
             }
         };
     }
@@ -348,6 +360,8 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
 
     @Override
     public void close() {
-        scheduler.shutdownNow();
+        if (closed.compareAndSet(false, true)) {
+            refreshTask.cancel(false);
+        }
     }
 }

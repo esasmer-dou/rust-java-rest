@@ -92,6 +92,8 @@ public final class NativeJobsBridge {
 
     public static native int nativeCompleteJob(long handle, long jobId);
 
+    public static native int nativeCompleteBatch(long handle, long[] jobIds);
+
     public static native int nativeFailJob(long handle, long jobId, String errorMsg, boolean retryable);
 
     public static native int nativeCancelJob(long handle, long jobId);

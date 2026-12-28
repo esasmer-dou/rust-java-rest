@@ -1,5 +1,7 @@
 package com.reactor.rust.kafka;
 
+import com.reactor.rust.util.Utf8ByteStringCache;
+
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -25,6 +27,7 @@ public final class RustKafkaConsumer implements AutoCloseable {
 
     private final long handle;
     private final ByteBuffer pollBuffer;
+    private final Utf8ByteStringCache stringCache = new Utf8ByteStringCache();
     private final AtomicBoolean closed = new AtomicBoolean(false);
 
     private RustKafkaConsumer(long handle, int pollBufferBytes) {
@@ -122,7 +125,7 @@ public final class RustKafkaConsumer implements AutoCloseable {
 
     public record TopicPartition(String topic, int partition) {}
 
-    private static List<KafkaRecord> unpackBatch(ByteBuffer buf, int written) {
+    private List<KafkaRecord> unpackBatch(ByteBuffer buf, int written) {
         buf.position(0).limit(written);
         int magic = buf.getInt();
         if (magic != NativeKafkaBridge.PACKED_BATCH_MAGIC) {
@@ -131,7 +134,7 @@ public final class RustKafkaConsumer implements AutoCloseable {
         int count = buf.getInt();
         List<KafkaRecord> out = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            String topic = readShortString(buf);
+            String topic = stringCache.readU16String(buf);
             int partition = buf.getInt();
             long offset = buf.getLong();
             long ts = buf.getLong();
@@ -140,20 +143,13 @@ public final class RustKafkaConsumer implements AutoCloseable {
             int hdrCount = buf.getShort() & 0xFFFF;
             Map<String, byte[]> headers = hdrCount == 0 ? Collections.emptyMap() : new LinkedHashMap<>(hdrCount);
             for (int h = 0; h < hdrCount; h++) {
-                String hk = readShortString(buf);
+                String hk = stringCache.readU16String(buf);
                 byte[] hv = readNullableBytes(buf);
                 headers.put(hk, hv == null ? new byte[0] : hv);
             }
             out.add(new KafkaRecord(topic, partition, offset, ts, key, value, headers));
         }
         return out;
-    }
-
-    private static String readShortString(ByteBuffer buf) {
-        int len = buf.getShort() & 0xFFFF;
-        byte[] bytes = new byte[len];
-        buf.get(bytes);
-        return new String(bytes, StandardCharsets.UTF_8);
     }
 
     private static byte[] readNullableBytes(ByteBuffer buf) {
