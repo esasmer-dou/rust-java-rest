@@ -29,6 +29,9 @@ Thumbs.db
 !src/main/resources/native/**/*.dll
 !src/main/resources/native/**/*.dylib
 !src/main/resources/rust_hyper.dll
+!platform/starter-*/src/main/resources/native/**/*.so
+!platform/starter-*/src/main/resources/native/**/*.dll
+!platform/starter-*/src/main/resources/native/**/*.dylib
 
 # Logs
 *.log
