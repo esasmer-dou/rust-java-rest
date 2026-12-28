@@ -128,16 +128,18 @@ class JdbcRepositoryProcessorTest {
             assertTrue(success, () -> "Compilation failed: " + diags.getDiagnostics());
         }
 
-        // Verify compile-time ordinal getters, static final mappers, wasNull helper, and queryMapped fallback
+        // Verify zero-lambda generation, compile-time ordinal getters, single-read wasNull, SELECT * findColumn, and batch
         String generatedRepo = Files.readString(genDir.resolve("demo/OrderRepository_ReactorJdbcImpl.java"));
-        assertTrue(generatedRepo.contains("rs.getLong(1)"), "Expected compile-time ordinal rs.getLong(1)");
-        assertTrue(generatedRepo.contains("rs.getString(2)"), "Expected compile-time ordinal rs.getString(2)");
-        assertTrue(generatedRepo.contains("_getLong(rs, 3)"), "Expected single-read wasNull _getLong(rs, 3)");
-        assertTrue(generatedRepo.contains("_getBoolean(rs, 4)"), "Expected single-read wasNull _getBoolean(rs, 4)");
-        assertTrue(generatedRepo.contains("private static final JdbcSession.Mapper<"), "Expected hoisted static mapper");
-        assertTrue(generatedRepo.contains("session.queryMapped("), "Expected queryMapped ordinal binding for SELECT *");
-        assertTrue(generatedRepo.contains("session.updateBatch("), "Expected updateBatch for List<OrderRow>");
-        assertFalse(generatedRepo.contains("rs.getObject("), "Double lookup rs.getObject() must be eliminated");
+        String generatedTx = Files.readString(genDir.resolve("demo/OrderService_Transactional.java"));
+        assertFalse(generatedRepo.contains("->"), "Generated repository must emit ZERO lambdas (zero $$Lambda classes)");
+        assertFalse(generatedTx.contains("->"), "Generated @Transactional wrapper must emit ZERO lambdas");
+        assertTrue(generatedRepo.contains("_rs.getLong(1)"), "Expected compile-time ordinal _rs.getLong(1)");
+        assertTrue(generatedRepo.contains("_rs.getString(2)"), "Expected compile-time ordinal _rs.getString(2)");
+        assertTrue(generatedRepo.contains("_getLong(_rs, 3)"), "Expected single-read wasNull _getLong(_rs, 3)");
+        assertTrue(generatedRepo.contains("_getBoolean(_rs, 4)"), "Expected single-read wasNull _getBoolean(_rs, 4)");
+        assertTrue(generatedRepo.contains("_rs.findColumn("), "Expected one-time findColumn ordinal binding for SELECT *");
+        assertTrue(generatedRepo.contains("_ps.addBatch()"), "Expected direct zero-lambda JDBC batching for List<OrderRow>");
+        assertFalse(generatedRepo.contains("getObject("), "Double lookup getObject() must be eliminated");
 
         // Execute generated zero-reflection repository & transactional wrapper against real H2 DB
         JdbcDataSource ds = new JdbcDataSource();

@@ -64,61 +64,144 @@ public final class JdbcTransactions {
     public <T> T execute(Options options, Work<T> work) throws Exception {
         Objects.requireNonNull(options);
         Objects.requireNonNull(work);
+        ManagedTx tx = openManaged(options);
+        try {
+            T result = work.run(tx.session());
+            tx.commit();
+            return result;
+        } catch (Throwable error) {
+            tx.recordFailure(error);
+            throw error;
+        } finally {
+            tx.finish();
+        }
+    }
+
+    /** Zero-lambda scoped transaction handle used by compile-time generated repositories and @Transactional wrappers. */
+    ManagedTx openManaged(Options options) throws Exception {
+        Objects.requireNonNull(options);
         if (beforeBorrow != null) beforeBorrow.run();
-        try (Connection connection = dataSource.getConnection()) {
-            boolean autoCommit = assumePoolDefaults || connection.getAutoCommit();
+        Connection connection = dataSource.getConnection();
+        boolean autoCommit = true;
+        boolean readOnly = false;
+        int isolation = options.isolation();
+        boolean appliedReadOnly = false;
+        boolean appliedIsolation = false;
+        boolean transactionStarted = false;
+        try {
+            autoCommit = assumePoolDefaults || connection.getAutoCommit();
             if (!autoCommit) throw new SQLException("Expected an idle auto-commit connection; pass the existing JdbcSession to nested work");
-            boolean readOnly = !assumePoolDefaults && connection.isReadOnly();
+            readOnly = !assumePoolDefaults && connection.isReadOnly();
             boolean changedReadOnly = options.readOnly() != readOnly;
-            int isolation = (defaultIsolation != 0 && options.isolation() == defaultIsolation)
+            isolation = (defaultIsolation != 0 && options.isolation() == defaultIsolation)
                     ? defaultIsolation
                     : connection.getTransactionIsolation();
             boolean changedIsolation = options.isolation() != isolation;
+            if (changedReadOnly) {
+                connection.setReadOnly(options.readOnly());
+                appliedReadOnly = true;
+            }
+            if (changedIsolation) {
+                connection.setTransactionIsolation(options.isolation());
+                appliedIsolation = true;
+            }
+            connection.setAutoCommit(false);
+            transactionStarted = true;
             JdbcSession session = new JdbcSession(connection, options.queryTimeoutSeconds());
-            Throwable failure = null;
-            boolean appliedReadOnly = false;
-            boolean appliedIsolation = false;
-            boolean transactionStarted = false;
-            boolean rollbackFailed = false;
+            return new ManagedTx(connection, session, autoCommit, readOnly, isolation, appliedReadOnly, appliedIsolation);
+        } catch (Throwable setupError) {
             try {
-                if (changedReadOnly) {
-                    connection.setReadOnly(options.readOnly());
-                    appliedReadOnly = true;
+                if (transactionStarted) connection.setAutoCommit(autoCommit);
+                if (appliedIsolation) connection.setTransactionIsolation(isolation);
+                if (appliedReadOnly) connection.setReadOnly(readOnly);
+            } catch (Throwable reset) {
+                setupError.addSuppressed(reset);
+            }
+            try { connection.close(); } catch (Throwable close) { setupError.addSuppressed(close); }
+            throw setupError;
+        }
+    }
+
+    static final class ManagedTx {
+        private final Connection connection;
+        private final JdbcSession session;
+        private final boolean autoCommit;
+        private final boolean readOnly;
+        private final int isolation;
+        private final boolean appliedReadOnly;
+        private final boolean appliedIsolation;
+        private boolean committed;
+        private boolean rollbackFailed;
+        private Throwable failure;
+
+        ManagedTx(
+                Connection connection,
+                JdbcSession session,
+                boolean autoCommit,
+                boolean readOnly,
+                int isolation,
+                boolean appliedReadOnly,
+                boolean appliedIsolation) {
+            this.connection = connection;
+            this.session = session;
+            this.autoCommit = autoCommit;
+            this.readOnly = readOnly;
+            this.isolation = isolation;
+            this.appliedReadOnly = appliedReadOnly;
+            this.appliedIsolation = appliedIsolation;
+        }
+
+        JdbcSession session() { return session; }
+
+        void commit() throws SQLException {
+            connection.commit();
+            committed = true;
+        }
+
+        void recordFailure(Throwable error) {
+            this.failure = error;
+            if (!committed) {
+                try { connection.rollback(); }
+                catch (Throwable rollback) {
+                    error.addSuppressed(rollback);
+                    rollbackFailed = true;
                 }
-                if (changedIsolation) {
-                    connection.setTransactionIsolation(options.isolation());
-                    appliedIsolation = true;
+            }
+        }
+
+        void finish() throws Exception {
+            session.invalidate();
+            Throwable resetFailure = null;
+            // Never set autoCommit=true after a failed rollback: that could commit partial work.
+            if (rollbackFailed) {
+                try { connection.abort(Runnable::run); }
+                catch (Throwable abort) {
+                    if (failure != null) failure.addSuppressed(abort);
+                    else resetFailure = abort;
                 }
-                connection.setAutoCommit(false);
-                transactionStarted = true;
-                T result = work.run(session);
-                connection.commit();
-                return result;
-            } catch (Throwable error) {
-                failure = error;
-                if (transactionStarted) {
-                    try { connection.rollback(); }
-                    catch (Throwable rollback) { error.addSuppressed(rollback); rollbackFailed = true; }
-                }
-                throw error;
-            } finally {
-                session.invalidate();
-                // Never set autoCommit=true after a failed rollback: that could commit partial work.
-                if (rollbackFailed) {
+            } else {
+                try {
+                    connection.setAutoCommit(autoCommit);
+                    if (appliedIsolation) connection.setTransactionIsolation(isolation);
+                    if (appliedReadOnly) connection.setReadOnly(readOnly);
+                } catch (Throwable reset) {
                     try { connection.abort(Runnable::run); }
-                    catch (Throwable abort) { failure.addSuppressed(abort); }
-                } else {
-                    try {
-                        if (transactionStarted) connection.setAutoCommit(autoCommit);
-                        if (appliedIsolation) connection.setTransactionIsolation(isolation);
-                        if (appliedReadOnly) connection.setReadOnly(readOnly);
-                    } catch (Throwable reset) {
-                        try { connection.abort(Runnable::run); }
-                        catch (Throwable abort) { reset.addSuppressed(abort); }
-                        if (failure != null) failure.addSuppressed(reset);
-                        else throw reset;
-                    }
+                    catch (Throwable abort) { reset.addSuppressed(abort); }
+                    if (failure != null) failure.addSuppressed(reset);
+                    else resetFailure = reset;
                 }
+            }
+            try {
+                connection.close();
+            } catch (Throwable closeErr) {
+                if (failure != null) failure.addSuppressed(closeErr);
+                else if (resetFailure != null) resetFailure.addSuppressed(closeErr);
+                else resetFailure = closeErr;
+            }
+            if (resetFailure != null) {
+                if (resetFailure instanceof Exception ex) throw ex;
+                if (resetFailure instanceof Error err) throw err;
+                throw new RuntimeException(resetFailure);
             }
         }
     }

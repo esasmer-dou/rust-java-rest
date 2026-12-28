@@ -19,6 +19,20 @@ public final class JdbcSession {
         this.timeoutSeconds = timeoutSeconds;
     }
 
+    /** Opens a timeout-bound PreparedStatement on the active callback thread (zero-lambda generated repo fast path). */
+    public PreparedStatement openStatement(String sql) throws SQLException {
+        if (!active || owner != Thread.currentThread())
+            throw new IllegalStateException("JdbcSession is valid only on its transaction callback thread");
+        PreparedStatement statement = connection.prepareStatement(sql);
+        try {
+            statement.setQueryTimeout(timeoutSeconds);
+            return statement;
+        } catch (Throwable error) {
+            try { statement.close(); } catch (Throwable close) { error.addSuppressed(close); }
+            throw error;
+        }
+    }
+
     public int update(String sql, Binder binder) throws SQLException {
         try (PreparedStatement statement = prepare(sql, binder)) {
             return statement.executeUpdate();
@@ -49,7 +63,7 @@ public final class JdbcSession {
         return total;
     }
 
-    private static int sumBatchCounts(int[] counts) {
+    public static int sumBatchCounts(int[] counts) {
         int sum = 0;
         for (int count : counts) {
             if (count > 0) sum += count;

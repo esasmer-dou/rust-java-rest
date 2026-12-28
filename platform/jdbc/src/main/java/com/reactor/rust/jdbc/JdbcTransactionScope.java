@@ -7,10 +7,14 @@ import java.util.Objects;
  * Strictly scoped transaction propagation used by compile-time generated {@link JdbcRepository}
  * implementations and {@link Transactional} wrappers.
  *
- * <p>Never leaks a connection across threads or past a {@code try/finally} boundary.</p>
+ * <p>Never leaks a connection across threads or past a {@code try/finally} boundary.
+ * Provides both callback APIs ({@link #execute}, {@link #withSession}) and zero-lambda
+ * {@link TxHandle} entry points ({@link #enter}, {@link #enterSession}) for generated code.</p>
  */
 public final class JdbcTransactionScope {
     private static final ThreadLocal<ActiveTx> ACTIVE = new ThreadLocal<>();
+    private static final JdbcTransactions.Options DEFAULT_READ_15 = JdbcTransactions.Options.read(15);
+    private static final JdbcTransactions.Options DEFAULT_WRITE_15 = JdbcTransactions.Options.write(15);
 
     private record ActiveTx(JdbcSession session, boolean readOnly) {}
 
@@ -24,6 +28,45 @@ public final class JdbcTransactionScope {
         T get() throws Exception;
     }
 
+    /** Zero-lambda scoped transaction handle (borrowed from enclosing scope or owned standalone). */
+    public static final class TxHandle {
+        private final JdbcSession session;
+        private final JdbcTransactions.ManagedTx owned;
+        private final boolean pushedScope;
+
+        private TxHandle(JdbcSession session, JdbcTransactions.ManagedTx owned, boolean pushedScope) {
+            this.session = session;
+            this.owned = owned;
+            this.pushedScope = pushedScope;
+        }
+
+        public JdbcSession session() { return session; }
+
+        public void commit() throws SQLException {
+            if (owned != null) owned.commit();
+        }
+
+        public RuntimeException fail(Throwable error) {
+            if (owned != null) owned.recordFailure(error);
+            if (error instanceof RuntimeException re) return re;
+            if (error instanceof Error err) throw err;
+            return new JdbcRepositoryException("Repository query failed", error);
+        }
+
+        public void close() {
+            if (pushedScope) ACTIVE.remove();
+            if (owned != null) {
+                try {
+                    owned.finish();
+                } catch (RuntimeException re) {
+                    throw re;
+                } catch (Exception ex) {
+                    throw new JdbcRepositoryException("JDBC transaction cleanup failed", ex);
+                }
+            }
+        }
+    }
+
     private JdbcTransactionScope() {}
 
     /** Returns the active transaction session on this thread, or null if none is active. */
@@ -32,41 +75,65 @@ public final class JdbcTransactionScope {
         return active == null ? null : active.session();
     }
 
-    /** Executes {@code work} within a transaction, joining an enclosing scope if compatible. */
-    public static <T> T execute(JdbcTransactions transactions, JdbcTransactions.Options options, TxSupplier<T> work) {
+    /** Zero-lambda entry point for compile-time {@code @Transactional} wrappers. */
+    public static TxHandle enter(JdbcTransactions transactions, JdbcTransactions.Options options) {
         Objects.requireNonNull(transactions, "transactions");
         Objects.requireNonNull(options, "options");
-        Objects.requireNonNull(work, "work");
         ActiveTx existing = ACTIVE.get();
         if (existing != null) {
             if (existing.readOnly() && !options.readOnly()) {
                 throw new IllegalStateException("Cannot run a read-write @Transactional inside a read-only transaction");
             }
-            try {
-                return work.get();
-            } catch (RuntimeException ex) {
-                throw ex;
-            } catch (SQLException ex) {
-                throw new JdbcRepositoryException("Transaction work failed", ex);
-            } catch (Exception ex) {
-                throw new JdbcRepositoryException("Transaction work failed", ex);
-            }
+            return new TxHandle(existing.session(), null, false);
         }
         try {
-            return transactions.execute(options, session -> {
-                ACTIVE.set(new ActiveTx(session, options.readOnly()));
-                try {
-                    return work.get();
-                } finally {
-                    ACTIVE.remove();
-                }
-            });
+            JdbcTransactions.ManagedTx owned = transactions.openManaged(options);
+            ACTIVE.set(new ActiveTx(owned.session(), options.readOnly()));
+            return new TxHandle(owned.session(), owned, true);
         } catch (RuntimeException ex) {
             throw ex;
-        } catch (SQLException ex) {
-            throw new JdbcRepositoryException("JDBC transaction failed", ex);
         } catch (Exception ex) {
             throw new JdbcRepositoryException("JDBC transaction failed", ex);
+        }
+    }
+
+    /** Zero-lambda entry point for compile-time {@code @JdbcRepository} methods. */
+    public static TxHandle enterSession(JdbcTransactions transactions, boolean readOnly, int timeoutSeconds) {
+        ActiveTx existing = ACTIVE.get();
+        if (existing != null) {
+            if (existing.readOnly() && !readOnly) {
+                throw new IllegalStateException("Cannot execute @Modifying query inside a read-only transaction");
+            }
+            return new TxHandle(existing.session(), null, false);
+        }
+        JdbcTransactions.Options opts;
+        if (timeoutSeconds == 15) {
+            opts = readOnly ? DEFAULT_READ_15 : DEFAULT_WRITE_15;
+        } else {
+            opts = readOnly ? JdbcTransactions.Options.read(timeoutSeconds) : JdbcTransactions.Options.write(timeoutSeconds);
+        }
+        try {
+            JdbcTransactions.ManagedTx owned = transactions.openManaged(opts);
+            return new TxHandle(owned.session(), owned, false);
+        } catch (RuntimeException ex) {
+            throw ex;
+        } catch (Exception ex) {
+            throw new JdbcRepositoryException("Repository query failed", ex);
+        }
+    }
+
+    /** Executes {@code work} within a transaction, joining an enclosing scope if compatible. */
+    public static <T> T execute(JdbcTransactions transactions, JdbcTransactions.Options options, TxSupplier<T> work) {
+        Objects.requireNonNull(work, "work");
+        TxHandle tx = enter(transactions, options);
+        try {
+            T result = work.get();
+            tx.commit();
+            return result;
+        } catch (Throwable ex) {
+            throw tx.fail(ex);
+        } finally {
+            tx.close();
         }
     }
 
@@ -76,28 +143,15 @@ public final class JdbcTransactionScope {
             boolean readOnly,
             int timeoutSeconds,
             SessionWork<T> work) {
-        ActiveTx active = ACTIVE.get();
-        if (active != null) {
-            if (active.readOnly() && !readOnly) {
-                throw new IllegalStateException("Cannot execute @Modifying query inside a read-only transaction");
-            }
-            try {
-                return work.run(active.session());
-            } catch (SQLException ex) {
-                throw new JdbcRepositoryException("Repository query failed", ex);
-            }
-        }
-        JdbcTransactions.Options opts = readOnly
-                ? JdbcTransactions.Options.read(timeoutSeconds)
-                : JdbcTransactions.Options.write(timeoutSeconds);
+        TxHandle tx = enterSession(transactions, readOnly, timeoutSeconds);
         try {
-            return transactions.execute(opts, work::run);
-        } catch (SQLException ex) {
-            throw new JdbcRepositoryException("Repository query failed", ex);
-        } catch (RuntimeException ex) {
-            throw ex;
-        } catch (Exception ex) {
-            throw new JdbcRepositoryException("Repository query failed", ex);
+            T result = work.run(tx.session());
+            tx.commit();
+            return result;
+        } catch (Throwable ex) {
+            throw tx.fail(ex);
+        } finally {
+            tx.close();
         }
     }
 }

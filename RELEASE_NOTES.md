@@ -1,3 +1,25 @@
+# 4.20.0
+
+## English
+
+Eliminates JDK JSSE, JCA, Stream, lambda, and unused starter class loading across Security, JDBC codegen, and workers.
+
+- **Native Security:** Rust `rustls` fetch and `ring` JWKS cut classes by 62% (-1,676), RSS by 26.2 MiB, and init 4.1x.
+- **Zero-Lambda JDBC:** Generates direct JDBC/Tx code with zero lambdas (-23 lambda classes, +11.2% tx/s, -4.5 MiB RSS).
+- **Lean Workers:** Removes Stream/regex init and excludes unused JSON/Jakarta JARs (-272 classes); `rust-spring v4.20.0`.
+
+---
+
+## Türkçe
+
+Güvenlik, JDBC codegen ve worker modüllerinde JDK JSSE, JCA, Stream, lambda ve gereksiz starter sınıf yükünü kaldırır.
+
+- **Native Güvenlik:** Rust `rustls` ve `ring` JWKS ile sınıf yükü %62 (-1.676), RSS 26,2 MiB düşer; açılış 4,1x hızlanır.
+- **Sıfır-Lambda JDBC:** Doğrudan JDBC/Tx kodu üretir (-23 lambda sınıfı, +%11,2 tx/s, -4,5 MiB RSS bellek).
+- **Yalın Worker'lar:** Stream/regex yükünü ve gereksiz JSON/Jakarta JAR'larını çıkarır (-272 sınıf); `rust-spring v4.20.0`.
+
+---
+
 # 4.19.0
 
 ## English

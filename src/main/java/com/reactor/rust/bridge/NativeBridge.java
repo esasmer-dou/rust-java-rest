@@ -319,6 +319,68 @@ public class NativeBridge {
     /** Additive P3C export: gracefully completes an active SSE / chunked stream. */
     public static native void closeStream(long streamId);
 
+    /**
+     * Additive native HTTP/HTTPS 1.1 fetch backed by Rust {@code rustls} + {@code tokio}.
+     * Eliminates JDK {@code sun.net.www} and JSSE ({@code javax.net.ssl}) class loading for JWKS/OAuth2.
+     */
+    public static native String nativeHttpFetchText(
+            String method,
+            String url,
+            String authorizationHeader,
+            String contentType,
+            byte[] body,
+            int connectTimeoutMs,
+            int readTimeoutMs,
+            int maxResponseBytes,
+            String caPemPath);
+
+    /** Additive native {@code ring} JWKS keyset registration (RS256/ES256/EdDSA; zero JDK JCA classes). */
+    public static native long nativeRegisterJwksKeySet(String jwksJson);
+
+    /** Additive native {@code ring} asymmetric JWT verification returning packed claims or null if invalid. */
+    public static native String nativeVerifyAsymmetricJwt(
+            long handle,
+            String token,
+            String expectedIssuer,
+            String expectedAudience,
+            String subjectClaim,
+            String rolesClaim,
+            long nowEpochSec,
+            long clockSkewSec,
+            boolean requireExpiration,
+            int maxTokenChars,
+            int maxClaimChars,
+            int maxRoles,
+            int maxClaims);
+
+    /** Releases a native {@code ring} JWKS keyset handle on rotation or close. */
+    public static native void nativeReleaseJwksKeySet(long handle);
+
+    private static volatile int nativeSecurityState; // 0 = unknown, 1 = available, -1 = unavailable
+
+    /**
+     * Probes whether the loaded {@code librust_hyper} binary exposes native HTTPS fetch and
+     * {@code ring} asymmetric JWKS/JWT verification. Never throws on missing native library.
+     */
+    public static boolean supportsNativeSecurity() {
+        int state = nativeSecurityState;
+        if (state != 0) return state > 0;
+        synchronized (NativeBridge.class) {
+            state = nativeSecurityState;
+            if (state != 0) return state > 0;
+            try {
+                NativeLibraryLoader.load();
+                // Handle 0 is a documented no-op that verifies symbol presence.
+                nativeReleaseJwksKeySet(0L);
+                nativeSecurityState = 1;
+                return true;
+            } catch (Throwable unavailable) {
+                nativeSecurityState = -1;
+                return false;
+            }
+        }
+    }
+
     public static native int lookupDynamicResponse(String key);
 
     public static native int registerDynamicResponse(

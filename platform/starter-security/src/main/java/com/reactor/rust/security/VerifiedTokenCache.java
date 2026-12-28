@@ -69,7 +69,7 @@ public final class VerifiedTokenCache implements JwtVerifier {
                 options.maxWorkers()), options);
     }
 
-    private VerifiedTokenCache(VerifiedClaimsSource verifier, Options options) {
+    VerifiedTokenCache(VerifiedClaimsSource verifier, Options options) {
         this.verifier = Objects.requireNonNull(verifier, "verifier");
         this.options = Objects.requireNonNull(options, "options");
         entries = new AtomicReferenceArray<>(options.maxBytes() == 0 ? 0 : options.slots());

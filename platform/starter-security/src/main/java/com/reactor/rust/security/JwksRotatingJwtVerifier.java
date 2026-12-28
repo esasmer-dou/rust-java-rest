@@ -1,31 +1,11 @@
 package com.reactor.rust.security;
 
+import com.reactor.rust.bridge.NativeBridge;
+import com.reactor.rust.bridge.NativeSecuritySupport;
+import com.reactor.rust.config.PropertiesLoader;
 import com.reactor.rust.exception.UnauthorizedException;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.math.BigInteger;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
-import java.security.AlgorithmParameters;
-import java.security.GeneralSecurityException;
-import java.security.KeyFactory;
-import java.security.PublicKey;
-import java.security.spec.ECGenParameterSpec;
-import java.security.spec.ECParameterSpec;
-import java.security.spec.ECPoint;
-import java.security.spec.ECPublicKeySpec;
-import java.security.spec.EdECPoint;
-import java.security.spec.EdECPublicKeySpec;
-import java.security.spec.NamedParameterSpec;
-import java.security.spec.RSAPublicKeySpec;
 import java.time.Clock;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -39,13 +19,14 @@ import java.util.function.Function;
 /**
  * Dynamic JWKS-backed JWT verifier using lock-free immutable snapshot replacement.
  *
- * <p>Preserves {@link JwtKeySet}'s immutability invariant: every refresh parses RFC 7517 JWKS
- * keys (RS256, ES256/P-256, EdDSA/Ed25519), constructs a brand-new immutable
- * {@link AsymmetricJwtVerifier}, and atomically swaps it into an {@link AtomicReference}.
- * Request threads never block on network I/O and never hold locks.</p>
+ * <p>When {@code librust_hyper} is loaded, JWKS HTTP/HTTPS fetching uses Rust {@code rustls}/{@code tokio}
+ * and RS256/ES256/EdDSA signature verification runs natively via Rust {@code ring}, avoiding JDK
+ * {@code sun.net.www}, JSSE TLS, and JCA RSA/EC/EdDSA class loading. Falls back transparently to
+ * {@link JwksJcaFallback} when running without the native library.</p>
  */
 public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable {
     private static final int MAX_JWKS_RESPONSE_BYTES = 512 * 1024;
+    private static final char FIELD_SEP = '\u001F';
     private static final ScheduledExecutorService SHARED_SCHEDULER =
             Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "reactor-jwks-refresh");
@@ -60,7 +41,9 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
     private final VerifiedTokenCache.Options cacheOptions;
     private final Function<String, String> fetcher;
     private final long minRefreshCooldownMs;
+    private final boolean nativeRingEnabled;
     private final AtomicReference<JwtVerifier> activeVerifier = new AtomicReference<>();
+    private final AtomicLong activeNativeHandle = new AtomicLong(0L);
     private final AtomicLong lastRefreshAttemptMs = new AtomicLong(0L);
     private final AtomicLong successfulRefreshes = new AtomicLong(0L);
     private final AtomicLong failedRefreshes = new AtomicLong(0L);
@@ -101,12 +84,13 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
         this.jwksUrl = options.jwksUrl();
         this.policy = Objects.requireNonNull(policy, "policy");
         this.clock = Objects.requireNonNull(clock, "clock");
-        this.maxWorkers = options.maxWorkers();
+        this.maxWorkers = Math.max(1, options.maxWorkers());
         this.cacheOptions = options.cacheOptions();
         this.fetcher = Objects.requireNonNull(fetcher, "fetcher");
         this.minRefreshCooldownMs = options.minRefreshCooldownMs();
+        this.nativeRingEnabled = NativeSecuritySupport.isAvailable();
 
-        // Fail-fast initial load so startup validates connectivity & JWKS schema.
+        // Fail-fast initial key load at startup so server starts with verified keys.
         refreshNow();
 
         this.refreshTask = SHARED_SCHEDULER.scheduleWithFixedDelay(
@@ -124,40 +108,42 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
         }
         try {
             return current.verify(token);
-        } catch (UnauthorizedException ex) {
-            // Trigger bounded non-blocking background refresh on unknown/rotated kid (never blocks caller).
-            maybeTriggerCooldownRefresh();
-            throw ex;
+        } catch (UnauthorizedException firstFailure) {
+            // Trigger cooldown-guarded background rotation on unknown kid without blocking request thread.
+            long now = System.currentTimeMillis();
+            long prev = lastRefreshAttemptMs.get();
+            if (now - prev >= minRefreshCooldownMs && lastRefreshAttemptMs.compareAndSet(prev, now)) {
+                SHARED_SCHEDULER.execute(this::tryBackgroundRefresh);
+            }
+            throw firstFailure;
         }
     }
 
-    /** Forces a synchronous refresh; throws if the JWKS cannot be loaded or parsed. */
     public void refreshNow() {
-        lastRefreshAttemptMs.set(clock.millis());
+        lastRefreshAttemptMs.set(System.currentTimeMillis());
         String json = fetcher.apply(jwksUrl);
-        JwtKeySet keySet = parseJwks(json);
-        AsymmetricJwtVerifier verifier = new AsymmetricJwtVerifier(keySet, policy, clock, maxWorkers);
-        JwtVerifier installed = cacheOptions != null ? verifier.withCache(cacheOptions) : verifier;
-        activeVerifier.set(installed);
+        if (nativeRingEnabled) {
+            long newHandle = NativeBridge.nativeRegisterJwksKeySet(json);
+            if (newHandle <= 0L) {
+                throw new IllegalArgumentException("Native JWKS keyset registration failed");
+            }
+            NativeRingClaimsSource source = new NativeRingClaimsSource(newHandle, policy, clock);
+            JwtVerifier next = cacheOptions == null ? source : new VerifiedTokenCache(source, cacheOptions);
+            activeVerifier.set(next);
+            long prevHandle = activeNativeHandle.getAndSet(newHandle);
+            if (prevHandle > 0L) {
+                NativeBridge.nativeReleaseJwksKeySet(prevHandle);
+            }
+            successfulRefreshes.incrementAndGet();
+            return;
+        }
+        JwtVerifier next = JwksJcaFallback.buildVerifier(json, policy, clock, maxWorkers, cacheOptions);
+        activeVerifier.set(next);
         successfulRefreshes.incrementAndGet();
     }
 
-    public long successfulRefreshCount() {
-        return successfulRefreshes.get();
-    }
-
-    public long failedRefreshCount() {
-        return failedRefreshes.get();
-    }
-
-    private void maybeTriggerCooldownRefresh() {
-        if (closed.get()) return;
-        long now = clock.millis();
-        long prev = lastRefreshAttemptMs.get();
-        if (now - prev < minRefreshCooldownMs) return;
-        if (!lastRefreshAttemptMs.compareAndSet(prev, now)) return;
-        SHARED_SCHEDULER.execute(this::tryBackgroundRefresh);
-    }
+    public long successfulRefreshCount() { return successfulRefreshes.get(); }
+    public long failedRefreshCount() { return failedRefreshes.get(); }
 
     private void tryBackgroundRefresh() {
         if (closed.get() || !refreshing.compareAndSet(false, true)) return;
@@ -174,194 +160,122 @@ public final class JwksRotatingJwtVerifier implements JwtVerifier, AutoCloseable
     private static Function<String, String> defaultFetcher(Options options) {
         int connectMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, options.connectTimeoutMs()));
         int readMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, options.requestTimeoutMs()));
-        return url -> {
-            HttpURLConnection conn = null;
-            try {
-                conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(connectMs);
-                conn.setReadTimeout(readMs);
-                conn.setRequestProperty("Accept", "application/json");
-                int status = conn.getResponseCode();
-                if (status < 200 || status >= 300) {
-                    throw new IllegalStateException("JWKS fetch failed HTTP " + status);
+        String caPemPath = PropertiesLoader.get("reactor.security.jwks.tls.ca-pem-path", "");
+        if (NativeSecuritySupport.isAvailable()) {
+            return url -> {
+                String body = NativeBridge.nativeHttpFetchText(
+                        "GET", url, null, null, null, connectMs, readMs, MAX_JWKS_RESPONSE_BYTES, caPemPath);
+                if (body == null) {
+                    throw new IllegalStateException("JWKS fetch returned empty response");
                 }
-                try (InputStream in = conn.getInputStream()) {
-                    byte[] raw = in.readNBytes(MAX_JWKS_RESPONSE_BYTES + 1);
-                    if (raw.length > MAX_JWKS_RESPONSE_BYTES) {
-                        throw new IllegalStateException("JWKS response exceeds " + MAX_JWKS_RESPONSE_BYTES + " bytes");
-                    }
-                    return new String(raw, StandardCharsets.UTF_8);
-                }
-            } catch (IOException e) {
-                throw new IllegalStateException("JWKS fetch error: " + e.getMessage(), e);
-            } finally {
-                if (conn != null) conn.disconnect();
-            }
-        };
-    }
-
-    /** Parses RFC 7517 JWKS JSON into an immutable bounded {@link JwtKeySet} without external JSON deps. */
-    static JwtKeySet parseJwks(String json) {
-        if (json == null || json.isBlank()) {
-            throw new IllegalArgumentException("Empty JWKS payload");
-        }
-        int keysIdx = json.indexOf("\"keys\"");
-        if (keysIdx < 0) throw new IllegalArgumentException("JWKS missing 'keys' array");
-        int arrStart = json.indexOf('[', keysIdx);
-        if (arrStart < 0) throw new IllegalArgumentException("JWKS missing '[' after 'keys'");
-
-        List<JwtKeySet.Key> keys = new ArrayList<>();
-        int i = arrStart + 1;
-        int len = json.length();
-        while (i < len && keys.size() < JwtKeySet.MAX_KEYS) {
-            char c = json.charAt(i);
-            if (c == ']') break;
-            if (c == '{') {
-                int objEnd = findMatchingBrace(json, i);
-                if (objEnd < 0) throw new IllegalArgumentException("Unterminated JWK object");
-                Map<String, String> fields = parseFlatStringFields(json.substring(i + 1, objEnd));
-                JwtKeySet.Key parsed = buildKey(fields);
-                if (parsed != null) keys.add(parsed);
-                i = objEnd + 1;
-            } else {
-                i++;
-            }
-        }
-        if (keys.isEmpty()) {
-            throw new IllegalArgumentException("JWKS contained no supported RS256/ES256/EdDSA signing keys");
-        }
-        return new JwtKeySet(keys.toArray(JwtKeySet.Key[]::new));
-    }
-
-    private static JwtKeySet.Key buildKey(Map<String, String> f) {
-        String use = f.get("use");
-        if (use != null && !use.isEmpty() && !"sig".equals(use)) return null;
-        String kid = f.get("kid");
-        String kty = f.get("kty");
-        if (kid == null || kid.isBlank() || kty == null) return null;
-        try {
-            return switch (kty) {
-                case "RSA" -> {
-                    String alg = f.get("alg");
-                    if (alg != null && !"RS256".equals(alg)) yield null;
-                    BigInteger n = new BigInteger(1, b64Url(f.get("n")));
-                    BigInteger e = new BigInteger(1, b64Url(f.get("e")));
-                    PublicKey pub = KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(n, e));
-                    yield new JwtKeySet.Key(kid, JwtAlgorithm.RS256, pub);
-                }
-                case "EC" -> {
-                    if (!"P-256".equals(f.get("crv"))) yield null;
-                    String alg = f.get("alg");
-                    if (alg != null && !"ES256".equals(alg)) yield null;
-                    BigInteger x = new BigInteger(1, b64Url(f.get("x")));
-                    BigInteger y = new BigInteger(1, b64Url(f.get("y")));
-                    AlgorithmParameters params = AlgorithmParameters.getInstance("EC");
-                    params.init(new ECGenParameterSpec("secp256r1"));
-                    ECParameterSpec spec = params.getParameterSpec(ECParameterSpec.class);
-                    PublicKey pub = KeyFactory.getInstance("EC").generatePublic(new ECPublicKeySpec(new ECPoint(x, y), spec));
-                    yield new JwtKeySet.Key(kid, JwtAlgorithm.ES256, pub);
-                }
-                case "OKP" -> {
-                    if (!"Ed25519".equals(f.get("crv"))) yield null;
-                    byte[] raw = b64Url(f.get("x"));
-                    if (raw.length != 32) yield null;
-                    boolean xOdd = (raw[31] & 0x80) != 0;
-                    byte[] reversed = new byte[32];
-                    for (int k = 0; k < 32; k++) reversed[k] = raw[31 - k];
-                    reversed[0] &= 0x7F;
-                    BigInteger y = new BigInteger(1, reversed);
-                    PublicKey pub = KeyFactory.getInstance("EdDSA").generatePublic(
-                            new EdECPublicKeySpec(NamedParameterSpec.ED25519, new EdECPoint(xOdd, y)));
-                    yield new JwtKeySet.Key(kid, JwtAlgorithm.EdDSA, pub);
-                }
-                default -> null;
+                return body;
             };
-        } catch (GeneralSecurityException | IllegalArgumentException ex) {
-            return null;
         }
+        return url -> JwksJcaFallback.fetchHttp(url, connectMs, readMs, MAX_JWKS_RESPONSE_BYTES);
     }
 
-    private static byte[] b64Url(String s) {
-        if (s == null || s.isBlank()) throw new IllegalArgumentException("Missing JWK coordinate");
-        return Base64.getUrlDecoder().decode(s);
-    }
-
-    private static int findMatchingBrace(String s, int openIdx) {
-        int depth = 0;
-        boolean inStr = false;
-        boolean esc = false;
-        for (int i = openIdx; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (inStr) {
-                if (esc) esc = false;
-                else if (c == '\\') esc = true;
-                else if (c == '"') inStr = false;
-            } else {
-                if (c == '"') inStr = true;
-                else if (c == '{') depth++;
-                else if (c == '}') {
-                    depth--;
-                    if (depth == 0) return i;
-                }
-            }
-        }
-        return -1;
-    }
-
-    private static Map<String, String> parseFlatStringFields(String body) {
-        Map<String, String> out = new LinkedHashMap<>();
-        int i = 0;
-        int n = body.length();
-        while (i < n) {
-            int kStart = body.indexOf('"', i);
-            if (kStart < 0) break;
-            int kEnd = findQuoteEnd(body, kStart + 1);
-            if (kEnd < 0) break;
-            String key = body.substring(kStart + 1, kEnd);
-            int colon = body.indexOf(':', kEnd + 1);
-            if (colon < 0) break;
-            int v = colon + 1;
-            while (v < n && Character.isWhitespace(body.charAt(v))) v++;
-            if (v >= n) break;
-            char ch = body.charAt(v);
-            if (ch == '"') {
-                int vEnd = findQuoteEnd(body, v + 1);
-                if (vEnd < 0) break;
-                out.put(key, body.substring(v + 1, vEnd));
-                i = vEnd + 1;
-            } else if (ch == '[') {
-                int depth = 1;
-                v++;
-                while (v < n && depth > 0) {
-                    if (body.charAt(v) == '[') depth++;
-                    else if (body.charAt(v) == ']') depth--;
-                    v++;
-                }
-                i = v;
-            } else {
-                int comma = body.indexOf(',', v);
-                i = comma < 0 ? n : comma + 1;
-            }
-        }
-        return out;
-    }
-
-    private static int findQuoteEnd(String s, int from) {
-        boolean esc = false;
-        for (int i = from; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (esc) esc = false;
-            else if (c == '\\') esc = true;
-            else if (c == '"') return i;
-        }
-        return -1;
+    static JwtKeySet parseJwks(String json) {
+        return JwksJcaFallback.parseJwks(json);
     }
 
     @Override
     public void close() {
         if (closed.compareAndSet(false, true)) {
             refreshTask.cancel(false);
+            long prevHandle = activeNativeHandle.getAndSet(0L);
+            if (prevHandle > 0L) {
+                NativeBridge.nativeReleaseJwksKeySet(prevHandle);
+            }
+        }
+    }
+
+    /** Zero-JCA native {@code ring} JWT verifier implementing {@link VerifiedClaimsSource}. */
+    private static final class NativeRingClaimsSource implements JwtVerifier, VerifiedClaimsSource {
+        private final long handle;
+        private final JwtVerificationPolicy policy;
+        private final Clock clock;
+
+        NativeRingClaimsSource(long handle, JwtVerificationPolicy policy, Clock clock) {
+            this.handle = handle;
+            this.policy = policy;
+            this.clock = clock;
+        }
+
+        @Override
+        public int maxTokenChars() { return policy.maxTokenChars(); }
+
+        @Override
+        public long now() { return Math.floorDiv(clock.millis(), 1_000L); }
+
+        @Override
+        public void validateTime(JwtClaims claims, long now) { policy.validateTime(claims, now); }
+
+        @Override
+        public SecurityPrincipal verify(String token) { return verifyClaims(token).principal(); }
+
+        @Override
+        public JwtClaims verifyClaims(String token) {
+            if (token == null || token.isEmpty() || token.length() > policy.maxTokenChars()) {
+                throw JwtVerificationPolicy.invalid();
+            }
+            String packed = NativeBridge.nativeVerifyAsymmetricJwt(
+                    handle,
+                    token,
+                    policy.issuer(),
+                    policy.audience(),
+                    policy.subjectClaim(),
+                    policy.rolesClaim(),
+                    now(),
+                    policy.clockSkewSeconds(),
+                    policy.requireExpiration(),
+                    policy.maxTokenChars(),
+                    policy.maxClaimChars(),
+                    policy.maxRoles(),
+                    policy.maxClaims());
+            if (packed == null) {
+                throw JwtVerificationPolicy.invalid();
+            }
+            return unpackClaims(packed);
+        }
+
+        private static JwtClaims unpackClaims(String packed) {
+            // Format: hasExp\x1Fexp\x1FhasNbf\x1Fnbf\x1Fissuer\x1Fsubject[\x1Frole1...]
+            int p0 = packed.indexOf(FIELD_SEP);
+            int p1 = p0 < 0 ? -1 : packed.indexOf(FIELD_SEP, p0 + 1);
+            int p2 = p1 < 0 ? -1 : packed.indexOf(FIELD_SEP, p1 + 1);
+            int p3 = p2 < 0 ? -1 : packed.indexOf(FIELD_SEP, p2 + 1);
+            int p4 = p3 < 0 ? -1 : packed.indexOf(FIELD_SEP, p3 + 1);
+            if (p4 < 0) throw JwtVerificationPolicy.invalid();
+
+            boolean hasExp = p0 == 1 && packed.charAt(0) == '1';
+            long exp = Long.parseLong(packed, p0 + 1, p1, 10);
+            boolean hasNbf = (p2 - p1 - 1) == 1 && packed.charAt(p1 + 1) == '1';
+            long nbf = Long.parseLong(packed, p2 + 1, p3, 10);
+            String issuer = packed.substring(p3 + 1, p4);
+
+            int p5 = packed.indexOf(FIELD_SEP, p4 + 1);
+            if (p5 < 0) {
+                String subject = packed.substring(p4 + 1);
+                return new JwtClaims(
+                        SecurityPrincipal.owned(subject, SecurityPrincipal.EMPTY_ROLES),
+                        issuer, hasExp, exp, hasNbf, nbf);
+            }
+            String subject = packed.substring(p4 + 1, p5);
+            int roleCount = 1;
+            for (int i = p5 + 1; i < packed.length(); i++) {
+                if (packed.charAt(i) == FIELD_SEP) roleCount++;
+            }
+            String[] roles = new String[roleCount];
+            int idx = 0;
+            int start = p5 + 1;
+            while (start <= packed.length()) {
+                int next = packed.indexOf(FIELD_SEP, start);
+                int end = next < 0 ? packed.length() : next;
+                roles[idx++] = packed.substring(start, end);
+                if (next < 0) break;
+                start = next + 1;
+            }
+            return new JwtClaims(SecurityPrincipal.owned(subject, roles), issuer, hasExp, exp, hasNbf, nbf);
         }
     }
 }

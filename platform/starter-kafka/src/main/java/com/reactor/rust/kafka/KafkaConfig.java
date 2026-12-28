@@ -1,7 +1,7 @@
 package com.reactor.rust.kafka;
 
 import com.reactor.rust.config.PropertiesLoader;
-import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
@@ -104,9 +104,7 @@ public final class KafkaConfig {
 
         public static ConsumerConfig fromProperties() {
             String rawTopics = PropertiesLoader.get("reactor.kafka.consumer.topics", "");
-            List<String> topicList = rawTopics.isBlank()
-                    ? List.of()
-                    : Arrays.stream(rawTopics.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+            List<String> topicList = splitTrimmedCsv(rawTopics);
             return new ConsumerConfig(
                     PropertiesLoader.get("reactor.kafka.bootstrap-servers", "127.0.0.1:9092"),
                     PropertiesLoader.get("reactor.kafka.client-id", "reactor-rust-kafka-consumer"),
@@ -125,6 +123,22 @@ public final class KafkaConfig {
                     PropertiesLoader.getInt("reactor.kafka.worker-threads", 1),
                     PropertiesLoader.getBoolean("reactor.kafka.tls.enabled", false),
                     PropertiesLoader.get("reactor.kafka.tls.ca-pem", null));
+        }
+
+        private static List<String> splitTrimmedCsv(String raw) {
+            if (raw == null || raw.isBlank()) return List.of();
+            List<String> out = new ArrayList<>(4);
+            int start = 0;
+            int len = raw.length();
+            while (start <= len) {
+                int comma = raw.indexOf(',', start);
+                int end = comma < 0 ? len : comma;
+                String part = raw.substring(start, end).trim();
+                if (!part.isEmpty()) out.add(part);
+                if (comma < 0) break;
+                start = comma + 1;
+            }
+            return out;
         }
 
         public String toJson() {

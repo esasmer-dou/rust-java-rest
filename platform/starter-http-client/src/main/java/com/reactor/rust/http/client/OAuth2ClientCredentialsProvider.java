@@ -1,11 +1,9 @@
 package com.reactor.rust.http.client;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.net.HttpURLConnection;
-import java.net.URI;
-import java.net.URLEncoder;
+import com.reactor.rust.bridge.NativeBridge;
+import com.reactor.rust.bridge.NativeSecuritySupport;
+import com.reactor.rust.config.PropertiesLoader;
+
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.Base64;
@@ -18,12 +16,14 @@ import java.util.function.Supplier;
 /**
  * Single-flight OAuth2 {@code client_credentials} token manager implementing {@link OutboundHeaderProvider}.
  *
- * <p>Uses lightweight {@code java.base} {@link HttpURLConnection} (zero {@code java.net.http} module
- * overhead) and proactive stale-while-revalidate background refresh during the expiry skew window
- * so request threads stay at 0 ms refresh latency during routine token rotation.</p>
+ * <p>Uses Rust {@code rustls}/{@code tokio} native HTTP/HTTPS fetch when {@code librust_hyper} is available
+ * (zero {@code java.net.http}, {@code sun.net.www}, or JDK JSSE TLS classes loaded), falling back
+ * transparently to {@code java.base} {@code HttpURLConnection} when no native binary is present,
+ * with proactive stale-while-revalidate background refresh during the expiry skew window.</p>
  */
 public final class OAuth2ClientCredentialsProvider implements OutboundHeaderProvider {
     private static final int MAX_TOKEN_RESPONSE_BYTES = 64 * 1024;
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
     public record Config(
             String tokenUrl,
@@ -133,16 +133,60 @@ public final class OAuth2ClientCredentialsProvider implements OutboundHeaderProv
                 (cfg.clientId() + ":" + cfg.clientSecret()).getBytes(StandardCharsets.UTF_8));
         StringBuilder form = new StringBuilder("grant_type=client_credentials");
         if (cfg.scope() != null && !cfg.scope().isBlank()) {
-            form.append("&scope=").append(URLEncoder.encode(cfg.scope(), StandardCharsets.UTF_8));
+            form.append("&scope=");
+            appendFormUrlEncoded(form, cfg.scope());
         }
         byte[] formBytes = form.toString().getBytes(StandardCharsets.UTF_8);
         int connectMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, cfg.connectTimeoutMs()));
         int readMs = (int) Math.min(Integer.MAX_VALUE, Math.max(200L, cfg.requestTimeoutMs()));
+        String caPemPath = PropertiesLoader.get("reactor.http-client.native.tls.ca-pem-path", "");
+        String url = cfg.tokenUrl();
 
-        return () -> {
-            HttpURLConnection conn = null;
+        if (NativeSecuritySupport.isAvailable()) {
+            return () -> {
+                String body = NativeBridge.nativeHttpFetchText(
+                        "POST",
+                        url,
+                        basicAuth,
+                        "application/x-www-form-urlencoded",
+                        formBytes,
+                        connectMs,
+                        readMs,
+                        MAX_TOKEN_RESPONSE_BYTES,
+                        caPemPath);
+                if (body == null) {
+                    throw new IllegalStateException("OAuth2 token fetch returned empty response");
+                }
+                return parseTokenJson(body);
+            };
+        }
+        return () -> parseTokenJson(JdkHttpFallback.postForm(url, basicAuth, formBytes, connectMs, readMs));
+    }
+
+    /** Minimal RFC 3986/form percent-encoder avoiding java.net.URLEncoder + BitSet class load. */
+    private static void appendFormUrlEncoded(StringBuilder out, String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        for (byte raw : bytes) {
+            int b = raw & 0xFF;
+            if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+                    || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '*') {
+                out.append((char) b);
+            } else if (b == ' ') {
+                out.append('+');
+            } else {
+                out.append('%').append(HEX[(b >>> 4) & 0x0F]).append(HEX[b & 0x0F]);
+            }
+        }
+    }
+
+    /** Isolated fallback class so HttpURLConnection/sun.net.www never load when Rust native fetch is active. */
+    private static final class JdkHttpFallback {
+        private JdkHttpFallback() {}
+
+        static String postForm(String url, String basicAuth, byte[] formBytes, int connectMs, int readMs) {
+            java.net.HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) URI.create(cfg.tokenUrl()).toURL().openConnection();
+                conn = (java.net.HttpURLConnection) java.net.URI.create(url).toURL().openConnection();
                 conn.setRequestMethod("POST");
                 conn.setDoOutput(true);
                 conn.setConnectTimeout(connectMs);
@@ -151,26 +195,26 @@ public final class OAuth2ClientCredentialsProvider implements OutboundHeaderProv
                 conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
                 conn.setRequestProperty("Accept", "application/json");
                 conn.setFixedLengthStreamingMode(formBytes.length);
-                try (OutputStream out = conn.getOutputStream()) {
+                try (java.io.OutputStream out = conn.getOutputStream()) {
                     out.write(formBytes);
                 }
                 int status = conn.getResponseCode();
                 if (status < 200 || status >= 300) {
                     throw new IllegalStateException("OAuth2 token endpoint HTTP " + status);
                 }
-                try (InputStream in = conn.getInputStream()) {
+                try (java.io.InputStream in = conn.getInputStream()) {
                     byte[] raw = in.readNBytes(MAX_TOKEN_RESPONSE_BYTES + 1);
                     if (raw.length > MAX_TOKEN_RESPONSE_BYTES) {
                         throw new IllegalStateException("OAuth2 token response too large");
                     }
-                    return parseTokenJson(new String(raw, StandardCharsets.UTF_8));
+                    return new String(raw, StandardCharsets.UTF_8);
                 }
-            } catch (IOException e) {
+            } catch (java.io.IOException e) {
                 throw new IllegalStateException("OAuth2 token fetch failed: " + e.getMessage(), e);
             } finally {
                 if (conn != null) conn.disconnect();
             }
-        };
+        }
     }
 
     static TokenResponse parseTokenJson(String json) {

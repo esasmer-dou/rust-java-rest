@@ -7,6 +7,7 @@ import com.reactor.rust.exception.ForbiddenException;
 import com.reactor.rust.exception.UnauthorizedException;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.ServiceLoader;
 
@@ -28,9 +29,10 @@ public final class SecurityRequestGuardFactory implements RequestGuardFactory {
     private static JwtVerifier loadVerifier() {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         if (loader == null) loader = SecurityRequestGuardFactory.class.getClassLoader();
-        List<JwtVerifierProvider> providers = ServiceLoader.load(JwtVerifierProvider.class, loader).stream()
-                .map(ServiceLoader.Provider::get)
-                .toList();
+        List<JwtVerifierProvider> providers = new ArrayList<>(2);
+        for (JwtVerifierProvider provider : ServiceLoader.load(JwtVerifierProvider.class, loader)) {
+            providers.add(provider);
+        }
         if (providers.size() > 1) {
             throw new IllegalStateException("Multiple JwtVerifierProvider implementations found: " + providers.size());
         }

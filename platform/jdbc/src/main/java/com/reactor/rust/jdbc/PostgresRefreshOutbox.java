@@ -22,7 +22,9 @@ public final class PostgresRefreshOutbox {
         for (String name : projections)
             if (name == null || name.isBlank() || name.length() > 160) throw new IllegalArgumentException("Invalid projection name");
         this.projections = Set.copyOf(projections);
-        orderedProjections = this.projections.stream().sorted().toList();
+        java.util.ArrayList<String> sorted = new java.util.ArrayList<>(this.projections);
+        java.util.Collections.sort(sorted);
+        orderedProjections = java.util.List.copyOf(sorted);
         select = "SELECT projection,revision FROM reactor_refresh_outbox WHERE projection IN ("
                 + String.join(",", java.util.Collections.nCopies(projections.size(), "?"))
                 + ") ORDER BY revision LIMIT ?";
