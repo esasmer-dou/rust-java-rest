@@ -376,8 +376,10 @@ public final class RestApplication {
                 registerFrameworkHandlers(initialized.context());
                 // Native limits and optional telemetry must exist before route registration.
                 // Glowroot route slots are assigned once while NativeBridge.registerRoutes() runs.
-                phase("native.configure", () -> NativeBridge.configureRuntimeFromProperties(
-                        initialized.context().capabilities()));
+                phase("native.configure", () -> {
+                    NativeBridge.configureRuntimeFromProperties(initialized.context().capabilities());
+                    com.reactor.rust.config.ServerTlsConfig.applyFromProperties();
+                });
                 phase("routes.register", RouteScanner::scanAndRegister);
                 registerStandardRuntimeFeatures(initialized.context());
                 if (standardRuntimeFeatures) {

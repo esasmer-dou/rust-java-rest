@@ -123,12 +123,40 @@ final class ComponentGraphScanner {
         }
         long intervalMs = processor.annotationLong(scheduled, "intervalMs", -1L);
         String intervalProperty = processor.annotationString(scheduled, "intervalProperty", "").trim();
-        if ((intervalMs > 0L) == !intervalProperty.isEmpty()) {
+        String cron = processor.annotationString(scheduled, "cron", "").trim();
+        String cronProperty = processor.annotationString(scheduled, "cronProperty", "").trim();
+        String zone = processor.annotationString(scheduled, "zone", "").trim();
+        int triggerCount = (intervalMs > 0L ? 1 : 0)
+                + (!intervalProperty.isEmpty() ? 1 : 0)
+                + (!cron.isEmpty() ? 1 : 0)
+                + (!cronProperty.isEmpty() ? 1 : 0);
+        if (triggerCount != 1) {
             processor.environment().getMessager().printMessage(
                     Diagnostic.Kind.ERROR,
-                    "@Scheduled requires exactly one of intervalMs or intervalProperty",
+                    "@Scheduled requires exactly one of intervalMs, intervalProperty, cron, or cronProperty",
                     method);
             return;
+        }
+        if (!cron.isEmpty()) {
+            String cronError = validateCronSyntax(cron);
+            if (cronError != null) {
+                processor.environment().getMessager().printMessage(
+                        Diagnostic.Kind.ERROR,
+                        "@Scheduled invalid cron expression: " + cronError,
+                        method);
+                return;
+            }
+        }
+        if (!zone.isEmpty()) {
+            try {
+                java.time.ZoneId.of(zone);
+            } catch (RuntimeException ex) {
+                processor.environment().getMessager().printMessage(
+                        Diagnostic.Kind.ERROR,
+                        "@Scheduled invalid zone '" + zone + "': " + ex.getMessage(),
+                        method);
+                return;
+            }
         }
         long initialDelayMs = processor.annotationLong(scheduled, "initialDelayMs", 0L);
         if (initialDelayMs < 0L) {
@@ -150,13 +178,18 @@ final class ComponentGraphScanner {
         String lockAtMostProperty = processor.annotationString(scheduled, "lockAtMostProperty", "").trim();
         String name = processor.annotationString(scheduled, "name", "").trim();
         if (name.isEmpty()) name = owner.getQualifiedName() + "#" + method.getSimpleName();
-        String mode = String.valueOf(processor.annotationValue(scheduled, "mode"));
+        String mode = (!cron.isEmpty() || !cronProperty.isEmpty())
+                ? "CRON"
+                : String.valueOf(processor.annotationValue(scheduled, "mode"));
         ScheduledMethodModel model = new ScheduledMethodModel(
                 method.getSimpleName().toString(),
                 name,
                 mode,
                 intervalMs,
                 intervalProperty,
+                cron,
+                cronProperty,
+                zone,
                 initialDelayMs,
                 initialDelayProperty,
                 processor.annotationString(scheduled, "lockName", "").trim(),
@@ -166,6 +199,9 @@ final class ComponentGraphScanner {
                 .add(model);
         if (!intervalProperty.isEmpty()) {
             processor.properties.properties.add(intervalProperty + "\tlong\t\t" + owner.getQualifiedName() + "#" + method.getSimpleName());
+        }
+        if (!cronProperty.isEmpty()) {
+            processor.properties.properties.add(cronProperty + "\tString\t\t" + owner.getQualifiedName() + "#" + method.getSimpleName());
         }
         if (!initialDelayProperty.isEmpty()) {
             processor.properties.properties.add(initialDelayProperty + "\tlong\t" + initialDelayMs + "\t"
@@ -600,13 +636,22 @@ final class ComponentGraphScanner {
         writer.write("        if (!container.hasBean(" + component.type() + ".class)) return 0;\n");
         writer.write("        " + component.type() + " bean = container.getBean(" + component.type() + ".class);\n");
         for (ScheduledMethodModel method : methods) {
-            writer.write("        container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class).register("
-                    + processor.javaString(method.name()) + ", bean::" + method.methodName() + ", "
-                    + "com.reactor.rust.annotations.Scheduled.Mode." + method.mode() + ", "
-                    + method.intervalMs() + "L, " + processor.javaString(method.intervalProperty()) + ", "
-                    + method.initialDelayMs() + "L, " + processor.javaString(method.initialDelayProperty()) + ", "
-                    + processor.javaString(method.lockName()) + ", " + method.lockAtMostMs() + "L, "
-                    + processor.javaString(method.lockAtMostProperty()) + ");\n");
+            if (!method.cron().isEmpty() || !method.cronProperty().isEmpty()) {
+                writer.write("        container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class).registerCron("
+                        + processor.javaString(method.name()) + ", bean::" + method.methodName() + ", "
+                        + processor.javaString(method.cron()) + ", " + processor.javaString(method.cronProperty()) + ", "
+                        + processor.javaString(method.zone()) + ", "
+                        + processor.javaString(method.lockName()) + ", " + method.lockAtMostMs() + "L, "
+                        + processor.javaString(method.lockAtMostProperty()) + ");\n");
+            } else {
+                writer.write("        container.getBean(com.reactor.rust.scheduler.ScheduledTaskRegistry.class).register("
+                        + processor.javaString(method.name()) + ", bean::" + method.methodName() + ", "
+                        + "com.reactor.rust.annotations.Scheduled.Mode." + method.mode() + ", "
+                        + method.intervalMs() + "L, " + processor.javaString(method.intervalProperty()) + ", "
+                        + method.initialDelayMs() + "L, " + processor.javaString(method.initialDelayProperty()) + ", "
+                        + processor.javaString(method.lockName()) + ", " + method.lockAtMostMs() + "L, "
+                        + processor.javaString(method.lockAtMostProperty()) + ");\n");
+            }
         }
         writer.write("        return " + methods.size() + ";\n");
         writer.write("    }\n\n");
@@ -849,11 +894,31 @@ final class ComponentGraphScanner {
             String mode,
             long intervalMs,
             String intervalProperty,
+            String cron,
+            String cronProperty,
+            String zone,
             long initialDelayMs,
             String initialDelayProperty,
             String lockName,
             long lockAtMostMs,
             String lockAtMostProperty) {}
+
+    private static String validateCronSyntax(String raw) {
+        String lower = raw.trim().toLowerCase(java.util.Locale.ROOT);
+        if (lower.equals("@yearly") || lower.equals("@annually") || lower.equals("@monthly")
+                || lower.equals("@weekly") || lower.equals("@daily") || lower.equals("@midnight")
+                || lower.equals("@hourly") || lower.equals("@every_minute")) {
+            return null;
+        }
+        String[] parts = raw.trim().split("\\s+");
+        if (parts.length != 5 && parts.length != 6) {
+            return "expected 5 or 6 whitespace-separated fields, found " + parts.length;
+        }
+        for (String field : parts) {
+            if (field.contains("/0")) return "step cannot be 0 in field '" + field + "'";
+        }
+        return null;
+    }
 
     record BeanMethodModel(
             String methodName,

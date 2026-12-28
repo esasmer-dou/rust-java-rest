@@ -299,6 +299,23 @@ public class NativeBridge {
 
     public static native void configureStaticFileStreaming(int maxConcurrentStreams);
 
+    /** Additive P3B export: configures optional server-side TLS 1.2/1.3 & mTLS prior to start. */
+    public static native int configureServerTls(
+            String certPemPath,
+            String keyPemPath,
+            String clientCaPemPath,
+            boolean requireClientAuth
+    );
+
+    /** Additive P3C export: allocates a bounded SSE / chunked stream channel. */
+    public static native long openStream(String contentType);
+
+    /** Additive P3C export: pushes a chunk to an active stream (0=ok, 1=backpressure, -1=closed). */
+    public static native int writeStreamChunk(long streamId, byte[] data, int len);
+
+    /** Additive P3C export: gracefully completes an active SSE / chunked stream. */
+    public static native void closeStream(long streamId);
+
     public static native int lookupDynamicResponse(String key);
 
     public static native int registerDynamicResponse(

@@ -9,7 +9,7 @@ import java.lang.annotation.Target;
 @Target(ElementType.METHOD)
 @Retention(RetentionPolicy.CLASS)
 public @interface Scheduled {
-    enum Mode { FIXED_DELAY, FIXED_RATE }
+    enum Mode { FIXED_DELAY, FIXED_RATE, CRON }
 
     String name() default "";
 
@@ -18,6 +18,12 @@ public @interface Scheduled {
     long intervalMs() default -1L;
 
     String intervalProperty() default "";
+
+    String cron() default "";
+
+    String cronProperty() default "";
+
+    String zone() default "";
 
     long initialDelayMs() default 0L;
 

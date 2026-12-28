@@ -19,6 +19,7 @@ import com.reactor.rust.exception.HttpErrorMapper;
 import com.reactor.rust.exception.ExceptionHandlerRegistry;
 import com.reactor.rust.http.DirectJsonResponse;
 import com.reactor.rust.http.FileResponse;
+import com.reactor.rust.http.SseEmitter;
 import com.reactor.rust.http.JsonProducerResponse;
 import com.reactor.rust.http.MediaType;
 import com.reactor.rust.http.RawResponse;
@@ -269,6 +270,8 @@ public class HandlerRegistry {
             new byte[] {'R', 'J', 'F', 'I', 'L', 'E', '1', '!'};
     private static final byte[] STATIC_RESPONSE_FRAME_MAGIC =
             new byte[] {'R', 'J', 'S', 'T', 'A', 'T', '1', '!'};
+    private static final byte[] STREAM_RESPONSE_FRAME_MAGIC =
+            new byte[] {'R', 'J', 'S', 'T', 'R', 'M', '1', '!'};
     private static final int RESPONSE_FRAME_HEADER_SIZE = 18;
     private static final int MAX_FILE_RESPONSE_PATH_BYTES = 4096;
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -322,6 +325,7 @@ public class HandlerRegistry {
         JSON_PRODUCER_RESPONSE,
         JSON_BODY_PRODUCER,
         FILE,
+        STREAM,
         OPTIONAL,
         INTEGER,
         VOID,
@@ -561,6 +565,9 @@ public class HandlerRegistry {
             if (declared == FileResponse.class) {
                 return ResponseKind.FILE;
             }
+            if (declared == SseEmitter.class) {
+                return ResponseKind.STREAM;
+            }
             if (declared == Optional.class) {
                 return ResponseKind.OPTIONAL;
             }
@@ -568,6 +575,7 @@ public class HandlerRegistry {
                 return ResponseKind.INTEGER;
             }
             if (FileResponse.class.isAssignableFrom(declared)
+                    || SseEmitter.class.isAssignableFrom(declared)
                     || RawResponse.class.isAssignableFrom(declared)
                     || DirectJsonResponse.class.isAssignableFrom(declared)
                     || JsonProducerResponse.class.isAssignableFrom(declared)) {
@@ -586,6 +594,7 @@ public class HandlerRegistry {
             if (responseType == null || responseType == Void.class || responseType == Object.class
                     || responseType == ResponseEntity.class
                     || FileResponse.class.isAssignableFrom(responseType)
+                    || SseEmitter.class.isAssignableFrom(responseType)
                     || RawResponse.class.isAssignableFrom(responseType)
                     || DirectJsonResponse.class.isAssignableFrom(responseType)
                     || JsonProducerResponse.class.isAssignableFrom(responseType)
@@ -595,6 +604,7 @@ public class HandlerRegistry {
             Class<?> declaredReturnType = method.getReturnType();
             if (declaredReturnType.isPrimitive()
                     || FileResponse.class.isAssignableFrom(declaredReturnType)
+                    || SseEmitter.class.isAssignableFrom(declaredReturnType)
                     || RawResponse.class.isAssignableFrom(declaredReturnType)
                     || DirectJsonResponse.class.isAssignableFrom(declaredReturnType)
                     || JsonProducerResponse.class.isAssignableFrom(declaredReturnType)
@@ -1972,6 +1982,9 @@ public class HandlerRegistry {
         if (result instanceof FileResponse fileResponse) {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
         }
+        if (result instanceof SseEmitter sseEmitter) {
+            return writeStreamResponse(sseEmitter, sseEmitter.statusCode(), EMPTY_BYTES, out, offset);
+        }
         if (result instanceof RawResponse rawResponse) {
             return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
         }
@@ -2157,6 +2170,10 @@ public class HandlerRegistry {
             case JSON_BODY_PRODUCER -> writeJsonBodyProducer(
                     (JsonBodyProducer) result, 200, EMPTY_BYTES, desc.defaultContentTypeHeader, out, offset);
             case FILE -> writeFileResponse((FileResponse) result, 200, EMPTY_BYTES, out, offset);
+            case STREAM -> {
+                SseEmitter emitter = (SseEmitter) result;
+                yield writeStreamResponse(emitter, emitter.statusCode(), EMPTY_BYTES, out, offset);
+            }
             case INTEGER -> (Integer) result;
             case VOID -> writeEmptyResult(desc, out, offset);
             case OPTIONAL -> {
@@ -2235,6 +2252,9 @@ public class HandlerRegistry {
         }
         if (result instanceof FileResponse fileResponse) {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
+        }
+        if (result instanceof SseEmitter sseEmitter) {
+            return writeStreamResponse(sseEmitter, sseEmitter.statusCode(), EMPTY_BYTES, out, offset);
         }
         if (result instanceof RawResponse rawResponse) {
             return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);
@@ -2698,11 +2718,11 @@ public class HandlerRegistry {
         boolean hasHeaders = responseEntity.hasHeaders();
         byte[] headerBytes;
         if (!hasHeaders) {
-            headerBytes = body != null && !(body instanceof FileResponse) && !(body instanceof RawResponse)
+            headerBytes = body != null && !(body instanceof FileResponse) && !(body instanceof SseEmitter) && !(body instanceof RawResponse)
                     ? (defaultContentTypeHeader != null ? defaultContentTypeHeader : DEFAULT_JSON_CONTENT_TYPE_HEADER)
                     : EMPTY_BYTES;
         } else {
-            headerBytes = body != null && !(body instanceof FileResponse) && !(body instanceof RawResponse)
+            headerBytes = body != null && !(body instanceof FileResponse) && !(body instanceof SseEmitter) && !(body instanceof RawResponse)
                     ? encodeEntityHeadersWithDefaultContentType(responseEntity, defaultContentTypeHeader)
                     : encodeEntityHeaders(responseEntity);
         }
@@ -2714,6 +2734,10 @@ public class HandlerRegistry {
 
         if (body instanceof FileResponse fileResponse) {
             return writeFileResponse(fileResponse, statusCode, headerBytes, out, offset);
+        }
+
+        if (body instanceof SseEmitter sseEmitter) {
+            return writeStreamResponse(sseEmitter, statusCode, headerBytes, out, offset);
         }
 
         if (body instanceof RawResponse rawResponse) {
@@ -3138,6 +3162,30 @@ public class HandlerRegistry {
             out.put(fileHeaderBytes);
         }
         out.put(pathBytes);
+        return totalSize;
+    }
+
+    private int writeStreamResponse(
+            SseEmitter emitter,
+            int statusCode,
+            byte[] entityHeaderBytes,
+            ByteBuffer out,
+            int offset
+    ) {
+        int headersLen = entityHeaderBytes.length;
+        int totalSize = RESPONSE_FRAME_HEADER_SIZE + headersLen + 8;
+        if (totalSize > out.capacity() - offset) {
+            return -totalSize;
+        }
+        out.position(offset);
+        out.put(STREAM_RESPONSE_FRAME_MAGIC);
+        out.putShort((short) statusCode);
+        out.putInt(headersLen);
+        out.putInt(8);
+        if (headersLen > 0) {
+            out.put(entityHeaderBytes);
+        }
+        out.putLong(emitter.streamId());
         return totalSize;
     }
 
@@ -3837,6 +3885,9 @@ public class HandlerRegistry {
         }
         if (result instanceof FileResponse fileResponse) {
             return writeFileResponse(fileResponse, 200, EMPTY_BYTES, out, offset);
+        }
+        if (result instanceof SseEmitter sseEmitter) {
+            return writeStreamResponse(sseEmitter, sseEmitter.statusCode(), EMPTY_BYTES, out, offset);
         }
         if (result instanceof RawResponse rawResponse) {
             return writeRawResponse(rawResponse, defaultRawResponseStatus(rawResponse), EMPTY_BYTES, out, offset);

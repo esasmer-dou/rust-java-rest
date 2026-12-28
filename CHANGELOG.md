@@ -1,5 +1,19 @@
 # Changelog
 
+## 4.18.0 - 2026-12-28
+
+Expands the platform to 24 packages with pure-Rust Kafka, AMQP, Jobs/WAL, OTLP starters, server TLS/SSE, and JDBC codegen.
+
+- **Messaging & Jobs:** Adds isolated Rust Kafka, AMQP 0-9-1, and CRC32C WAL/Cron engines plus `@Scheduled(cron)` support.
+- **Security, TLS & SSE:** Adds native TLS 1.2/1.3, mTLS, bounded SSE streaming, JWKS rotation, and OAuth2 M2M client auth.
+- **Data, OTLP & Migration:** Adds compile-time `@JdbcRepository`/`@Transactional`, YAML config, Rust OTLP, and Spring migration tools.
+
+Platformu saf Rust Kafka, AMQP, Jobs/WAL, OTLP starter'ları, sunucu TLS/SSE ve JDBC codegen ile 24 pakete çıkarır.
+
+- **Mesajlaşma ve İş Motoru:** İzole Rust Kafka, AMQP 0-9-1, CRC32C WAL/Cron motorları ve `@Scheduled(cron)` desteği eklendi.
+- **Güvenlik, TLS ve Akış:** Native TLS 1.2/1.3, mTLS, sınırlı SSE akışı, JWKS rotasyonu ve OAuth2 M2M istemci doğrulaması eklendi.
+- **Veri, OTLP ve Geçiş:** Derleme zamanı `@JdbcRepository`/`@Transactional`, YAML yapılandırma, Rust OTLP ve Spring geçiş araçları eklendi.
+
 ## 4.17.0 - 2026-12-23
 
 Hardens Prometheus/OpenMetrics observability, per-request allocation gates, and clean-room release verification for 16 starters.

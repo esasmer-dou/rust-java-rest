@@ -7,6 +7,8 @@ import com.reactor.rust.logging.FrameworkLogger;
 import com.reactor.rust.metrics.Metrics;
 
 import java.time.Duration;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.List;
 import java.util.ServiceLoader;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -76,13 +78,14 @@ public final class SchedulerFeature implements ApplicationFeature {
             executor.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
             for (ScheduledTaskDefinition source : definitions) {
                 ResolvedTask task = resolve(source, lockProvider);
-                Runnable guarded = task::run;
-                if (source.mode() == com.reactor.rust.annotations.Scheduled.Mode.FIXED_RATE) {
+                if (source.mode() == com.reactor.rust.annotations.Scheduled.Mode.CRON) {
+                    scheduleNextCron(executor, task);
+                } else if (source.mode() == com.reactor.rust.annotations.Scheduled.Mode.FIXED_RATE) {
                     executor.scheduleAtFixedRate(
-                            guarded, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
+                            task::run, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
                 } else {
                     executor.scheduleWithFixedDelay(
-                            guarded, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
+                            task::run, task.initialDelayMs, task.intervalMs, TimeUnit.MILLISECONDS);
                 }
             }
             FrameworkLogger.info("[Scheduler] Started tasks=" + definitions.size() + " threads=" + threads);
@@ -91,28 +94,52 @@ public final class SchedulerFeature implements ApplicationFeature {
                     Math.max(100L, PropertiesLoader.getLong("reactor.scheduler.shutdown-timeout-ms", 5_000L)));
         }
 
+        private static void scheduleNextCron(ScheduledThreadPoolExecutor executor, ResolvedTask task) {
+            if (executor.isShutdown()) return;
+            ZonedDateTime now = ZonedDateTime.now(task.zoneId);
+            ZonedDateTime next = task.cronExpression.nextAfter(now);
+            long delayMs = Math.max(1L, Duration.between(now, next).toMillis());
+            executor.schedule(() -> {
+                try {
+                    task.run();
+                } finally {
+                    scheduleNextCron(executor, task);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        }
+
         private static ResolvedTask resolve(
                 ScheduledTaskDefinition source,
                 ScheduledLockProvider lockProvider) {
+            long lockAtMost = source.lockAtMostProperty().isEmpty()
+                    ? source.lockAtMostMs()
+                    : PropertiesLoader.getLong(source.lockAtMostProperty(), source.lockAtMostMs());
+            if (!source.lockName().isEmpty() && lockAtMost <= 0L) {
+                throw new IllegalArgumentException("Scheduled task " + source.name() + " lockAtMost must be > 0 ms");
+            }
+            if (source.mode() == com.reactor.rust.annotations.Scheduled.Mode.CRON) {
+                String expr = source.cronProperty().isEmpty()
+                        ? source.cron()
+                        : PropertiesLoader.get(source.cronProperty(), source.cron());
+                if (expr == null || expr.isBlank()) {
+                    throw new IllegalArgumentException("Scheduled cron task " + source.name() + " has blank cron expression");
+                }
+                ZoneId zoneId = source.zone().isEmpty() ? ZoneId.systemDefault() : ZoneId.of(source.zone());
+                return new ResolvedTask(source, -1L, 0L, lockAtMost, lockProvider, CronExpression.parse(expr), zoneId);
+            }
             long interval = source.intervalProperty().isEmpty()
                     ? source.intervalMs()
                     : PropertiesLoader.getLong(source.intervalProperty(), source.intervalMs());
             long initialDelay = source.initialDelayProperty().isEmpty()
                     ? source.initialDelayMs()
                     : PropertiesLoader.getLong(source.initialDelayProperty(), source.initialDelayMs());
-            long lockAtMost = source.lockAtMostProperty().isEmpty()
-                    ? source.lockAtMostMs()
-                    : PropertiesLoader.getLong(source.lockAtMostProperty(), source.lockAtMostMs());
             if (interval <= 0L) {
                 throw new IllegalArgumentException("Scheduled task " + source.name() + " interval must be > 0 ms");
             }
             if (initialDelay < 0L) {
                 throw new IllegalArgumentException("Scheduled task " + source.name() + " initial delay must be >= 0 ms");
             }
-            if (!source.lockName().isEmpty() && lockAtMost <= 0L) {
-                throw new IllegalArgumentException("Scheduled task " + source.name() + " lockAtMost must be > 0 ms");
-            }
-            return new ResolvedTask(source, interval, initialDelay, lockAtMost, lockProvider);
+            return new ResolvedTask(source, interval, initialDelay, lockAtMost, lockProvider, null, null);
         }
 
         @Override
@@ -135,6 +162,8 @@ public final class SchedulerFeature implements ApplicationFeature {
         private final long initialDelayMs;
         private final long lockAtMostMs;
         private final ScheduledLockProvider lockProvider;
+        private final CronExpression cronExpression;
+        private final ZoneId zoneId;
         private final AtomicBoolean running = new AtomicBoolean();
 
         private ResolvedTask(
@@ -142,12 +171,16 @@ public final class SchedulerFeature implements ApplicationFeature {
                 long intervalMs,
                 long initialDelayMs,
                 long lockAtMostMs,
-                ScheduledLockProvider lockProvider) {
+                ScheduledLockProvider lockProvider,
+                CronExpression cronExpression,
+                ZoneId zoneId) {
             this.source = source;
             this.intervalMs = intervalMs;
             this.initialDelayMs = initialDelayMs;
             this.lockAtMostMs = lockAtMostMs;
             this.lockProvider = lockProvider;
+            this.cronExpression = cronExpression;
+            this.zoneId = zoneId;
         }
 
         private void run() {

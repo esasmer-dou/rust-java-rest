@@ -22,26 +22,40 @@ public final class ScheduledTaskRegistry {
             String lockName,
             long lockAtMostMs,
             String lockAtMostProperty) {
+        addTask(new ScheduledTaskDefinition(
+                name, task, mode, intervalMs, normalize(intervalProperty),
+                "", "", "",
+                initialDelayMs, normalize(initialDelayProperty),
+                normalize(lockName), lockAtMostMs, normalize(lockAtMostProperty)));
+    }
+
+    public synchronized void registerCron(
+            String name,
+            Runnable task,
+            String cron,
+            String cronProperty,
+            String zone,
+            String lockName,
+            long lockAtMostMs,
+            String lockAtMostProperty) {
+        addTask(new ScheduledTaskDefinition(
+                name, task, Scheduled.Mode.CRON, -1L, "",
+                normalize(cron), normalize(cronProperty), normalize(zone),
+                0L, "",
+                normalize(lockName), lockAtMostMs, normalize(lockAtMostProperty)));
+    }
+
+    private void addTask(ScheduledTaskDefinition def) {
         if (drained) throw new IllegalStateException("Scheduled task registry is already active");
-        Objects.requireNonNull(name, "name");
-        Objects.requireNonNull(task, "task");
-        Objects.requireNonNull(mode, "mode");
+        Objects.requireNonNull(def.name(), "name");
+        Objects.requireNonNull(def.task(), "task");
+        Objects.requireNonNull(def.mode(), "mode");
         for (ScheduledTaskDefinition existing : tasks) {
-            if (existing.name().equals(name)) {
-                throw new IllegalStateException("Duplicate scheduled task name: " + name);
+            if (existing.name().equals(def.name())) {
+                throw new IllegalStateException("Duplicate scheduled task name: " + def.name());
             }
         }
-        tasks.add(new ScheduledTaskDefinition(
-                name,
-                task,
-                mode,
-                intervalMs,
-                normalize(intervalProperty),
-                initialDelayMs,
-                normalize(initialDelayProperty),
-                normalize(lockName),
-                lockAtMostMs,
-                normalize(lockAtMostProperty)));
+        tasks.add(def);
     }
 
     synchronized List<ScheduledTaskDefinition> drain(int maximum) {

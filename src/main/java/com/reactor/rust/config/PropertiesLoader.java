@@ -82,8 +82,41 @@ public final class PropertiesLoader {
             FrameworkLogger.info("[JAVA] Using default properties");
         }
 
+        // Optional YAML config support (loaded ONLY if a .yml/.yaml resource exists; zero overhead otherwise).
+        loadOptionalClasspathYaml();
+
         loadConfiguredOverlays();
         generation++;
+    }
+
+    private static void loadOptionalClasspathYaml() {
+        ClassLoader cl = PropertiesLoader.class.getClassLoader();
+        Set<String> active = resolveActiveProfiles();
+        for (String name : new String[]{"application.yml", "application.yaml", "rust-spring.yml", "rust-spring.yaml"}) {
+            URL res = cl.getResource(name);
+            if (res == null) continue;
+            try (InputStream is = res.openStream()) {
+                Properties yamlProps = YamlPropertiesParser.parse(is, active);
+                properties.putAll(yamlProps);
+                explicitPropertyKeys.addAll(yamlProps.stringPropertyNames());
+                FrameworkLogger.info("[JAVA] YAML config loaded from classpath: " + name);
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static Set<String> resolveActiveProfiles() {
+        String raw = System.getProperty("reactor.profiles.active");
+        if (raw == null || raw.isBlank()) raw = System.getenv("REACTOR_PROFILES_ACTIVE");
+        if (raw == null || raw.isBlank()) raw = System.getProperty("spring.profiles.active");
+        if (raw == null || raw.isBlank()) raw = System.getenv("SPRING_PROFILES_ACTIVE");
+        if (raw == null || raw.isBlank()) return Set.of();
+        Set<String> set = new HashSet<>();
+        for (String token : raw.split(",")) {
+            String t = token.trim();
+            if (!t.isEmpty()) set.add(t);
+        }
+        return set;
     }
 
     /**
@@ -487,7 +520,12 @@ public final class PropertiesLoader {
             }
             Properties overlay = new Properties();
             try (InputStream input = Files.newInputStream(filePath)) {
-                overlay.load(input);
+                String lower = filePath.getFileName().toString().toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".yml") || lower.endsWith(".yaml")) {
+                    overlay = YamlPropertiesParser.parse(input, resolveActiveProfiles());
+                } else {
+                    overlay.load(input);
+                }
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to load reactor.config.file: "
                         + filePath.toAbsolutePath(), e);
